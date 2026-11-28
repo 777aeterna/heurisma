@@ -142,12 +142,22 @@ def check_numeric_closure(
     return ([msg], []) if level == 3 else ([], [msg])
 
 
+_VERDICT_EXPONENT_RE = re.compile(
+    r"\^\s*(?:\([^)\n]{1,24}\)|\{[^}\n]{1,24}\}|[+\-−]?\d+(?:[.,]\d+)?(?:/\d+)?)"
+)
+_VERDICT_COMPOUND_RE = re.compile(r"(?<![\w.])\d+(?:[.,]\d+)?[-–][^\W\d_][\w-]*")
+_VERDICT_FUNC_INDEX_RE = re.compile(r"\b[A-Za-z][A-Za-z0-9_]*\(\s*[A-Za-z][A-Za-z0-9_]*\s*[+\-−]\s*\d+\s*\)")
+
+
 def _verdict_stats(verdict: str) -> tuple[int, int]:
-    """(sentences, numbers) of a calibrated verdict, ignoring citations, tags, years and digits inside words."""
+    """(sentences, numbers) of a calibrated verdict, ignoring citations, tags, years, exponents, compound modifiers, and algebraic function indices."""
     body = re.sub(r"\[@[^\]]+\]", "", verdict)
     body = re.sub(r"`?\[(?:Strong|Moderate|Preliminary|Speculative|Fuerte|Moderada|Preliminar|Especulativa)\]`?", "", body)
     markers = len(NUM_MARKER_RE.findall(body))
     plain = NUM_MARKER_RE.sub(" ", body)
-    numbers = [n for n in _VERDICT_NUMBER_RE.findall(plain) if not re.fullmatch(r"(?:19|20)\d\d", n)]
+    plain_for_nums = _VERDICT_EXPONENT_RE.sub("", plain)
+    plain_for_nums = _VERDICT_COMPOUND_RE.sub("", plain_for_nums)
+    plain_for_nums = _VERDICT_FUNC_INDEX_RE.sub("", plain_for_nums)
+    numbers = [n for n in _VERDICT_NUMBER_RE.findall(plain_for_nums) if not re.fullmatch(r"(?:19|20)\d\d", n)]
     sentences = [x for x in _VERDICT_SENTENCE_RE.split(plain.strip()) if x.strip()]
     return len(sentences), len(numbers) + markers

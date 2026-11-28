@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 400" width="920" height="400" role="img" aria-label="Heurisma v0.11.1 CLI animated demo showing preprint Tier 1 refusal, Buckingham Pi &amp; epistemic linter diagnostics, and strict reproducible Level 3 exoplanet validation passing">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 400" width="920" height="400" role="img" aria-label="Heurisma v0.11.2 CLI animated demo showing preprint Tier 1 refusal, Buckingham Pi &amp; epistemic linter diagnostics, and strict reproducible Level 3 Euclidean-algorithm validation passing">
   <defs>
     <filter id="termShadow" x="-3%" y="-4%" width="106%" height="110%">
       <feDropShadow dx="0" dy="8" stdDeviation="10" flood-color="#020617" flood-opacity="0.28"/>
@@ -36,14 +36,14 @@
   <circle cx="38" cy="28" r="6" fill="#ef4444"/>
   <circle cx="58" cy="28" r="6" fill="#f59e0b"/>
   <circle cx="78" cy="28" r="6" fill="#22c55e"/>
-  <text x="460" y="33" text-anchor="middle" font-family="system-ui, -apple-system, sans-serif" font-size="12" fill="#cbd5e1">heurisma v0.11.1 — paper connector, symbolic discovery, Lean 4 &amp; epistemic linter (Python ≥ 3.9 stdlib)</text>
+  <text x="460" y="33" text-anchor="middle" font-family="system-ui, -apple-system, sans-serif" font-size="12" fill="#cbd5e1">heurisma v0.11.2 — paper connector, symbolic discovery, Lean 4 &amp; epistemic linter (Python ≥ 3.9 stdlib)</text>
 
   <!-- Step 1: Preprint Tier 1 refused -->
   <g class="s1">
-    <text x="32" y="76" class="mono"><tspan class="prompt">$</tspan> <tspan class="cmd">python3 -B scripts/papers.py cite 10.48550/arXiv.2310.16733 --tier "Tier 1"</tspan></text>
+    <text x="32" y="76" class="mono"><tspan class="prompt">$</tspan> <tspan class="cmd">python3 -B scripts/papers.py cite 10.48550/arxiv.0902.2465 --tier "Tier 1"</tspan></text>
   </g>
   <g class="s2">
-    <text x="32" y="100" class="mono err">✗ Error: work_type 'preprint' cannot be cited as Tier 1 (max Tier 2).</text>
+    <text x="32" y="100" class="mono err">✗ Error: 10.48550/arxiv.0902.2465 is a preprint: it cannot be Tier 1.</text>
     <text x="32" y="120" class="mono dim">  # Objective ceiling enforced before the row can enter appendix/sources.csv</text>
   </g>
 
@@ -52,19 +52,19 @@
     <text x="32" y="158" class="mono"><tspan class="prompt">$</tspan> <tspan class="cmd">python3 -B scripts/validate_report.py draft/report.md --level 3 --strict</tspan></text>
   </g>
   <g class="s4">
-    <text x="32" y="182" class="mono err">✗ <tspan class="code">[P2-PREREG]</tspan> H1 contains rounded computed figures (31, 4.5; possible HARKing)</text>
+    <text x="32" y="182" class="mono err">✗ <tspan class="code">[P2-PREREG]</tspan> H1 contains rounded computed figures (possible HARKing)</text>
     <text x="32" y="204" class="mono err">✗ <tspan class="code">[P4-CONJECTURE]</tspan> Matrix row tags unproved symbolic conjecture as [Strong] on discovery data</text>
     <text x="32" y="226" class="mono warn">! <tspan class="code">[P4-LEAN]</tspan> formal proof status=unverified_no_toolchain capped at Tier 3 ([Preliminary])</text>
   </g>
 
-  <!-- Step 3: Clean Level 3 exoplanet run passes strict reproduce + Lean kernel replay -->
+  <!-- Step 3: Clean Level 3 Euclidean-algorithm run passes strict reproduce + Lean kernel replay -->
   <g class="s5">
-    <text x="32" y="266" class="mono"><tspan class="prompt">$</tspan> <tspan class="cmd">python3 -B scripts/validate_report.py examples/level3-exoplanet-scaling/report.md \</tspan></text>
+    <text x="32" y="266" class="mono"><tspan class="prompt">$</tspan> <tspan class="cmd">python3 -B scripts/validate_report.py examples/level3-euclid-lame/report.md \</tspan></text>
     <text x="52" y="286" class="mono cmd">--level 3 --html .../report.html --strict --reproduce --reproduce-lean</text>
   </g>
   <g class="s6">
-    <text x="32" y="314" class="mono ok">✓ Heurisma report validation PASSED (v0.11.1 · Level 3 · 0 errors, 0 warnings)</text>
-    <text x="32" y="336" class="mono dim">  1,244 NASA exoplanets · Buckingham Π · Lean 4 kernel-verified (propext) · 3 gates</text>
-    <text x="32" y="360" class="mono"><tspan class="ok">✓ 64/64 adversarial mutations caught</tspan> <tspan class="dim">· 779/779 tests · Ubuntu / macOS / Windows</tspan> <tspan class="prompt cursor">▌</tspan></text>
+    <text x="32" y="314" class="mono ok">✓ Heurisma report validation PASSED (v0.11.2 · Level 3 · 0 errors, 0 warnings)</text>
+    <text x="32" y="336" class="mono dim">  Lamé's theorem · Lean 4 kernel-verified (0 sorry) · 4 charts · 3 gates</text>
+    <text x="32" y="360" class="mono"><tspan class="ok">✓ 64/64 adversarial mutations caught</tspan> <tspan class="dim">· 1055/1055 tests · Ubuntu / macOS / Windows</tspan> <tspan class="prompt cursor">▌</tspan></text>
   </g>
 </svg>

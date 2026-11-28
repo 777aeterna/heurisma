@@ -132,9 +132,10 @@ class TestReviewerAnalysisAnchor(unittest.TestCase):
             tmp, ws = M.fresh_workspace()
             try:
                 M.m33_analysis_changed_after_reviewer(ws)
-                M._edit(ws, "report.md", "## 6. Claim-Evidence Matrix", f"{heading}\n- analysis.py: seed fixed.\n\n## 6. Claim-Evidence Matrix")
+                current = hashlib.sha256((ws / "appendix" / "analysis.py").read_bytes()).hexdigest()[:12]
+                M._edit(ws, "report.md", "## 6. Claim-Evidence Matrix", f"{heading}\n- analysis.py ({current}): seed fixed.\n\n## 6. Claim-Evidence Matrix")
                 e, w = full(ws)
-                self.assertFalse(has(e + w, r"after the reviewer"), (heading, e, w))
+                self.assertFalse(has(e + w, r"after the reviewer|ANALYSIS-SHA256"), (heading, e, w))
             finally:
                 tmp.cleanup()
 
@@ -157,7 +158,7 @@ class TestReviewerAnalysisAnchor(unittest.TestCase):
     def test_gate_header_prints_analysis_hash_for_reviewer_only(self) -> None:
         tmp, ws = M.fresh_workspace()
         try:
-            expected = hashlib.sha256((ws / "appendix" / "analysis.py").read_bytes()).hexdigest()[:12]
+            expected = validate_report.executable_anchor(ws / "appendix")[:12]
             run = lambda gate: subprocess.run(  # noqa: E731
                 [sys.executable, "-B", str(SCRIPT), str(ws / "report.md"), "--gate-header", gate],
                 capture_output=True, text=True, encoding="utf-8",

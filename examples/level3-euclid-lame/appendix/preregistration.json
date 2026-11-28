@@ -1,0 +1,12 @@
+{
+ "sealed_utc": "2026-11-28T14:30:37Z",
+ "hypotheses": {
+  "H0": "Neither the worst-case maximum step count W(N) nor the average-case mean step count E(N) over pairs a > b > 0 with a <= N grows linearly in ln(N); step counts are either constant or follow a positive power law in N.",
+  "H1": "Both W(N) and E(N) grow logarithmically in N (with W(N) having a strictly steeper slope than E(N)); the worst case is attained by consecutive Fibonacci pairs (F(n+2), F(n+1)) and satisfies Lamé's lower bound b >= F(n+1), a >= F(n+2) for all a > b > 0 taking n modulo steps; and the average-case leading logarithmic slope is invariant across all pairs, coprime pairs, and fixed-a populations up to bounded additive offsets."
+ },
+ "plan": "Compute exact worst-case W(N) via Fibonacci thresholds and exact enumeration up to N=5000, exact fixed-a averages up to N=1000000, and fixed-seed (seed=42) Monte Carlo averages with standard errors up to N=10000000; seal symbolic discovery via conjecture.py discover with tail holdout (raw N and researcher-added lnN); verify Fibonacci tightness and Lamé's lower bound in core Lean 4.16.0 via formal_math.py check --require-kernel; retrieve primary literature via papers.py after discovery sealing and quantify discrepancies against theoretical constants.",
+ "known_artifacts": {
+  "run.json": "296c531465cc"
+ },
+ "sha256": "ff2029cdd98ee6b9a2bdc90b07f4335358741c2f5cce2419a71b7e563a6fd3ac"
+}

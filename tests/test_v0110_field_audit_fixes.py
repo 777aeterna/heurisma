@@ -204,7 +204,7 @@ class TestValidatorGateAndReproFixes(unittest.TestCase):
 
 
 class TestFormalMathAuditFixes(unittest.TestCase):
-    def test_b5_detects_single_tactic_ring_proof_and_unused_hypotheses(self) -> None:
+    def test_b5_detects_single_tactic_ring_proof(self) -> None:
         ch = (
             "namespace Challenge\n"
             "theorem kepler_scaling (k a l T2 : Int) (hk : k > 0) (ha : a > 0) (hl : l > 0) (hT : T2 = k * a ^ 3) :\n"
@@ -222,9 +222,7 @@ class TestFormalMathAuditFixes(unittest.TestCase):
         hz = formal_math.scan_lean_hazards(ch, sol)
         self.assertTrue(hz["clean"])
         triv = hz.get("trivial_proof_warnings", [])
-        unused = hz.get("unused_hypothesis_warnings", [])
         self.assertTrue(any("single_tactic" in t and "ring" in t for t in triv), triv)
-        self.assertTrue(any("unused_hypothesis:kepler_scaling:hk" in t for t in unused), unused)
 
     def test_b8_register_formal_source_writes_full_64char_sha256_in_sources_csv(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

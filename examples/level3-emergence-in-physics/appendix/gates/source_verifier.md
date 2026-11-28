@@ -1,5 +1,5 @@
 MODE: subagent
-REVIEWED-SHA256: 2648b6feeeb9504cd2c2d3a25ded653cbee399844ccac39da414b01ef8af3139
+REVIEWED-SHA256: 8972eea0e10f5df281ba7aeb5e9825fdbf59004661ee1cf874042444f0d15bbe
 REVIEWED-UTC: 2026-11-24T01:27:08Z
 QUOTE: appendix/sources.csv:12: "C9,The Theory of Everything (abstract only),https://doi.org/10.1073/pnas.97.1.28,Tier 2,2026-11-24,2000,literature,,agent-fetched,2026-11-24T00:43:20Z"
 QUOTE: appendix/data_attempts.csv:22: "Full text of C9 (retry after Reviewer #2),Europe PMC fullTextXML (retry) + PNAS publisher PDF"

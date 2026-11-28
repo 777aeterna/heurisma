@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import argparse
 import csv
-from datetime import date, datetime, timezone
+from datetime import datetime, timezone
 import hashlib
 import json
 import os
@@ -142,9 +142,8 @@ def find_landrun(env: Mapping[str, str] | None = None) -> Path | None:
     return _find_tool("landrun", "HEURISMA_LANDRUN", env, check_elan=False)
 
 
-def _strip_with_state(source: str) -> tuple[str, bool]:
-    """Strip nested Lean block comments (/- ... -/), line comments (-- ...), string literals,
-    Lean interpolated strings (s!"..." / f!"..."), and '...' char literals.
+def _strip_with_state(source: str, *, strip_strings: bool = True) -> tuple[str, bool]:
+    """Strip nested Lean block comments (/- ... -/), line comments (-- ...), and optionally string/char literals.
 
     Returns ``(stripped, balanced)`` where ``balanced`` is False when a block comment or
     string/char literal is left unterminated at end of input.
@@ -165,11 +164,18 @@ def _strip_with_state(source: str) -> tuple[str, bool]:
 
     def skip_escape() -> None:
         nonlocal i
-        out.append(" ")
-        i += 1
-        if i < n:
-            blank(source[i])
+        if strip_strings:
+            out.append(" ")
             i += 1
+            if i < n:
+                blank(source[i])
+                i += 1
+        else:
+            emit(source[i])
+            i += 1
+            if i < n:
+                emit(source[i])
+                i += 1
 
     def strip_char_literal() -> None:
         nonlocal i, unterminated
@@ -184,7 +190,10 @@ def _strip_with_state(source: str) -> tuple[str, bool]:
                 i += 1
                 return
             else:
-                blank(ch)
+                if strip_strings:
+                    blank(ch)
+                else:
+                    emit(ch)
                 i += 1
         unterminated = True
 
@@ -201,11 +210,19 @@ def _strip_with_state(source: str) -> tuple[str, bool]:
                 i += 1
                 return
             elif interp and ch == "{":
-                emit(" ")
-                i += 1
-                strip_code(1)
+                if strip_strings:
+                    emit(" ")
+                    i += 1
+                    strip_code(1)
+                else:
+                    emit(ch)
+                    i += 1
+                    strip_code(1)
             else:
-                blank(ch)
+                if strip_strings:
+                    blank(ch)
+                else:
+                    emit(ch)
                 i += 1
         unterminated = True
 
@@ -295,6 +312,14 @@ _SOLUTION_HAZARD_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("extern_or_implemented_by", re.compile(r"@\[[^\]]*\b(?:extern|implemented_by)\b")),
     ("native_decide", re.compile(r"\bnative_decide\b")),
     ("Lean.ofReduceBool", re.compile(r"\bLean\.ofReduceBool\b")),
+    ("debug_option", re.compile(r"\bset_option\s+debug(?:\.[A-Za-z0-9_.']+)?\b")),
+    ("import_lean_meta", re.compile(r"\bimport\s+Lean(?:\.[A-Za-z0-9_.']+)?\b")),
+    (
+        "metaprogramming",
+        re.compile(r"\b(?:elab_rules|elab|run_elab|run_cmd|macro_rules|macro|syntax|declare_syntax_cat)\b"),
+    ),
+    ("initializer", re.compile(r"\b(?:builtin_initialize|initialize)\b")),
+    ("unsafe", re.compile(r"\bunsafe\b")),
 )
 
 _CHALLENGE_HAZARD_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
@@ -306,15 +331,19 @@ _VACUOUS_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("trivial_true_target", re.compile(r":\s*True\s*(?::=|\bby\b|\bwhere\b|$)", re.MULTILINE)),
 )
 
-_THEOREM_DECL_RE = re.compile(r"\b(?:theorem|lemma)\s+([A-Za-z_][A-Za-z0-9_']*)")
+# Lean identifiers: any run of non-separator characters (Unicode letters, subscripts, dots) or «guillemet» atoms.
+# Early warnings only: the kernel replay reads declaration names from the compiled environment, not from text.
+_LEAN_IDENT = r"(?:«[^»\n]*»|[^\s:(){}\[\]«»,⦃⦄])+"
+_THEOREM_DECL_RE = re.compile(rf"\b(?:theorem|lemma)\s+({_LEAN_IDENT})")
 _THEOREM_HEADER_RE = re.compile(
-    r"\b(?:theorem|lemma)\s+([A-Za-z_][A-Za-z0-9_']*)\s*(.*?)(?::=|\bwhere\b)",
+    rf"\b(?:theorem|lemma)\s+({_LEAN_IDENT})\s*(.*?)(?::=|\bwhere\b)",
     re.DOTALL,
 )
 _THEOREM_FULL_RE = re.compile(
-    r"\b(?:theorem|lemma)\s+([A-Za-z_][A-Za-z0-9_']*)\s*(.*?)(?::=|\bwhere\b)\s*(.*?)(?=\b(?:theorem|lemma|def|abbrev|end\s+[A-Za-z_]|namespace\s+[A-Za-z_])\b|\Z)",
+    rf"\b(?:theorem|lemma)\s+({_LEAN_IDENT})\s*(.*?)(?::=|\bwhere\b)\s*(.*?)(?=\b(?:theorem|lemma|def|abbrev|end\s+[A-Za-z_]|namespace\s+[A-Za-z_])\b|\Z)",
     re.DOTALL,
 )
+_WHERE_BOUNDARY_RE = re.compile(r"(?<![\w'])where\b")
 _TRIVIAL_CLOSING_TACTICS = frozenset(
     {
         "ring_nf", "ring", "simp", "simp_all", "simpa", "rfl", "norm_num", "norm_num1",
@@ -323,6 +352,27 @@ _TRIVIAL_CLOSING_TACTICS = frozenset(
     }
 )
 _PROP_TYPE_OP_RE = re.compile(r"(?:>=|<=|!=|≠|≥|≤|>|<|=|->|→|\bProp\b)")
+_RESTATEMENT_HEADS = frozenset(
+    {
+        "by", "exact", "And.intro", "Or.inl", "Or.inr",
+        "Iff.intro", "Exists.intro", "Prod.mk", "Subtype.mk",
+    }
+)
+_RESTATEMENT_PROJS = frozenset({"1", "2", "left", "right", "mp", "mpr"})
+_RESTATEMENT_CHARS_RE = re.compile(r"^[A-Za-z0-9_.'⟨⟩(),\s]+$")
+_LEAN_IDENT_EXPR = r"[A-Za-z_][A-Za-z0-9_']*(?:\.[A-Za-z_][A-Za-z0-9_']*)*"
+_ZERO_LIT_EXPR = r"(?:0|\(\s*0\s*:\s*[A-Za-z_][A-Za-z0-9_.']*\s*\))"
+_SELF_INEQ_RE = re.compile(rf"^({_LEAN_IDENT_EXPR})\s*(?:<|>|≠|!=)\s*\1$")
+_POS_ATOM_RES: tuple[re.Pattern[str], ...] = (
+    re.compile(rf"^{_ZERO_LIT_EXPR}\s*<\s*({_LEAN_IDENT_EXPR})$"),
+    re.compile(rf"^({_LEAN_IDENT_EXPR})\s*>\s*{_ZERO_LIT_EXPR}$"),
+    re.compile(rf"^({_LEAN_IDENT_EXPR})\s*(?:≠|!=)\s*{_ZERO_LIT_EXPR}$"),
+    re.compile(rf"^{_ZERO_LIT_EXPR}\s*(?:≠|!=)\s*({_LEAN_IDENT_EXPR})$"),
+)
+_ZERO_ATOM_RES: tuple[re.Pattern[str], ...] = (
+    re.compile(rf"^({_LEAN_IDENT_EXPR})\s*=\s*{_ZERO_LIT_EXPR}$"),
+    re.compile(rf"^{_ZERO_LIT_EXPR}\s*=\s*({_LEAN_IDENT_EXPR})$"),
+)
 
 
 def _extract_single_trivial_tactic(body: str) -> str | None:
@@ -411,18 +461,184 @@ def _extract_hyp_binders(sig_text: str) -> list[tuple[str, str, int]]:
     return out
 
 
-def _scan_trivial_proofs(sol_clean: str) -> tuple[list[str], list[str]]:
-    """Return ``(single_tactic_warnings, unused_hypothesis_warnings)`` for Solution.lean.
+def _extract_all_binder_names(sig_text: str) -> set[str]:
+    """Return all identifier names bound in single/multi-name and forall binders before the return colon."""
+    names: set[str] = {name for name, _ty, _end in _extract_hyp_binders(sig_text)}
+    n = len(sig_text)
+    i = 0
+    closers = {"(": ")", "[": "]", "{": "}"}
+    while i < n:
+        ch = sig_text[i]
+        if ch == ":":
+            break  # top-level return-type separator reached
+        if ch in "([{":
+            open_ch = ch
+            depth = 1
+            k = i + 1
+            while k < n and depth > 0:
+                c = sig_text[k]
+                if c == open_ch:
+                    depth += 1
+                elif c == closers[open_ch]:
+                    depth -= 1
+                    if depth == 0:
+                        break
+                k += 1
+            inner = sig_text[i + 1 : k]
+            # Find top-level ':' inside this binder group
+            sub_depth = 0
+            colon_pos = -1
+            for j, c in enumerate(inner):
+                if c in "([{":
+                    sub_depth += 1
+                elif c in ")]}":
+                    sub_depth = max(0, sub_depth - 1)
+                elif c == ":" and sub_depth == 0:
+                    colon_pos = j
+                    break
+            if colon_pos > 0:
+                for tok in re.findall(r"[A-Za-z_][A-Za-z0-9_']*", inner[:colon_pos]):
+                    names.add(tok)
+            i = k + 1
+            continue
+        i += 1
+    return names
 
-    The unused-hypothesis signal is purely lexical (it cannot tell that ``positivity`` /
-    ``linarith`` / ``nlinarith`` consumed a hypothesis implicitly), so it is demoted to an
-    informational list kept separate from the single-tactic warning channel (FMT-6).
+
+def _is_hypothesis_restatement(body: str, binder_names: set[str]) -> bool:
+    """True when proof body only returns/re-packages bound hypothesis identifiers without computation/lemmas."""
+    s = body.strip()
+    if not s or not binder_names or not _RESTATEMENT_CHARS_RE.fullmatch(s):
+        return False
+    tokens = re.findall(r"[A-Za-z0-9_.']+", s)
+    if not tokens:
+        return False
+    used_binder = False
+    for tok in tokens:
+        if tok in _RESTATEMENT_HEADS:
+            continue
+        if tok in binder_names:
+            used_binder = True
+            continue
+        if "." in tok:
+            parts = tok.split(".")
+            if parts[0] in binder_names and parts[1:] and all(p in _RESTATEMENT_PROJS for p in parts[1:]):
+                used_binder = True
+                continue
+        return False
+    return used_binder
+
+
+def _strip_outer_parens(expr: str) -> str:
+    s = expr.strip()
+    while len(s) >= 2 and s[0] == "(" and s[-1] == ")":
+        depth = 0
+        matched_end = -1
+        for idx, ch in enumerate(s):
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    matched_end = idx
+                    break
+        if matched_end == len(s) - 1:
+            s = s[1:-1].strip()
+        else:
+            break
+    return s
+
+
+def _split_top_conjunctions(expr: str) -> list[str]:
+    """Split a binder proposition on top-level conjunction operators (`∧` or `/\\`)."""
+    parts: list[str] = []
+    depth = 0
+    i = 0
+    start = 0
+    n = len(expr)
+    while i < n:
+        ch = expr[i]
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth = max(0, depth - 1)
+        elif depth == 0:
+            if ch == "∧":
+                parts.append(_strip_outer_parens(expr[start:i]))
+                start = i + 1
+            elif expr[i : i + 2] == "/\\":
+                parts.append(_strip_outer_parens(expr[start:i]))
+                start = i + 2
+                i += 1
+        i += 1
+    parts.append(_strip_outer_parens(expr[start:]))
+    return [p for p in parts if p]
+
+
+def _scan_vacuous_theorems(ch_clean: str) -> list[str]:
+    """Detect direct self-inequalities and zero-vs-positivity contradictions inside each Challenge theorem's binders."""
+    findings: list[str] = []
+    seen: set[str] = set()
+    decl_re = re.compile(r"\b(?:theorem|lemma)\s+([A-Za-z_][A-Za-z0-9_']*)")
+    decls = list(decl_re.finditer(ch_clean))
+    for idx, dm in enumerate(decls):
+        thm_name = dm.group(1)
+        next_decl = decls[idx + 1].start() if idx + 1 < len(decls) else len(ch_clean)
+        span = ch_clean[dm.end() : next_decl]
+        depth = 0
+        assign_idx = -1
+        i = 0
+        while i < len(span):
+            ch = span[i]
+            if ch in "([{":
+                depth += 1
+            elif ch in ")]}":
+                depth = max(0, depth - 1)
+            elif depth == 0:
+                if span[i : i + 2] == ":=" or _WHERE_BOUNDARY_RE.match(span, i):
+                    assign_idx = i
+                    break
+            i += 1
+        sig = span[:assign_idx] if assign_idx >= 0 else span
+        nonzero_vars: set[str] = set()
+        zero_vars: set[str] = set()
+        for _bname, ty, _end in _extract_hyp_binders(sig):
+            for atom in _split_top_conjunctions(ty):
+                if _SELF_INEQ_RE.fullmatch(atom):
+                    tag = f"vacuous_self_contradiction:{thm_name}"
+                    if tag not in seen:
+                        seen.add(tag)
+                        findings.append(tag)
+                for pat in _POS_ATOM_RES:
+                    m_pos = pat.fullmatch(atom)
+                    if m_pos:
+                        nonzero_vars.add(m_pos.group(1))
+                for pat in _ZERO_ATOM_RES:
+                    m_zero = pat.fullmatch(atom)
+                    if m_zero:
+                        zero_vars.add(m_zero.group(1))
+        if nonzero_vars & zero_vars:
+            tag = f"vacuous_contradictory_hypotheses:{thm_name}"
+            if tag not in seen:
+                seen.add(tag)
+                findings.append(tag)
+    return findings
+
+
+def _scan_trivial_proofs(sol_clean: str) -> list[str]:
+    """Return single-tactic / hypothesis-restatement warnings for Solution.lean.
+
+    There is deliberately no unused-hypothesis signal: a text scan cannot see that ``omega`` or ``linarith``
+    consumed a premise, and every report of it was a false positive.
     """
     tactic_warnings: list[str] = []
-    unused_warnings: list[str] = []
     decl_re = re.compile(r"\b(?:theorem|lemma)\s+([A-Za-z_][A-Za-z0-9_']*)")
     decls = list(decl_re.finditer(sol_clean))
-    end_marker_re = re.compile(r"\b(?:end|namespace)\s+[A-Za-z_][A-Za-z0-9_']*\b")
+    end_marker_re = re.compile(
+        r"\b(?:end|namespace)\s+[A-Za-z_][A-Za-z0-9_']*\b"
+        r"|^(?:def|abbrev|private|protected|noncomputable|inductive|structure|class|instance|axiom|section)\b",
+        re.MULTILINE,
+    )
     for idx, dm in enumerate(decls):
         thm_name = dm.group(1)
         next_decl = decls[idx + 1].start() if idx + 1 < len(decls) else len(sol_clean)
@@ -443,7 +659,7 @@ def _scan_trivial_proofs(sol_clean: str) -> tuple[list[str], list[str]]:
                     assign_idx = i
                     assign_len = 2
                     break
-                if re.match(r"\bwhere\b", span[i:]):
+                if _WHERE_BOUNDARY_RE.match(span, i):
                     assign_idx = i
                     assign_len = 5
                     break
@@ -464,15 +680,12 @@ def _scan_trivial_proofs(sol_clean: str) -> tuple[list[str], list[str]]:
         closing_tactic = _extract_single_trivial_tactic(body)
         if closing_tactic and hyp_names:
             tactic_warnings.append(f"single_tactic_proof:{thm_name}:{closing_tactic}")
+        else:
+            all_binders = _extract_all_binder_names(sig)
+            if _is_hypothesis_restatement(body, all_binders):
+                tactic_warnings.append(f"hypothesis_restatement:{thm_name}")
 
-        for name, ty, end_pos in hyp_binders:
-            if name.startswith("_") or not _PROP_TYPE_OP_RE.search(ty):
-                continue
-            usage_region = sig[end_pos:] + " " + body
-            tok_re = re.compile(rf"\b{re.escape(name)}\b")
-            if not tok_re.search(usage_region):
-                unused_warnings.append(f"unused_hypothesis:{thm_name}:{name}")
-    return tactic_warnings, unused_warnings
+    return tactic_warnings
 
 
 def _norm_lean_sig(sig: str) -> str:
@@ -484,6 +697,11 @@ def _norm_lean_sig(sig: str) -> str:
     return s
 
 
+def _normalize_sig_for_hash(sig: str) -> str:
+    """Canonical normalized theorem header string used to compute verify.json signature_sha256."""
+    return _norm_lean_sig(sig)
+
+
 def extract_theorem_signatures(stripped_src: str) -> dict[str, str]:
     """Map declared theorem/lemma short names to normalized type signatures."""
     out: dict[str, str] = {}
@@ -492,13 +710,34 @@ def extract_theorem_signatures(stripped_src: str) -> dict[str, str]:
     return out
 
 
-_NS_OPEN_RE = re.compile(r"\bnamespace\s+([A-Za-z_][A-Za-z0-9_.']*)")
-_NS_END_RE = re.compile(r"\bend\s+([A-Za-z_][A-Za-z0-9_.']*)?")
+_NS_OPEN_RE = re.compile(rf"\bnamespace\s+({_LEAN_IDENT})")
+_NS_END_RE = re.compile(rf"\bend\s+({_LEAN_IDENT})?")
 
 
-def _qualified_theorem_names(stripped_src: str) -> dict[str, str]:
-    """Map theorem/lemma short names to their namespace-qualified names (nested namespaces supported)."""
-    out: dict[str, str] = {}
+def _split_lean_name(qual: str) -> list[str]:
+    """Split a dotted Lean name into atoms, keeping dots inside «guillemet» atoms."""
+    parts: list[str] = []
+    buf = ""
+    depth = False
+    for ch in qual:
+        if ch == "«":
+            depth = True
+            buf += ch
+        elif ch == "»":
+            depth = False
+            buf += ch
+        elif ch == "." and not depth:
+            parts.append(buf)
+            buf = ""
+        else:
+            buf += ch
+    parts.append(buf)
+    return parts
+
+
+def _theorem_decl_list(stripped_src: str) -> list[tuple[str, str]]:
+    """Declared theorem/lemma ``(short_name, qualified_name)`` pairs in source order (nested namespaces supported)."""
+    out: list[tuple[str, str]] = []
     stack: list[str] = []
     events: list[tuple[int, int, str]] = []
     for m in _NS_OPEN_RE.finditer(stripped_src):
@@ -510,53 +749,85 @@ def _qualified_theorem_names(stripped_src: str) -> dict[str, str]:
     events.sort(key=lambda e: e[0])
     for _pos, kind, val in events:
         if kind == 0:  # namespace open
-            stack.extend(seg for seg in val.split(".") if seg)
+            stack.extend(seg for seg in _split_lean_name(val) if seg)
         elif kind == 1:  # end
             if val:
-                parts = [seg for seg in val.split(".") if seg]
-                for _ in parts:
+                for _ in [seg for seg in _split_lean_name(val) if seg]:
                     if stack:
                         stack.pop()
             elif stack:
                 stack.pop()
         else:  # theorem/lemma
-            out[val] = ".".join(stack + [val]) if stack else val
+            out.append((val, ".".join(stack + [val]) if stack else val))
     return out
 
 
+def _qualified_theorem_names(stripped_src: str) -> dict[str, str]:
+    """Map theorem/lemma short names to their namespace-qualified names (last declaration wins; display only)."""
+    return dict(_theorem_decl_list(stripped_src))
+
+
+def _qualified_signatures(stripped_src: str) -> dict[str, str]:
+    """Map qualified theorem names to normalized signatures (first declaration of a qualified name wins)."""
+    sig_at = {m.start(): _norm_lean_sig(m.group(2)) for m in _THEOREM_HEADER_RE.finditer(stripped_src)}
+    decl_at = [m.start() for m in _THEOREM_DECL_RE.finditer(stripped_src)]
+    out: dict[str, str] = {}
+    for pos, (_short, qual) in zip(decl_at, _theorem_decl_list(stripped_src)):
+        if pos in sig_at:
+            out.setdefault(qual, sig_at[pos])
+    return out
+
+
+def _solution_candidates(ch_qual: str) -> list[str]:
+    """Solution names that may prove a Challenge declaration: swap the leading Challenge segment, or a `_proof` suffix."""
+    parts = _split_lean_name(ch_qual)
+    rest = parts[1:] if parts and parts[0] == "Challenge" else parts
+    base = ".".join(["Solution"] + rest)
+    cands = [base, base + "_proof"]
+    if parts and parts[0] != "Challenge":  # un-namespaced fragments (static checks only)
+        cands += [ch_qual, ch_qual + "_proof"]
+    return cands
+
+
 def resolve_theorem_pairs(ch_clean: str, sol_clean: str) -> tuple[bool, list[str], list[str], list[tuple[str, str]]]:
-    """Match every theorem declared in Challenge.lean to its proof theorem in Solution.lean.
+    """Match every theorem declared in Challenge.lean to its proof theorem in Solution.lean by qualified name.
 
     Returns ``(paired_ok, missing_errors, signature_warnings, pairs)`` where ``pairs`` holds
-    ``(qualified_challenge_thm, qualified_solution_thm)`` tuples. ``paired_ok`` is False only
-    when a Challenge theorem has no matching Solution theorem by name; a static signature
-    difference is demoted to ``signature_warnings`` because the Lean kernel
-    definitional-equality witness is the authoritative check (FMT-9).
+    ``(qualified_challenge_thm, qualified_solution_thm)`` tuples. Pairing uses the full name
+    (``Challenge.X.y`` <-> ``Solution.X.y`` or ``Solution.X.y_proof``), never the short name, so two
+    Challenge theorems that share a short name in different namespaces are checked separately, and a
+    duplicated qualified name is an explicit error. A static signature difference is demoted to
+    ``signature_warnings`` because the Lean kernel definitional-equality witness is authoritative (FMT-9).
     """
-    ch_sigs = extract_theorem_signatures(ch_clean)
-    sol_sigs = extract_theorem_signatures(sol_clean)
-    ch_quals = _qualified_theorem_names(ch_clean)
-    sol_quals = _qualified_theorem_names(sol_clean)
-    if not ch_sigs:
+    ch_decls = _theorem_decl_list(ch_clean)
+    if not ch_decls:
         return True, [], [], []
+    sol_decls = _theorem_decl_list(sol_clean)
+    sol_names = {q for _s, q in sol_decls}
+    ch_sigs = _qualified_signatures(ch_clean)
+    sol_sigs = _qualified_signatures(sol_clean)
     missing: list[str] = []
     sig_warnings: list[str] = []
     pairs: list[tuple[str, str]] = []
-    for name, ch_sig in ch_sigs.items():
-        sol_short: str | None = None
-        if name in sol_sigs:
-            sol_short = name
-        elif f"{name}_proof" in sol_sigs:
-            sol_short = f"{name}_proof"
-        if sol_short is None:
-            missing.append(f"Challenge theorem '{name}' has no matching proof theorem in Solution.lean")
+    seen: set[str] = set()
+    for _short, ch_qual in ch_decls:
+        if ch_qual in seen:
+            missing.append(f"duplicate qualified name {ch_qual} in Challenge.lean")
             continue
-        if sol_sigs[sol_short] != ch_sig:
-            sig_warnings.append(
-                f"theorem '{sol_short}' signature differs from Challenge '{name}': Challenge '{ch_sig}' vs Solution '{sol_sigs[sol_short]}'"
+        seen.add(ch_qual)
+        sol_qual = next((c for c in _solution_candidates(ch_qual) if c in sol_names), None)
+        if sol_qual is None:
+            missing.append(
+                f"Challenge theorem '{ch_qual}' has no matching proof theorem in Solution.lean "
+                f"(expected {_solution_candidates(ch_qual)[0]})"
             )
-        ch_qual = ch_quals.get(name, name)
-        sol_qual = sol_quals.get(sol_short, sol_short)
+            continue
+        ch_sig = ch_sigs.get(ch_qual)
+        sol_sig = sol_sigs.get(sol_qual)
+        if ch_sig is not None and sol_sig is not None and ch_sig != sol_sig:
+            sig_warnings.append(
+                f"theorem '{sol_qual}' signature differs from Challenge '{ch_qual}': Challenge '{ch_sig}' vs Solution '{sol_sig}'"
+            )
         pairs.append((ch_qual, sol_qual))
     return len(missing) == 0, missing, sig_warnings, pairs
 
@@ -590,6 +861,9 @@ def scan_lean_hazards(challenge_src: str, solution_src: str) -> dict[str, Any]:
     for label, pat in _VACUOUS_PATTERNS:
         if pat.search(ch_clean):
             vacuous.append(label)
+    for vac_lbl in _scan_vacuous_theorems(ch_clean):
+        if vac_lbl not in vacuous:
+            vacuous.append(vac_lbl)
 
     sol_sorries = len(re.findall(r"\bsorry\b", sol_clean))
     ch_sorries = len(re.findall(r"\bsorry\b", ch_clean))
@@ -603,7 +877,7 @@ def scan_lean_hazards(challenge_src: str, solution_src: str) -> dict[str, Any]:
                 sol_hazards.append(f"references_challenge_sorry:{thm}")
 
     all_theorems = list(dict.fromkeys(ch_theorems + sol_theorems))
-    tactic_warnings, unused_warnings = _scan_trivial_proofs(sol_clean)
+    tactic_warnings = _scan_trivial_proofs(sol_clean)
     clean = not sol_hazards and not ch_hazards and not vacuous
     return {
         "theorem_names": all_theorems,
@@ -615,9 +889,174 @@ def scan_lean_hazards(challenge_src: str, solution_src: str) -> dict[str, Any]:
         "challenge_hazards": ch_hazards,
         "vacuous_or_trivial": vacuous,
         "trivial_proof_warnings": tactic_warnings,
-        "unused_hypothesis_warnings": unused_warnings,
         "clean": clean,
     }
+
+
+_TOML_HAZARD_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("debug_option", re.compile(r"\bdebug\.")),
+    ("skipKernelTC", re.compile(r"\bskipKernelTC\b")),
+    ("moreLeanArgs", re.compile(r"\bmoreLeanArgs\b")),
+    ("weakLeanArgs", re.compile(r"\bweakLeanArgs\b")),
+    ("leanOptions_debug", re.compile(r"\bleanOptions\s*=[^\n]*\bdebug\b")),
+    ("leanOptions_debug", re.compile(r"^\s*\[leanOptions\](?:(?!^\[)[\s\S])*?\bdebug\b", re.MULTILINE)),
+)
+
+_LAKEFILE_LEAN_ARG_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("debug_option", re.compile(r"\bdebug\.")),
+    ("skipKernelTC", re.compile(r"\bskipKernelTC\b")),
+    ("moreLeanArgs", re.compile(r"\bmoreLeanArgs\b")),
+    ("weakLeanArgs", re.compile(r"\bweakLeanArgs\b")),
+    ("leanOptions_debug", re.compile(r"\bleanOptions\b[^\n]*\bdebug\b")),
+    ("leanOptions_debug", re.compile(r"\bleanOptions\s*:=\s*#\[[^\]]*\bdebug\b", re.DOTALL)),
+)
+
+_LAKEFILE_LEAN_IO_RE = re.compile(r"\b(?:IO|System\.Process|Process\.spawn)\b")
+
+
+def _strip_toml_comments(source: str) -> str:
+    """Blank TOML ``# ...`` comments outside quoted strings."""
+    out: list[str] = []
+    i = 0
+    n = len(source)
+    quote: str | None = None
+    while i < n:
+        ch = source[i]
+        if quote is not None:
+            out.append(ch)
+            if ch == "\\" and quote == '"' and i + 1 < n:
+                out.append(source[i + 1])
+                i += 2
+                continue
+            if ch == quote:
+                quote = None
+            i += 1
+        elif ch in ('"', "'"):
+            quote = ch
+            out.append(ch)
+            i += 1
+        elif ch == "#":
+            while i < n and source[i] != "\n":
+                out.append(" ")
+                i += 1
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
+def _is_within_dir(path: Path, root_resolved: Path) -> bool:
+    try:
+        path.resolve().relative_to(root_resolved)
+        return True
+    except (ValueError, RuntimeError, OSError):
+        return False
+
+
+def _classify_symlink(path: Path, root_resolved: Path) -> str:
+    """Return a deterministic hazard label for any symlink entry."""
+    if not _is_within_dir(path, root_resolved):
+        return "symlink_escape"
+    if not path.exists():
+        return "dangling_symlink"
+    return "symlink"
+
+
+def scan_project_hazards(proj: Path) -> dict[str, Any]:
+    """Scan Challenge.lean, Solution.lean, all auxiliary *.lean files, and lakefile.{toml,lean}."""
+    proj = Path(proj)
+    proj_resolved = proj.resolve()
+    ch_path = proj / "Challenge.lean"
+    sol_path = proj / "Solution.lean"
+    ch_src = ch_path.read_text(encoding="utf-8", errors="replace") if (not ch_path.is_symlink() and ch_path.is_file()) else ""
+    sol_src = sol_path.read_text(encoding="utf-8", errors="replace") if (not sol_path.is_symlink() and sol_path.is_file()) else ""
+    result = scan_lean_hazards(ch_src, sol_src)
+    if ch_path.is_symlink():
+        result["challenge_hazards"].append(_classify_symlink(ch_path, proj_resolved))
+    if sol_path.is_symlink():
+        result["solution_hazards"].append(_classify_symlink(sol_path, proj_resolved))
+
+    aux_hazards: list[str] = []
+    if proj.is_dir():
+        for dirpath_str, dirnames, filenames in os.walk(proj, followlinks=False):
+            dirpath = Path(dirpath_str)
+            kept_dirs: list[str] = []
+            for dname in sorted(dirnames):
+                if dname == ".lake":
+                    continue
+                sub = dirpath / dname
+                rel_dir = sub.relative_to(proj).as_posix()
+                if sub.is_symlink():
+                    tag = f"{rel_dir}:symlink_dir" if _is_within_dir(sub, proj_resolved) else f"{rel_dir}:symlink_escape"
+                    aux_hazards.append(tag)
+                    continue
+                kept_dirs.append(dname)
+            dirnames[:] = kept_dirs
+
+            for fname in sorted(filenames):
+                fp = dirpath / fname
+                rel_posix = fp.relative_to(proj).as_posix()
+                if fp.name.startswith("_Heurisma"):
+                    continue
+                if rel_posix in ("Challenge.lean", "Solution.lean", "lakefile.lean", "lakefile.toml"):
+                    continue
+                if fp.is_symlink():
+                    aux_hazards.append(f"{rel_posix}:{_classify_symlink(fp, proj_resolved)}")
+                    continue
+                if fp.suffix != ".lean" or not fp.is_file():
+                    continue
+                aux_src = fp.read_text(encoding="utf-8", errors="replace")
+                aux_clean, aux_bal = _strip_with_state(aux_src)
+                if not aux_bal:
+                    aux_hazards.append(f"{rel_posix}:unterminated_comment_or_string")
+                for label, pat in _SOLUTION_HAZARD_PATTERNS:
+                    if pat.search(aux_clean):
+                        aux_hazards.append(f"{rel_posix}:{label}")
+
+    lakefile_hazards: list[str] = []
+    toml_path = proj / "lakefile.toml"
+    if toml_path.is_symlink():
+        lakefile_hazards.append(f"lakefile.toml:{_classify_symlink(toml_path, proj_resolved)}")
+    elif toml_path.is_file():
+        toml_clean = _strip_toml_comments(toml_path.read_text(encoding="utf-8", errors="replace"))
+        for label, pat in _TOML_HAZARD_PATTERNS:
+            if pat.search(toml_clean):
+                tag = f"lakefile.toml:{label}"
+                if tag not in lakefile_hazards:
+                    lakefile_hazards.append(tag)
+
+    llean_path = proj / "lakefile.lean"
+    if llean_path.is_symlink():
+        lakefile_hazards.append(f"lakefile.lean:{_classify_symlink(llean_path, proj_resolved)}")
+    elif llean_path.is_file():
+        llean_src = llean_path.read_text(encoding="utf-8", errors="replace")
+        llean_nocomment, llean_bal = _strip_with_state(llean_src, strip_strings=False)
+        llean_code, _ = _strip_with_state(llean_src, strip_strings=True)
+        if not llean_bal:
+            lakefile_hazards.append("lakefile.lean:unterminated_comment_or_string")
+        for label, pat in _LAKEFILE_LEAN_ARG_PATTERNS:
+            if pat.search(llean_nocomment):
+                tag = f"lakefile.lean:{label}"
+                if tag not in lakefile_hazards:
+                    lakefile_hazards.append(tag)
+        for label, pat in _SOLUTION_HAZARD_PATTERNS:
+            if pat.search(llean_code):
+                tag = f"lakefile.lean:{label}"
+                if tag not in lakefile_hazards:
+                    lakefile_hazards.append(tag)
+        if _LAKEFILE_LEAN_IO_RE.search(llean_code):
+            lakefile_hazards.append("lakefile.lean:lakefile_io")
+
+    result["aux_hazards"] = aux_hazards
+    result["lakefile_hazards"] = lakefile_hazards
+    result["clean"] = bool(
+        not result["solution_hazards"]
+        and not result["challenge_hazards"]
+        and not result["vacuous_or_trivial"]
+        and not aux_hazards
+        and not lakefile_hazards
+    )
+    return result
 
 
 def _sanitize_lean_fragment(text: str, field: str) -> str:
@@ -733,8 +1172,412 @@ def init_project(
     return proj
 
 
-_AXIOMS_LIST_RE = re.compile(r"'([^']+)'\s+depends on axioms:\s*\[([^\]]*)\]")
-_AXIOMS_NONE_RE = re.compile(r"'([^']+)'\s+does not depend on any axioms")
+_REPLAY_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.']*$")
+_THM_AXIOMS_LINE_RE = re.compile(r"^HEURISMA_THM_AXIOMS\s+(.+?)\s+(\S+)\s*$")
+VACUITY_HEARTBEATS = 20000  # bounded search per statement (Lean's default limit is 200000)
+_REPLAY_MARKER_KEYS = {
+    "HEURISMA_CH_DECL": "decls",
+    "HEURISMA_CH_SORRY": "sorry_decls",
+    "HEURISMA_PAIR": "pairs",
+    "HEURISMA_CH_UNPROVED": "unproved",
+    "HEURISMA_VACUOUS": "vacuous",
+}
+
+
+def _replay_name_lit(qual: str) -> str:
+    """Render a dotted Lean name as a Lean expression ``nameOf ["A", "b c"]`` safe to embed in the replay script."""
+    if qual.count("«") != qual.count("»"):
+        raise FormalError(f"Unsafe Lean name in replay pair: {qual!r}")
+    atoms: list[str] = []
+    for part in _split_lean_name(qual):
+        atom = part[1:-1] if part.startswith("«") and part.endswith("»") else part
+        if not atom or "«" in atom or "»" in atom or '"' in atom or "\\" in atom or not atom.isprintable():
+            raise FormalError(f"Unsafe Lean name in replay pair: {qual!r}")
+        atoms.append(atom)
+    return "nameOf [" + ", ".join(f'"{a}"' for a in atoms) + "]"
+
+
+def _parse_replay_markers(stdout: str) -> dict[str, list[Any]]:
+    """Collect tab-separated HEURISMA_* audit lines the replay script prints from the compiled environment."""
+    out: dict[str, list[Any]] = {key: [] for key in _REPLAY_MARKER_KEYS.values()}
+    for line in stdout.splitlines():
+        fields = line.rstrip("\r").split("\t")
+        key = _REPLAY_MARKER_KEYS.get(fields[0])
+        if key is None:
+            continue
+        if key in ("decls", "pairs") and len(fields) == 3:
+            out[key].append((fields[1], fields[2]))
+        elif key in ("sorry_decls", "unproved", "vacuous") and len(fields) == 2:
+            out[key].append(fields[1])
+    return out
+
+
+def _strip_guillemets(name: str) -> str:
+    return name.replace("«", "").replace("»", "")
+_REPLAY_UNAVAILABLE_RE = re.compile(
+    r"(?:Lean\.Replay.*(?:does not exist|not found|unknown|bad import)"
+    r"|(?:unknown|bad import|file not found|does not exist).*Lean\.Replay"
+    r"|unknown (?:identifier|constant) '?(?:Lean\.)?Environment\.replay'?)",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def _collect_local_lean_modules(proj: Path) -> list[str]:
+    """Collect dotted Lean module names for all non-lakefile *.lean files under proj."""
+    modules: list[str] = ["Challenge", "Solution"]
+    if not proj.is_dir():
+        return modules
+    for dirpath_str, dirnames, filenames in os.walk(proj, followlinks=False):
+        dirpath = Path(dirpath_str)
+        dirnames[:] = sorted(d for d in dirnames if d != ".lake" and not (dirpath / d).is_symlink())
+        for fname in sorted(filenames):
+            fp = dirpath / fname
+            if fp.is_symlink() or fp.suffix != ".lean" or fname.startswith("_Heurisma"):
+                continue
+            rel = fp.relative_to(proj)
+            if rel.as_posix() == "lakefile.lean":
+                continue
+            mod_name = ".".join(rel.with_suffix("").parts)
+            if _REPLAY_IDENT_RE.fullmatch(mod_name) and mod_name not in modules:
+                modules.append(mod_name)
+    return modules
+
+
+def _build_replay_script(thm_pairs: list[tuple[str, str]], local_modules: list[str] | None = None) -> str:
+    """Build an isolated Lean 4 replay script that replays only local modules against trusted base imports.
+
+    Besides re-checking the expected ``thm_pairs`` (from the source text), the script audits the compiled
+    environment itself: every constant of a local non-Solution module that depends on ``sorryAx`` must be a
+    proposition proved by ``Solution.<same path>`` (or ``..._proof``; a ``private`` name pairs by its user
+    name). Internal names are never exempt: a sorry body is discarded, so "used by a paired root" proves
+    nothing (a ``private def helper : False := sorry`` used inside one would otherwise slip). Anything else is printed as
+    ``HEURISMA_CH_UNPROVED`` and the script fails, so a hidden or mis-parsed Challenge statement can never be
+    left unproved while the project reports ``kernel-verified``.
+    """
+    pair_items = [f"({_replay_name_lit(ch_qual)}, {_replay_name_lit(sol_qual)})" for ch_qual, sol_qual in thm_pairs]
+    pairs_lit = ", ".join(pair_items)
+
+    mod_list: list[str] = ["Challenge", "Solution"]
+    for mod in local_modules or []:
+        if not _REPLAY_IDENT_RE.fullmatch(mod):
+            raise FormalError(f"Unsafe module identifier in replay list: {mod!r}")
+        if mod not in mod_list:
+            mod_list.append(mod)
+    local_mods_lit = ", ".join(f'parseDottedName "{m}"' for m in mod_list)
+
+    lines = [
+        "import Lean",
+        "import Lean.Replay",
+        "",
+        "open Lean",
+        "",
+        "private def parseDottedName (s : String) : Name :=",
+        '  (s.splitOn ".").foldl (fun acc seg => if seg.isEmpty then acc else Name.str acc seg) Name.anonymous',
+        "",
+        "private def nameOf (segs : List String) : Name :=",
+        "  segs.foldl Name.str Name.anonymous",
+        "",
+        "private def toSolutionName (c : Name) : Name :=",
+        "  let comps := c.components",
+        "  let rest := match comps with",
+        "    | hd :: tl => if hd == `Challenge then tl else comps",
+        "    | [] => []",
+        "  rest.foldl Name.append `Solution",
+        "",
+        "private def kindOf : ConstantInfo → String",
+        '  | .thmInfo _ => "theorem"',
+        '  | .defnInfo _ => "def"',
+        '  | .axiomInfo _ => "axiom"',
+        '  | .opaqueInfo _ => "opaque"',
+        '  | .inductInfo _ => "inductive"',
+        '  | .ctorInfo _ => "constructor"',
+        '  | .recInfo _ => "recursor"',
+        '  | .quotInfo _ => "quot"',
+        "",
+        "/-- The statement's own binders are contradictory: `omega` closes `hyps → False` (bounded heartbeats).",
+        "    Only binders written in the statement count: the conclusion is never unfolded (`a ≠ b`, `¬ P` and a",
+        "    Prop-valued `def` stay conclusions), and a statement whose conclusion is `False` asserts the contradiction. -/",
+        "private def vacuousHyps (ty : Expr) : MetaM Bool :=",
+        "  Lean.Meta.forallTelescope ty fun xs body => do",
+        "    if body.consumeMData.isConstOf ``False then",
+        "      return false",
+        "    let mut hyps : List Expr := []",
+        "    for x in xs do",
+        "      if ← Lean.Meta.isProp (← Lean.Meta.inferType x) then",
+        "        hyps := hyps ++ [x]",
+        "    if hyps.isEmpty then",
+        "      return false",
+        "    let g ← Lean.Meta.mkFreshExprMVar (mkConst ``False)",
+        "    try",
+        "      Lean.Elab.Tactic.Omega.omega hyps g.mvarId!",
+        "      return true",
+        "    catch _ =>",
+        "      return false",
+        "",
+        "private def isLocalModule (localModNames : List Name) (buildPrefix : String) (modName : Name) : IO Bool := do",
+        "  if localModNames.contains modName then",
+        "    return true",
+        "  try",
+        "    let oleanPath ← findOLean modName",
+        "    let realPath ← IO.FS.realPath oleanPath",
+        "    return realPath.toString.startsWith buildPrefix",
+        "  catch _ =>",
+        "    return false",
+        "",
+        "private def checkTypeCompat (env : Environment) (chName solName : Name) : IO Unit := do",
+        "  let some chInfo := env.find? chName",
+        '    | throw <| IO.userError s!"HEURISMA_REPLAY_ERR: missing Challenge declaration {chName}"',
+        "  let some solInfo := env.find? solName",
+        '    | throw <| IO.userError s!"HEURISMA_REPLAY_ERR: missing Solution declaration {solName}"',
+        "  match solInfo with",
+        "  | .thmInfo _ => pure ()",
+        "  | .defnInfo d =>",
+        "    match d.safety with",
+        "    | DefinitionSafety.safe => pure ()",
+        '    | _ => throw <| IO.userError s!"HEURISMA_REPLAY_ERR: unsafe or partial declaration {solName}"',
+        '  | _ => throw <| IO.userError s!"HEURISMA_REPLAY_ERR: non-proof declaration {solName}"',
+        "  if chInfo.levelParams.length != solInfo.levelParams.length then",
+        '    throw <| IO.userError s!"HEURISMA_REPLAY_ERR: universe parameter arity mismatch for {chName} vs {solName}"',
+        "  let chLvls := chInfo.levelParams.map Level.param",
+        "  let solType := solInfo.instantiateTypeLevelParams chLvls",
+        "  match Kernel.isDefEq env {} chInfo.type solType with",
+        "  | .ok true => pure ()",
+        "  | .ok false =>",
+        '    throw <| IO.userError s!"HEURISMA_REPLAY_ERR: type mismatch between {chName} and {solName}"',
+        "  | .error _ =>",
+        '    throw <| IO.userError s!"HEURISMA_REPLAY_ERR: kernel error checking type equality for {chName} and {solName}"',
+        "",
+        "def main : IO Unit := do",
+        "  initSearchPath (← findSysroot)",
+        "  let cwdReal ← IO.FS.realPath (← IO.currentDir)",
+        '  let buildPrefix := (cwdReal / ".lake" / "build").toString',
+        f"  let localModNames : List Name := [{local_mods_lit}]",
+        "  let imports : Array Import := #[{ module := `Challenge }, { module := `Solution }]",
+        "  let loadedEnv ← Lean.importModules imports {} 0 false",
+        "  let mut localConsts : Std.HashMap Name ConstantInfo := {}",
+        "  let mut challengeSide : Array Name := #[]",
+        "  let mut baseImports : Array Import := #[]",
+        "  for modName in loadedEnv.header.moduleNames, modData in loadedEnv.header.moduleData do",
+        "    let isLocal ← isLocalModule localModNames buildPrefix modName",
+        "    if isLocal then",
+        "      for cName in modData.constNames, cInfo in modData.constants do",
+        "        localConsts := localConsts.insert cName cInfo",
+        "        if modName != `Solution then",
+        "          challengeSide := challengeSide.push cName",
+        "    else",
+        "      baseImports := baseImports.push { module := modName }",
+        "  if localConsts.isEmpty then",
+        '    throw <| IO.userError "HEURISMA_REPLAY_ERR: no local declarations found to replay"',
+        "  let baseEnv ←",
+        "    if baseImports.isEmpty then",
+        "      mkEmptyEnvironment 0",
+        "    else",
+        "      Lean.importModules baseImports {} 0 false",
+        "  let replayedEnv ← Lean.Environment.replay localConsts baseEnv",
+        '  let coreCtx : Lean.Core.Context := { fileName := "<heurisma-replay>", fileMap := default, options := {} }',
+        "  let coreState : Lean.Core.State := { env := replayedEnv }",
+        f"  let expected : List (Name × Name) := [{pairs_lit}]",
+        "  let mut userToConst : Std.HashMap Name Name := {}",
+        "  for c in challengeSide do",
+        "    userToConst := userToConst.insert ((privateToUserName? c).getD c) c",
+        "  let mut pairs : Array (Name × Name) := #[]",
+        "  for (chUser, solName) in expected do",
+        "    let p := (userToConst.getD chUser chUser, solName)",
+        "    if !pairs.contains p then",
+        "      pairs := pairs.push p",
+        "  let mut unproved : Array Name := #[]",
+        "  for c in challengeSide do",
+        "    let some info := replayedEnv.find? c | continue",
+        "    let user := (privateToUserName? c).getD c",
+        "    if !user.isInternal then",
+        '      IO.println s!"HEURISMA_CH_DECL\t{user}\t{kindOf info}"',
+        "    let (chAx, _) ← Lean.Core.CoreM.toIO (Lean.collectAxioms c) coreCtx coreState",
+        "    if chAx.contains ``sorryAx then",
+        '      IO.println s!"HEURISMA_CH_SORRY\t{user}"',
+        "      let (isP, _) ← Lean.Core.CoreM.toIO ((Lean.Meta.isProp info.type).run' {} {}) coreCtx coreState",
+        "      let s1 := toSolutionName user",
+        '      let s2 := s1.appendAfter "_proof"',
+        "      if !isP || user.isInternal then",
+        "        unproved := unproved.push user",
+        "      else if pairs.any (·.1 == c) then",
+        "        pure ()",
+        "      else if replayedEnv.contains s1 then",
+        "        if !pairs.contains (c, s1) then",
+        "          pairs := pairs.push (c, s1)",
+        "      else if replayedEnv.contains s2 then",
+        "        if !pairs.contains (c, s2) then",
+        "          pairs := pairs.push (c, s2)",
+        "      else",
+        "        unproved := unproved.push user",
+        "  if !unproved.isEmpty then",
+        "    for u in unproved do",
+        '      IO.println s!"HEURISMA_CH_UNPROVED\t{u}"',
+        '    throw <| IO.userError s!"HEURISMA_REPLAY_ERR: unproved Challenge declaration(s): {unproved.toList}"',
+        f'  let vacCtx : Lean.Core.Context := {{ fileName := "<heurisma-vacuity>", fileMap := default, options := {{}}, maxHeartbeats := {VACUITY_HEARTBEATS} * 1000 }}',
+        "  let mut vacuous : Array Name := #[]",
+        "  for (chName, _) in pairs do",
+        "    if let some chInfo := replayedEnv.find? chName then",
+        "      let r ← try",
+        "          let (v, _) ← Lean.Core.CoreM.toIO ((vacuousHyps chInfo.type).run' {} {}) vacCtx coreState",
+        "          pure v",
+        "        catch _ => pure false",
+        "      if r then",
+        "        let user := (privateToUserName? chName).getD chName",
+        '        IO.println s!"HEURISMA_VACUOUS\t{user}"',
+        "        vacuous := vacuous.push user",
+        "  if !vacuous.isEmpty then",
+        '    throw <| IO.userError s!"HEURISMA_REPLAY_ERR: vacuous hypotheses in {vacuous.toList}"',
+        "  for (chName, solName) in pairs do",
+        "    checkTypeCompat replayedEnv chName solName",
+        '    IO.println s!"HEURISMA_PAIR\t{(privateToUserName? chName).getD chName}\t{solName}"',
+        "    let (axArr, _) ← Lean.Core.CoreM.toIO (Lean.collectAxioms solName) coreCtx coreState",
+        "    let axStrs := axArr.toList.map (fun n => n.toString)",
+        '    let axJoined := if axStrs.isEmpty then "NONE" else String.intercalate "," axStrs',
+        '    IO.println s!"HEURISMA_THM_AXIOMS\t{solName}\t{axJoined}"',
+        '  IO.println "HEURISMA_REPLAY_OK"',
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def _run_independent_kernel_replay(
+    work_proj: Path,
+    *,
+    lake_bin: Path,
+    lean_bin: Path | None,
+    thm_pairs: list[tuple[str, str]],
+    sandbox: list[str],
+    run_env: Mapping[str, str],
+    timeout: int,
+) -> dict[str, Any]:
+    """Replay Challenge/Solution .olean modules in a clean kernel environment without running user macros/initializers."""
+    replay_file = work_proj / "_HeurismaKernelReplay.lean"
+    local_modules = _collect_local_lean_modules(work_proj)
+    replay_file.write_text(_build_replay_script(thm_pairs, local_modules=local_modules), encoding="utf-8")
+    try:
+        lean_arg = str(lean_bin) if lean_bin is not None else "lean"
+        cmd = sandbox + [str(lake_bin), "env", lean_arg, "--run", str(replay_file.name)]
+        proc = subprocess.run(
+            cmd,
+            cwd=work_proj,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=min(timeout, 120),
+            env=dict(run_env),
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError, subprocess.TimeoutExpired) as exc:
+        return {
+            "status": "failed_kernel_replay",
+            "axioms_used": [],
+            "thm_axioms": {},
+            "diagnostics": f"kernel replay subprocess failed: {exc}",
+        }
+    finally:
+        replay_file.unlink(missing_ok=True)
+
+    stdout = proc.stdout or ""
+    stderr = proc.stderr or ""
+    combined_out = (stdout + "\n" + stderr).strip()
+
+    if proc.returncode != 0 and "HEURISMA_REPLAY_OK" not in stdout and _REPLAY_UNAVAILABLE_RE.search(combined_out):
+        return {
+            "status": "unverified_replay_unavailable",
+            "axioms_used": [],
+            "thm_axioms": {},
+            "diagnostics": combined_out[-400:],
+        }
+
+    replay_ok = False
+    thm_axioms: dict[str, list[str]] = {}
+    for line in stdout.splitlines():
+        sline = line.strip()
+        if sline == "HEURISMA_REPLAY_OK":
+            replay_ok = True
+            continue
+        m_ax = _THM_AXIOMS_LINE_RE.match(sline)
+        if m_ax:
+            sol_q = m_ax.group(1)
+            raw_ax = m_ax.group(2)
+            parsed = [] if raw_ax == "NONE" else [t.strip() for t in raw_ax.split(",") if t.strip()]
+            existing = thm_axioms.setdefault(sol_q, [])
+            for ax in parsed:
+                if ax not in existing:
+                    existing.append(ax)
+
+    markers = _parse_replay_markers(stdout)
+    accounted = {_strip_guillemets(k) for k in thm_axioms}
+    expected_sols = [sol_q for _, sol_q in thm_pairs]
+    all_accounted = bool(expected_sols) and all(_strip_guillemets(sq) in accounted for sq in expected_sols)
+    if markers["vacuous"]:
+        return {
+            "status": "failed_vacuous_hypotheses",
+            "axioms_used": [],
+            "thm_axioms": thm_axioms,
+            "markers": markers,
+            "diagnostics": "; ".join(
+                f"vacuous hypotheses in {n}: omega derives False from its premises" for n in markers["vacuous"]
+            ),
+        }
+    if markers["unproved"]:
+        return {
+            "status": "failed_kernel_replay",
+            "axioms_used": [],
+            "thm_axioms": thm_axioms,
+            "markers": markers,
+            "diagnostics": "; ".join(f"unproved Challenge declaration {n}" for n in markers["unproved"]),
+        }
+    if proc.returncode != 0 or not replay_ok or not all_accounted:
+        return {
+            "status": "failed_kernel_replay",
+            "axioms_used": [],
+            "thm_axioms": thm_axioms,
+            "markers": markers,
+            "diagnostics": combined_out[-400:],
+        }
+
+    axioms_used: list[str] = []
+    for axs in thm_axioms.values():
+        for ax in axs:
+            if ax not in axioms_used:
+                axioms_used.append(ax)
+    return {
+        "status": "ok",
+        "axioms_used": axioms_used,
+        "thm_axioms": thm_axioms,
+        "markers": markers,
+        "diagnostics": "",
+    }
+
+
+def _run_comparator(
+    work_proj: Path,
+    *,
+    comp_bin: Path,
+    theorem_names: list[str],
+    sandbox: list[str],
+    run_env: Mapping[str, str],
+    timeout: int,
+) -> tuple[str, str, str]:
+    _write_comparator_config(work_proj, theorem_names)
+    try:
+        c_cmd = sandbox + [str(comp_bin), str(work_proj / "comparator.json")]
+        c_proc = subprocess.run(
+            c_cmd,
+            cwd=work_proj,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=min(timeout, 120),
+            env=dict(run_env),
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError, subprocess.TimeoutExpired) as exc:
+        return "failed_comparator", "comparator", f"comparator subprocess failed: {exc}"
+    if c_proc.returncode == 0:
+        return "comparator-verified", "comparator", ""
+    diag = (c_proc.stderr or c_proc.stdout or "").strip()[-400:]
+    return "failed_comparator", "comparator", diag
 
 
 def _upsert_formal_proofs_csv(csv_path: Path, row: dict[str, str]) -> None:
@@ -743,7 +1586,7 @@ def _upsert_formal_proofs_csv(csv_path: Path, row: dict[str, str]) -> None:
         try:
             with csv_path.open(encoding="utf-8-sig", newline="") as fh:
                 existing = list(csv.DictReader(fh))
-        except (OSError, csv.Error):
+        except (OSError, csv.Error, UnicodeDecodeError):
             existing = []
     replaced = False
     out_rows: list[dict[str, str]] = []
@@ -815,12 +1658,12 @@ def check_project(
 
     ch_clean, _ = _strip_with_state(ch_src)
     sol_clean, _ = _strip_with_state(sol_src)
-    hazards = scan_lean_hazards(ch_src, sol_src)
+    hazards = scan_project_hazards(proj)
     paired_ok, pair_errors, sig_warnings, thm_pairs = resolve_theorem_pairs(ch_clean, sol_clean)
 
-    sol_has_ns = bool(re.search(r"\bnamespace\s+Solution\b", sol_clean))
     target_theorems = hazards["challenge_theorems"] or hazards["solution_theorems"]
     primary_thm = target_theorems[0] if target_theorems else "main_claim"
+    csv_theorem_name = ";".join(target_theorems) if target_theorems else primary_thm
 
     lake_bin, lean_bin = find_lake(env)
     comp_bin = find_comparator(env)
@@ -829,6 +1672,8 @@ def check_project(
     lean_version = ""
     verification_mode = "none"
     axioms_used: list[str] = []
+    thm_axioms_map: dict[str, list[str]] = {}
+    replay_markers: dict[str, list[Any]] = {}
     sorries = int(hazards["sorries"])
     build_stderr = ""
 
@@ -859,33 +1704,44 @@ def check_project(
             run_env["GIT_CONFIG_KEY_0"] = "protocol.allow"
             run_env["GIT_CONFIG_VALUE_0"] = "never"
 
-        if lean_bin is not None:
-            try:
-                ver_proc = subprocess.run(
-                    [str(lean_bin), "--version"],
-                    cwd=proj,
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    timeout=15,
-                    env=run_env,
-                    check=False,
-                )
-                ver_out = (ver_proc.stdout or ver_proc.stderr).strip()
-                lean_version = ver_out.splitlines()[0] if ver_out else "unknown"
-            except (OSError, subprocess.SubprocessError):
-                lean_version = "unknown"
-        else:
-            lean_version = "unknown"
+        def _ignore_copy_entries(directory: str, names: list[str]) -> set[str]:
+            dir_path = Path(directory)
+            return {
+                name
+                for name in names
+                if name in (".lake", "__pycache__") or name.endswith(".pyc") or (dir_path / name).is_symlink()
+            }
 
         with tempfile.TemporaryDirectory() as tmp_lean:
+            work_proj = Path(tmp_lean) / clean_slug
+            shutil.copytree(proj, work_proj, symlinks=True, ignore=_ignore_copy_entries)
             run_env["TMPDIR"] = tmp_lean
-            sandbox = [str(landrun_bin), "--ro", "/", "--rw", str(proj), "--rw", tmp_lean] if landrun_bin is not None else []
+
+            if lean_bin is not None:
+                try:
+                    ver_proc = subprocess.run(
+                        [str(lean_bin), "--version"],
+                        cwd=work_proj,
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        timeout=15,
+                        env=run_env,
+                        check=False,
+                    )
+                    ver_out = (ver_proc.stdout or ver_proc.stderr).strip()
+                    lean_version = ver_out.splitlines()[0] if ver_out else "unknown"
+                except (OSError, subprocess.SubprocessError):
+                    lean_version = "unknown"
+            else:
+                lean_version = "unknown"
+
+            sandbox = [str(landrun_bin), "--ro", "/", "--rw", str(work_proj), "--rw", tmp_lean] if landrun_bin is not None else []
             build_cmd = sandbox + [str(lake_bin), "build"]
             try:
                 b_proc = subprocess.run(
                     build_cmd,
-                    cwd=proj,
+                    cwd=work_proj,
                     capture_output=True,
                     text=True,
                     encoding="utf-8",
@@ -907,100 +1763,58 @@ def check_project(
                     status = "failed_build"
                     build_stderr = (b_proc.stderr or b_proc.stdout or "").strip()[-400:]
                 else:
-                    # P-01: Emit kernel definitional-equality witness `_heurisma_same_stmt (@<chal>) (@<sol>)`
-                    audit_file = proj / "_HeurismaAxiomAudit.lean"
-                    audit_lines = [
-                        "import Challenge",
-                        "import Solution",
-                        "def _heurisma_same_stmt {P : Prop} (_ : P) (proof : P) : P := proof",
-                    ]
-                    sol_thms = hazards["solution_theorems"] or [primary_thm]
-                    if thm_pairs:
-                        for p_idx, (ch_qual, sol_qual) in enumerate(thm_pairs, start=1):
-                            audit_lines.append(
-                                f"def _heurisma_witness_{p_idx} := _heurisma_same_stmt (@{ch_qual}) (@{sol_qual})"
+                    replay_res = _run_independent_kernel_replay(
+                        work_proj,
+                        lake_bin=lake_bin,
+                        lean_bin=lean_bin,
+                        thm_pairs=thm_pairs,
+                        sandbox=sandbox,
+                        run_env=run_env,
+                        timeout=timeout,
+                    )
+                    r_status = replay_res["status"]
+                    replay_markers = dict(replay_res.get("markers") or {})
+                    if r_status in ("failed_kernel_replay", "failed_vacuous_hypotheses"):
+                        status = r_status
+                        build_stderr = replay_res["diagnostics"] or "Independent Lean kernel replay did not succeed."
+                    elif r_status == "unverified_replay_unavailable":
+                        if comp_bin is not None:
+                            status, verification_mode, build_stderr = _run_comparator(
+                                work_proj,
+                                comp_bin=comp_bin,
+                                theorem_names=hazards["challenge_theorems"],
+                                sandbox=sandbox,
+                                run_env=run_env,
+                                timeout=timeout,
                             )
-                            audit_lines.append(f"#print axioms {sol_qual}")
-                    else:
-                        for t_name in sol_thms:
-                            qual = f"Solution.{t_name}" if sol_has_ns else t_name
-                            audit_lines.append(f"#print axioms {qual}")
-
-                    audit_file.write_text("\n".join(audit_lines) + "\n", encoding="utf-8")
-                    ax_proc: Any = None
-                    try:
-                        lean_arg = str(lean_bin) if lean_bin is not None else "lean"
-                        ax_cmd = sandbox + [str(lake_bin), "env", lean_arg, str(audit_file.name)]
-                        ax_proc = subprocess.run(
-                            ax_cmd,
-                            cwd=proj,
-                            capture_output=True,
-                            text=True,
-                            encoding="utf-8",
-                            timeout=min(timeout, 60),
-                            env=run_env,
-                            check=False,
-                        )
-                    except (OSError, subprocess.SubprocessError, subprocess.TimeoutExpired) as exc:
-                        ax_proc = None
-                        status = "failed_axioms"
-                        build_stderr = f"axiom audit subprocess failed: {exc}"
-                    finally:
-                        audit_file.unlink(missing_ok=True)
-
-                    if ax_proc is not None:
-                        combined_out = (ax_proc.stdout or "") + "\n" + (ax_proc.stderr or "")
-                        parsed_any = False
-                        collected_ax: list[str] = []
-                        for m_list in _AXIOMS_LIST_RE.finditer(combined_out):
-                            parsed_any = True
-                            for tok in m_list.group(2).split(","):
-                                a = tok.strip()
-                                if a and a not in collected_ax:
-                                    collected_ax.append(a)
-                        if _AXIOMS_NONE_RE.search(combined_out):
-                            parsed_any = True
-                        axioms_used = collected_ax
-
-                        if ax_proc.returncode != 0 or not parsed_any:
-                            status = "failed_axioms"
-                            build_stderr = combined_out.strip()[-400:]
-                        else:
-                            non_std = [a for a in axioms_used if a not in STANDARD_LEAN_AXIOMS]
-                            if "sorryAx" in axioms_used:
-                                sorries = max(sorries, 1)
-                            if non_std:
-                                status = "failed_axioms"
-                            else:
+                            if status == "comparator-verified":
                                 _write_comparator_config(proj, hazards["challenge_theorems"])
-                                if comp_bin is not None and (proj / "comparator.json").is_file():
-                                    try:
-                                        c_cmd = sandbox + [str(comp_bin), str(proj / "comparator.json")]
-                                        c_proc = subprocess.run(
-                                            c_cmd,
-                                            cwd=proj,
-                                            capture_output=True,
-                                            text=True,
-                                            encoding="utf-8",
-                                            timeout=min(timeout, 120),
-                                            env=run_env,
-                                            check=False,
-                                        )
-                                    except (OSError, subprocess.SubprocessError, subprocess.TimeoutExpired) as exc:
-                                        verification_mode = "comparator"
-                                        status = "failed_comparator"
-                                        build_stderr = f"comparator subprocess failed: {exc}"
-                                    else:
-                                        if c_proc.returncode == 0:
-                                            verification_mode = "comparator"
-                                            status = "comparator-verified"
-                                        else:
-                                            verification_mode = "comparator"
-                                            status = "failed_comparator"
-                                            build_stderr = (c_proc.stderr or c_proc.stdout or "").strip()[-400:]
-                                else:
-                                    verification_mode = "kernel-defeq"
-                                    status = "kernel-verified"
+                        else:
+                            status = "unverified_replay_unavailable"
+                            build_stderr = replay_res["diagnostics"]
+                    else:
+                        axioms_used = list(replay_res["axioms_used"])
+                        thm_axioms_map = dict(replay_res["thm_axioms"])
+                        if "sorryAx" in axioms_used:
+                            sorries = max(sorries, 1)
+                        non_std = [a for a in axioms_used if a not in STANDARD_LEAN_AXIOMS]
+                        if non_std:
+                            status = "failed_axioms"
+                        elif comp_bin is not None:
+                            status, verification_mode, build_stderr = _run_comparator(
+                                work_proj,
+                                comp_bin=comp_bin,
+                                theorem_names=hazards["challenge_theorems"],
+                                sandbox=sandbox,
+                                run_env=run_env,
+                                timeout=timeout,
+                            )
+                            if status == "comparator-verified":
+                                _write_comparator_config(proj, hazards["challenge_theorems"])
+                        else:
+                            verification_mode = "kernel-defeq"
+                            status = "kernel-verified"
+                            _write_comparator_config(proj, hazards["challenge_theorems"])
 
     # FMT-13: enforce the tier/status ceiling BEFORE any registry side effect so `--register` is atomic.
     if register_tier is not None:
@@ -1012,10 +1826,61 @@ def check_project(
                 f"only 'kernel-verified' or 'comparator-verified' proofs (0 sorry in Solution.lean, standard axioms) can exceed Tier 3 ([Preliminary])."
             )
 
+    ch_quals = _qualified_theorem_names(ch_clean)
+    sol_quals = _qualified_theorem_names(sol_clean)
+    ch_sigs = extract_theorem_signatures(ch_clean)
+    pair_by_ch = dict(thm_pairs)
+    theorems_meta: list[dict[str, Any]] = []
+    env_pairs = [(str(c), str(s)) for c, s in replay_markers.get("pairs") or []]
+    env_kinds = {str(c): str(k) for c, k in replay_markers.get("decls") or []}
+    ch_sigs_q = _qualified_signatures(ch_clean)
+    if env_pairs:  # names from the compiled Lean environment are authoritative (D1/D2/D3)
+        for ch_q, sol_q in env_pairs:
+            entry: dict[str, Any] = {
+                "name": _split_lean_name(ch_q)[-1],
+                "challenge_name": ch_q,
+                "qualified_name": sol_q,
+                "kind": env_kinds.get(ch_q, "theorem"),
+                "axioms": list(thm_axioms_map.get(sol_q, [])),
+                "paired": True,
+            }
+            sig = ch_sigs_q.get(ch_q) or ch_sigs_q.get(_strip_guillemets(ch_q))
+            if sig is not None:
+                entry["signature_sha256"] = hashlib.sha256(_normalize_sig_for_hash(sig).encode("utf-8")).hexdigest()
+            theorems_meta.append(entry)
+    elif hazards["challenge_theorems"]:
+        for ch_short in hazards["challenge_theorems"]:
+            ch_q = ch_quals.get(ch_short, ch_short)
+            sol_q = pair_by_ch.get(ch_q, "")
+            is_paired = bool(sol_q)
+            entry = {
+                "name": ch_short,
+                "qualified_name": sol_q,
+                "axioms": list(thm_axioms_map.get(sol_q, [])) if is_paired else [],
+                "paired": is_paired,
+            }
+            if ch_short in ch_sigs:
+                entry["signature_sha256"] = hashlib.sha256(
+                    _normalize_sig_for_hash(ch_sigs[ch_short]).encode("utf-8")
+                ).hexdigest()
+            theorems_meta.append(entry)
+    else:
+        for sol_short in hazards["solution_theorems"]:
+            sol_q = sol_quals.get(sol_short, sol_short)
+            theorems_meta.append(
+                {
+                    "name": sol_short,
+                    "qualified_name": sol_q,
+                    "axioms": list(thm_axioms_map.get(sol_q, [])),
+                    "paired": False,
+                }
+            )
+
     now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     verify_record: dict[str, Any] = {
         "slug": clean_slug,
         "theorem_name": primary_thm,
+        "theorems": theorems_meta,
         "challenge_sha256": ch_sha,
         "solution_sha256": sol_sha,
         "toolchain": toolchain,
@@ -1030,12 +1895,16 @@ def check_project(
         "hazards": {
             "solution_hazards": hazards["solution_hazards"],
             "challenge_hazards": hazards["challenge_hazards"],
+            "aux_hazards": hazards["aux_hazards"],
+            "lakefile_hazards": hazards["lakefile_hazards"],
             "vacuous_or_trivial": hazards["vacuous_or_trivial"],
             "trivial_proof_warnings": hazards["trivial_proof_warnings"],
-            "unused_hypothesis_warnings": hazards["unused_hypothesis_warnings"],
         },
         "verified_utc": now_utc,
     }
+    if replay_markers:
+        verify_record["challenge_sorry_decls"] = len(replay_markers.get("sorry_decls") or [])
+        verify_record["unproved_challenge_decls"] = [str(n) for n in replay_markers.get("unproved") or []]
     if build_stderr:
         verify_record["diagnostics"] = build_stderr
 
@@ -1047,7 +1916,7 @@ def check_project(
     csv_row = {
         "proof_id": proof_id,
         "slug": clean_slug,
-        "theorem_name": primary_thm,
+        "theorem_name": csv_theorem_name,
         "challenge_file": f"appendix/formal/{clean_slug}/Challenge.lean",
         "challenge_sha256": ch_sha,
         "solution_file": f"appendix/formal/{clean_slug}/Solution.lean",
@@ -1063,6 +1932,11 @@ def check_project(
     _upsert_formal_proofs_csv(appendix / FORMAL_PROOFS_CSV, csv_row)
     verify_record["proof_id"] = csv_row["proof_id"]
     return verify_record
+
+
+def _utc_today() -> str:
+    """Today's date in UTC, the clock every other Heurisma tool stamps rows with."""
+    return datetime.now(timezone.utc).date().isoformat()
 
 
 def register_formal_source(
@@ -1100,8 +1974,11 @@ def register_formal_source(
 
     reg_csv = appendix / FORMAL_PROOFS_CSV
     if reg_csv.is_file():
-        with reg_csv.open(encoding="utf-8-sig", newline="") as fh:
-            rows = list(csv.DictReader(fh))
+        try:
+            with reg_csv.open(encoding="utf-8-sig", newline="") as fh:
+                rows = list(csv.DictReader(fh))
+        except (OSError, csv.Error, UnicodeDecodeError) as exc:
+            raise FormalError(f"Could not read {reg_csv}: {exc}") from exc
         for r in rows:
             if (r.get("slug") or "").strip() == clean_slug:
                 r["proof_id"] = claim_id
@@ -1110,13 +1987,26 @@ def register_formal_source(
 
     sol_sha_full = str(verify_data["solution_sha256"])
     sol_sha12 = sol_sha_full[:12]
-    today = as_of or date.today().isoformat()
+    today = as_of or _utc_today()
     now_utc = str(verify_data.get("verified_utc") or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
     rel_url = f"appendix/formal/{clean_slug}/Solution.lean"
     mode_tag = str(verify_data.get("verification_mode") or "kernel-defeq")
+    raw_theorems = verify_data.get("theorems")
+    thm_names = (
+        [str(t.get("name") or "").strip() for t in raw_theorems if isinstance(t, dict) and str(t.get("name") or "").strip()]
+        if isinstance(raw_theorems, list)
+        else []
+    )
+    if len(thm_names) > 1:
+        joined = ", ".join(thm_names)
+        thm_label = joined if (len(thm_names) <= 4 and len(joined) <= 80) else f"{thm_names[0]} +{len(thm_names) - 1} more"
+    elif len(thm_names) == 1:
+        thm_label = thm_names[0]
+    else:
+        thm_label = str(verify_data.get("theorem_name") or "main_claim")
     row_out: dict[str, str] = {
         "claim_id": claim_id,
-        "source_title": f"Lean 4 formal proof {clean_slug} ({verify_data.get('theorem_name', 'main_claim')}, {mode_tag}, sha256 {sol_sha12})",
+        "source_title": f"Lean 4 formal proof {clean_slug} ({thm_label}, {mode_tag}, sha256 {sol_sha12})",
         "url": rel_url,
         "tier": tier,
         "accessed_date": today[:10],
@@ -1130,22 +2020,34 @@ def register_formal_source(
     existing_src: list[dict[str, str]] = []
     cols = list(SOURCE_COLS)
     if sources_csv.is_file() and sources_csv.stat().st_size > 0:
-        with sources_csv.open(encoding="utf-8-sig", newline="") as fh:
-            reader = csv.DictReader(fh)
-            cols = list(reader.fieldnames or SOURCE_COLS)
-            for req_c in ("kind", "sha256"):
-                if req_c not in cols:
-                    cols.append(req_c)
-            existing_src = list(reader)
-    existing_src = [r for r in existing_src if (r.get("claim_id") or "").strip() != claim_id]
-    existing_src.append(row_out)
+        try:
+            with sources_csv.open(encoding="utf-8-sig", newline="") as fh:
+                reader = csv.DictReader(fh)
+                cols = list(reader.fieldnames or SOURCE_COLS)
+                for req_c in ("kind", "sha256"):
+                    if req_c not in cols:
+                        cols.append(req_c)
+                existing_src = list(reader)
+        except (OSError, csv.Error, UnicodeDecodeError) as exc:
+            raise FormalError(f"Could not read {sources_csv}: {exc}") from exc
+    replaced = False
+    out_src: list[dict[str, str]] = []
+    for r in existing_src:
+        if (r.get("claim_id") or "").strip() == claim_id:
+            if not replaced:
+                out_src.append(row_out)
+                replaced = True
+        else:
+            out_src.append(r)
+    if not replaced:
+        out_src.append(row_out)
 
     sources_csv.parent.mkdir(parents=True, exist_ok=True)
     tmp = sources_csv.with_suffix(".csv.tmp")
     with tmp.open("w", encoding="utf-8", newline="") as fh:
         w = csv.DictWriter(fh, fieldnames=cols, extrasaction="ignore", restval="", lineterminator="\n")
         w.writeheader()
-        w.writerows(existing_src)
+        w.writerows(out_src)
     tmp.replace(sources_csv)
     return row_out
 
@@ -1302,6 +2204,13 @@ def main(argv: list[str] | None = None) -> int:
                     f"formal_math check '{args.slug}': status={res['status']} mode={res['verification_mode']} "
                     f"sorries={res['sorries']} axioms={res['axioms']}"
                 )
+                if str(res.get("status") or "").startswith("failed_"):
+                    if res.get("diagnostics"):
+                        print(f"Diagnostics: {res['diagnostics']}", file=sys.stderr)
+                    print(
+                        f"Details saved to: {args.appendix / 'formal' / res['slug'] / 'verify.json'}",
+                        file=sys.stderr,
+                    )
             if res["status"] == "unverified_no_toolchain":
                 print(
                     "Note: Lean 4 (`lake`/`lean`) is not installed locally; recorded status='unverified_no_toolchain' (capped at Tier 3 / [Preliminary]).",

@@ -382,9 +382,10 @@ def _connector_fulltext_keys(report_dir: Path | None, saved_shas: set[str]) -> s
     except (OSError, csv.Error, UnicodeDecodeError):
         return set()
     return {
-        r.get("doi", "")
+        k
         for r in rows
         if (sha := (r.get("fulltext_sha256") or "").strip().lower()[:12]) and len(sha) == 12 and sha in saved_shas and r.get("doi")
+        for k in base.all_record_keys(r)
     }
 
 

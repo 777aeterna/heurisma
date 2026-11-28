@@ -17,7 +17,7 @@ NAME = "openalex"
 DEFAULT_URL = "https://api.openalex.org"
 SELECT = (
     "id,doi,title,publication_year,type,is_retracted,cited_by_count,language,has_fulltext,abstract_inverted_index,"
-    "authorships,primary_location,open_access"
+    "authorships,primary_location,best_oa_location,locations,open_access"
 )
 
 
@@ -47,7 +47,33 @@ def normalize(work: dict[str, Any]) -> Record:
         rec["is_oa"] = str(oa["is_oa"]).lower()
     rec["abstract"] = base.abstract_from_inverted_index(work.get("abstract_inverted_index"))
     rec["abstract_sha256"] = base.sha256_text(rec["abstract"]) if rec["abstract"] else ""
-    rec["oa_url"] = str(oa.get("oa_url") or loc.get("pdf_url") or "")
+    best_oa = base.as_dict(work.get("best_oa_location"))
+    locations = [item for item in base.as_list(work.get("locations")) if isinstance(item, dict)]
+    oa_candidates: list[str] = []
+    for raw_u in (oa.get("oa_url"), loc.get("pdf_url"), best_oa.get("pdf_url"), best_oa.get("landing_page_url")):
+        if isinstance(raw_u, str) and raw_u.strip():
+            oa_candidates.append(raw_u.strip())
+    lp_url = loc.get("landing_page_url")
+    if isinstance(lp_url, str) and "arxiv.org" in lp_url.lower():
+        oa_candidates.append(lp_url.strip())
+    for entry in locations:
+        pdf_u = str(entry["pdf_url"]) if isinstance(entry.get("pdf_url"), str) else ""
+        land_u = str(entry["landing_page_url"]) if isinstance(entry.get("landing_page_url"), str) else ""
+        is_entry_oa = bool(entry.get("is_oa"))
+        for candidate_u in (pdf_u, land_u):
+            u = candidate_u.strip()
+            if u and (is_entry_oa or "arxiv.org" in u.lower()):
+                oa_candidates.append(u)
+    rec["oa_urls"] = base.join_tokens(*oa_candidates)
+    first_oa = next(
+        (v.strip() for v in (oa.get("oa_url"), loc.get("pdf_url"), best_oa.get("pdf_url")) if isinstance(v, str) and v.strip()),
+        "",
+    )
+    if not first_oa and rec["oa_urls"]:
+        first_oa = rec["oa_urls"].split(";", 1)[0]
+    rec["oa_url"] = first_oa
+    alt_tokens = [f"arxiv:{aid}" for tok in [rec["doi"], *rec["oa_urls"].split(";")] if (aid := base.arxiv_id_from_doi(tok))]
+    rec["alt_ids"] = base.join_tokens(*alt_tokens, sort=True)
     rec["providers"] = NAME
     rec["via"] = "api"
     rec["retrieved_utc"] = base.local_data.utc_now()

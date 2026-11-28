@@ -1,0 +1,8 @@
+query_id,provider,query,filters,n_hits,retrieved_utc,raw_file
+Q1,openalex,Euclidean algorithm average number of divisions Porter Heilbronn,{},9,2026-11-28T14:34:40Z,appendix/data/papers/raw/openalex-d2ec98e8d66756a19a9afa20be84044a27aa8b9ffd9058a29c6daf53c1e57bd5-001.json
+Q2,openalex,Origins of the analysis of the Euclidean algorithm Shallit Lame,{},10,2026-11-28T14:35:24Z,appendix/data/papers/raw/openalex-56f34b166303c27bd81739f19e798b249cbd385c9c836836d4aa481d25c2d3b0-001.json
+Q3,openalex,Euclidean algorithm Porter constant Hensley Baladi Vallee,{},10,2026-11-28T14:35:26Z,appendix/data/papers/raw/openalex-172cbd34c509d52fb8024fc933d41e14219d17c74639e64fccb21977817e7af6-001.json
+Q4,arxiv,Euclidean algorithm average number of steps,{},8,2026-11-28T14:35:27Z,appendix/data/papers/raw/arxiv-daeb3bcf5366a7015b8b9db873e31be51e3183e34db393354d4ea7ee4a102985-001.xml
+Q5,openalex,On a theorem of Heilbronn Porter,{},8,2026-11-28T14:35:55Z,appendix/data/papers/raw/openalex-49898883181d77c9cf6ee28c9446f0443b6679ea07ae895cbcf3646a1fb43214-001.json
+Q6,openalex,Euclidean algorithm Baladi Vallee Gaussian,{},8,2026-11-28T14:35:56Z,appendix/data/papers/raw/openalex-725f7e2246ea7a7bc8fa01d830d1ed82122c83be103da7a58e4528be988256ba-001.json
+Q7,openalex,Origins of the analysis of the Euclidean algorithm,{},8,2026-11-28T14:35:57Z,appendix/data/papers/raw/openalex-81b070cd4c0a113c7844aafc04efd84c133c1a20a01ac9f4f58d848e9ba37d94-001.json

@@ -1,5 +1,5 @@
 MODE: self-review
-REVIEWED-SHA256: 235232b98d2c647e6e1a87747444e798a2b4db19b07874cf82f2ed8ef1909079
+REVIEWED-SHA256: 2a140e7eed6d94fae634684b6f2ff54c9dbe7d6c10025fc4e2fa0a2e3a45618e
 REVIEWED-UTC: 2026-11-21T12:27:08Z
 QUOTE: appendix/sources.csv:2: "C1,"Multi-site engineering CSV"
 QUOTE: appendix/sources.csv:3: "Bloom, N., Han, R., & Liang, J. (2024)"

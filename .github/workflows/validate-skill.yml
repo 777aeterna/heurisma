@@ -88,7 +88,7 @@ jobs:
               --level 2 --html examples/$d/report.html --strict --reproduce
           done
           # Level 3 showcases: three subagent gates, API-verified papers, full texts withheld by EXCLUDED.csv manifest.
-          for l3 in level3-emergence-in-physics level3-exoplanet-scaling; do
+          for l3 in level3-emergence-in-physics level3-euclid-lame; do
             python -B skills/heurisma/scripts/validate_report.py examples/$l3/report.md \
               --level 3 --html examples/$l3/report.html --strict
             HEURISMA_OFFLINE=1 python -B skills/heurisma/scripts/papers.py replay --appendix examples/$l3/appendix

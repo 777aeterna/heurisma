@@ -1,0 +1,516 @@
+{
+ "target": "worst_steps",
+ "predictors": [
+  "N"
+ ],
+ "units": null,
+ "source_ids": [
+  "D1"
+ ],
+ "likelihood_scale": "additive_gaussian_y",
+ "n_candidates_evaluated": 13,
+ "sort_by": "N",
+ "holdout_mode": "tail",
+ "train_count": 33,
+ "holdout_count": 11,
+ "null_train_bic": 127.69002431461476,
+ "null_val_rmse": 8.134666389092338,
+ "null_holdout_rmse": 17.44080898874299,
+ "beats_null": true,
+ "windowed_drift": {
+  "predictor": "N",
+  "family": "log_affine",
+  "first_half_slope": 2.0501380136105807,
+  "second_half_slope": 2.0785333596654256,
+  "relative_drift_pct": 1.3850455855328863
+ },
+ "windowed_drift_log": {
+  "predictor": "N",
+  "family": "log_affine",
+  "first_half_slope": 2.0501380136105807,
+  "second_half_slope": 2.0785333596654256,
+  "relative_drift_pct": 1.3850455855328863
+ },
+ "second_best_family": "power_affine",
+ "delta_bic_vs_second": 98.58358172519989,
+ "monotone_tail_baseline_note": "Note: beats_null against a constant mean is a weak baseline on a monotone tail; compare runner-up power_affine (delta_bic=98.58).",
+ "warnings": [
+  "Note: beats_null against a constant mean is a weak baseline on a monotone tail; compare runner-up power_affine (delta_bic=98.58)."
+ ],
+ "candidates": [
+  {
+   "family": "log_affine",
+   "expr": "worst_steps = -0.437655 + 2.07003 * ln(N)",
+   "exponents": {},
+   "parameters": {
+    "c0": -0.43765454622808875,
+    "c1": 2.070031122540293
+   },
+   "complexity_k": 2,
+   "dimensionally_consistent": null,
+   "train_bic": -80.50982344218549,
+   "val_rmse": 0.2659379286489691,
+   "holdout_valid": true,
+   "holdout_rmse": 0.3250011700224874,
+   "holdout_r2": 0.981897001384654,
+   "holdout_r2_clipped": false,
+   "holdout_r2_raw": 0.981897001384654,
+   "id": "C_LAW_1"
+  },
+  {
+   "family": "power_affine",
+   "expr": "worst_steps = -28.5511 + 29.6521 * N^(0.05003)",
+   "exponents": {
+    "N": "0.050028"
+   },
+   "parameters": {
+    "c0": -28.551058669938694,
+    "c1": 29.65213255263363,
+    "p": 0.050028003358207264
+   },
+   "complexity_k": 3,
+   "dimensionally_consistent": null,
+   "train_bic": -25.714354102872008,
+   "val_rmse": 1.1084654149320017,
+   "holdout_valid": true,
+   "holdout_rmse": 3.430838530293515,
+   "holdout_r2": -1.017349880360531,
+   "holdout_r2_clipped": false,
+   "holdout_r2_raw": -1.017349880360531,
+   "id": "C_LAW_2",
+   "boundary_exponent": true
+  },
+  {
+   "family": "power_law_rational",
+   "expr": "worst_steps = 2.755 * N^(1/5)",
+   "exponents": {
+    "N": "1/5"
+   },
+   "parameters": {
+    "c0": 2.7550011071202976
+   },
+   "complexity_k": 2,
+   "dimensionally_consistent": null,
+   "train_bic": 66.11370267889957,
+   "val_rmse": 4.210610115500358,
+   "holdout_valid": true,
+   "holdout_rmse": 23.9870704524334,
+   "holdout_r2": -10.0,
+   "holdout_r2_clipped": true,
+   "holdout_r2_raw": -97.6132088040941,
+   "id": "C_LAW_3"
+  },
+  {
+   "family": "rational_ratio",
+   "expr": "worst_steps = (9.34987 + 0.00179273 * N) / (1 + 6.91145e-05 * N)",
+   "exponents": {},
+   "parameters": {
+    "c0": 9.349866055755594,
+    "c1": 0.001792729809261446,
+    "c2": 6.91144665190751e-05
+   },
+   "complexity_k": 3,
+   "dimensionally_consistent": null,
+   "train_bic": 93.14937780999114,
+   "val_rmse": 4.822879218099146,
+   "holdout_valid": true,
+   "holdout_rmse": 4.569197333630896,
+   "holdout_r2": -2.5781661148906836,
+   "holdout_r2_clipped": false,
+   "holdout_r2_raw": -2.5781661148906836,
+   "id": "C_LAW_4"
+  },
+  {
+   "family": "iterated_log",
+   "expr": "worst_steps = -2.19797 + 8.91101 * ln(ln(N))",
+   "exponents": {},
+   "parameters": {
+    "c0": -2.1979706139238893,
+    "c1": 8.91101176490344
+   },
+   "complexity_k": 2,
+   "dimensionally_consistent": null,
+   "train_bic": 64.57273221909509,
+   "val_rmse": 5.276783965549566,
+   "holdout_valid": true,
+   "holdout_rmse": 8.269062836581474,
+   "holdout_r2": -10.0,
+   "holdout_r2_clipped": true,
+   "holdout_r2_raw": -10.719072838010307,
+   "id": "C_LAW_5"
+  },
+  {
+   "family": "power_law_rational",
+   "expr": "worst_steps = 1.64337 * N^(1/4)",
+   "exponents": {
+    "N": "1/4"
+   },
+   "parameters": {
+    "c0": 1.6433705706562882
+   },
+   "complexity_k": 2,
+   "dimensionally_consistent": null,
+   "train_bic": 95.63702230505591,
+   "val_rmse": 7.51878687229696,
+   "holdout_valid": true,
+   "holdout_rmse": 38.52708945167862,
+   "holdout_r2": -10.0,
+   "holdout_r2_clipped": true,
+   "holdout_r2_raw": -253.39763628291098,
+   "id": "C_LAW_6"
+  },
+  {
+   "family": "null_constant",
+   "expr": "worst_steps = 12.4545",
+   "exponents": {},
+   "parameters": {
+    "c0": 12.454545454545455
+   },
+   "complexity_k": 1,
+   "dimensionally_consistent": null,
+   "train_bic": 127.69002431461476,
+   "val_rmse": 8.134666389092338,
+   "holdout_valid": true,
+   "holdout_rmse": 17.44080898874299,
+   "holdout_r2": -10.0,
+   "holdout_r2_clipped": true,
+   "holdout_r2_raw": -51.133144475920695,
+   "id": "C_LAW_7"
+  },
+  {
+   "family": "power_law",
+   "expr": "worst_steps = 2.34009 * N^0.216184",
+   "exponents": {
+    "N": "0.216184"
+   },
+   "parameters": {
+    "c0": 2.340092765122599
+   },
+   "complexity_k": 2,
+   "dimensionally_consistent": null,
+   "train_bic": 77.14585375958858,
+   "val_rmse": 9.094751266792402,
+   "holdout_valid": true,
+   "holdout_rmse": 28.521704595893667,
+   "holdout_r2": -10.0,
+   "holdout_r2_clipped": true,
+   "holdout_r2_raw": -138.42210141601427,
+   "id": "C_LAW_8"
+  }
+ ],
+ "all_candidates": [
+  {
+   "family": "log_affine",
+   "expr": "worst_steps = -0.437655 + 2.07003 * ln(N)",
+   "exponents": {},
+   "parameters": {
+    "c0": -0.43765454622808875,
+    "c1": 2.070031122540293
+   },
+   "complexity_k": 2,
+   "dimensionally_consistent": null,
+   "train_bic": -80.50982344218549,
+   "val_rmse": 0.2659379286489691,
+   "holdout_valid": true,
+   "holdout_rmse": 0.3250011700224874,
+   "holdout_r2": 0.981897001384654,
+   "holdout_r2_clipped": false,
+   "holdout_r2_raw": 0.981897001384654,
+   "id": "C_LAW_1"
+  },
+  {
+   "family": "power_affine",
+   "expr": "worst_steps = -28.5511 + 29.6521 * N^(0.05003)",
+   "exponents": {
+    "N": "0.050028"
+   },
+   "parameters": {
+    "c0": -28.551058669938694,
+    "c1": 29.65213255263363,
+    "p": 0.050028003358207264
+   },
+   "complexity_k": 3,
+   "dimensionally_consistent": null,
+   "train_bic": -25.714354102872008,
+   "val_rmse": 1.1084654149320017,
+   "holdout_valid": true,
+   "holdout_rmse": 3.430838530293515,
+   "holdout_r2": -1.017349880360531,
+   "holdout_r2_clipped": false,
+   "holdout_r2_raw": -1.017349880360531,
+   "id": "C_LAW_2",
+   "boundary_exponent": true
+  },
+  {
+   "family": "power_law_rational",
+   "expr": "worst_steps = 2.755 * N^(1/5)",
+   "exponents": {
+    "N": "1/5"
+   },
+   "parameters": {
+    "c0": 2.7550011071202976
+   },
+   "complexity_k": 2,
+   "dimensionally_consistent": null,
+   "train_bic": 66.11370267889957,
+   "val_rmse": 4.210610115500358,
+   "holdout_valid": true,
+   "holdout_rmse": 23.9870704524334,
+   "holdout_r2": -10.0,
+   "holdout_r2_clipped": true,
+   "holdout_r2_raw": -97.6132088040941,
+   "id": "C_LAW_3"
+  },
+  {
+   "family": "rational_ratio",
+   "expr": "worst_steps = (9.34987 + 0.00179273 * N) / (1 + 6.91145e-05 * N)",
+   "exponents": {},
+   "parameters": {
+    "c0": 9.349866055755594,
+    "c1": 0.001792729809261446,
+    "c2": 6.91144665190751e-05
+   },
+   "complexity_k": 3,
+   "dimensionally_consistent": null,
+   "train_bic": 93.14937780999114,
+   "val_rmse": 4.822879218099146,
+   "holdout_valid": true,
+   "holdout_rmse": 4.569197333630896,
+   "holdout_r2": -2.5781661148906836,
+   "holdout_r2_clipped": false,
+   "holdout_r2_raw": -2.5781661148906836,
+   "id": "C_LAW_4"
+  },
+  {
+   "family": "iterated_log",
+   "expr": "worst_steps = -2.19797 + 8.91101 * ln(ln(N))",
+   "exponents": {},
+   "parameters": {
+    "c0": -2.1979706139238893,
+    "c1": 8.91101176490344
+   },
+   "complexity_k": 2,
+   "dimensionally_consistent": null,
+   "train_bic": 64.57273221909509,
+   "val_rmse": 5.276783965549566,
+   "holdout_valid": true,
+   "holdout_rmse": 8.269062836581474,
+   "holdout_r2": -10.0,
+   "holdout_r2_clipped": true,
+   "holdout_r2_raw": -10.719072838010307,
+   "id": "C_LAW_5"
+  },
+  {
+   "family": "power_law_rational",
+   "expr": "worst_steps = 1.64337 * N^(1/4)",
+   "exponents": {
+    "N": "1/4"
+   },
+   "parameters": {
+    "c0": 1.6433705706562882
+   },
+   "complexity_k": 2,
+   "dimensionally_consistent": null,
+   "train_bic": 95.63702230505591,
+   "val_rmse": 7.51878687229696,
+   "holdout_valid": true,
+   "holdout_rmse": 38.52708945167862,
+   "holdout_r2": -10.0,
+   "holdout_r2_clipped": true,
+   "holdout_r2_raw": -253.39763628291098,
+   "id": "C_LAW_6"
+  },
+  {
+   "family": "null_constant",
+   "expr": "worst_steps = 12.4545",
+   "exponents": {},
+   "parameters": {
+    "c0": 12.454545454545455
+   },
+   "complexity_k": 1,
+   "dimensionally_consistent": null,
+   "train_bic": 127.69002431461476,
+   "val_rmse": 8.134666389092338,
+   "holdout_valid": true,
+   "holdout_rmse": 17.44080898874299,
+   "holdout_r2": -10.0,
+   "holdout_r2_clipped": true,
+   "holdout_r2_raw": -51.133144475920695,
+   "id": "C_LAW_7"
+  },
+  {
+   "family": "power_law",
+   "expr": "worst_steps = 2.34009 * N^0.216184",
+   "exponents": {
+    "N": "0.216184"
+   },
+   "parameters": {
+    "c0": 2.340092765122599
+   },
+   "complexity_k": 2,
+   "dimensionally_consistent": null,
+   "train_bic": 77.14585375958858,
+   "val_rmse": 9.094751266792402,
+   "holdout_valid": true,
+   "holdout_rmse": 28.521704595893667,
+   "holdout_r2": -10.0,
+   "holdout_r2_clipped": true,
+   "holdout_r2_raw": -138.42210141601427,
+   "id": "C_LAW_8"
+  },
+  {
+   "family": "shifted_power",
+   "expr": "worst_steps = 16.281 + -30.6766 * N^-(1/2)",
+   "exponents": {
+    "N": "-1/2"
+   },
+   "parameters": {
+    "c0": 16.281025941253024,
+    "c1": -30.67664327391302
+   },
+   "complexity_k": 3,
+   "dimensionally_consistent": null,
+   "train_bic": 98.11439157124315,
+   "val_rmse": 11.156966268823115,
+   "holdout_valid": true,
+   "holdout_rmse": 13.683465885317768,
+   "holdout_r2": -10.0,
+   "holdout_r2_clipped": true,
+   "holdout_r2_raw": -31.09023495013212,
+   "id": "C_LAW_9"
+  },
+  {
+   "family": "inverse_log",
+   "expr": "worst_steps = 16.9815 + -17.3933 / ln(N)",
+   "exponents": {},
+   "parameters": {
+    "c0": 16.981473336045784,
+    "c1": -17.393283131110778
+   },
+   "complexity_k": 2,
+   "dimensionally_consistent": null,
+   "train_bic": 108.0383877136599,
+   "val_rmse": 18.660146438350274,
+   "holdout_valid": true,
+   "holdout_rmse": 14.139659320919629,
+   "holdout_r2": -10.0,
+   "holdout_r2_clipped": true,
+   "holdout_r2_raw": -33.265617352849844,
+   "id": "C_LAW_10"
+  },
+  {
+   "family": "shifted_power",
+   "expr": "worst_steps = 14.2197 + -38.869 * N^-1",
+   "exponents": {
+    "N": "-1"
+   },
+   "parameters": {
+    "c0": 14.219652848716349,
+    "c1": -38.86899630041799
+   },
+   "complexity_k": 3,
+   "dimensionally_consistent": null,
+   "train_bic": 116.52669574121968,
+   "val_rmse": 34.57910814245114,
+   "holdout_valid": true,
+   "holdout_rmse": 15.694644429752524,
+   "holdout_r2": -10.0,
+   "holdout_r2_clipped": true,
+   "holdout_r2_raw": -41.21663670954645,
+   "id": "C_LAW_11"
+  },
+  {
+   "family": "linear",
+   "expr": "worst_steps = 10.8397 + 0.000105657 * N",
+   "exponents": {
+    "N": "1"
+   },
+   "parameters": {
+    "c0": 10.839661766020022,
+    "c1": 0.00010565697954428789
+   },
+   "complexity_k": 2,
+   "dimensionally_consistent": null,
+   "train_bic": 114.59576473802821,
+   "val_rmse": 83.76335180665707,
+   "holdout_valid": true,
+   "holdout_rmse": 502.049257934447,
+   "holdout_r2": -10.0,
+   "holdout_r2_clipped": true,
+   "holdout_r2_raw": -43197.963660759204,
+   "id": "C_LAW_12"
+  },
+  {
+   "family": "shifted_power",
+   "expr": "worst_steps = 13.3281 + -65.9862 * N^-2",
+   "exponents": {
+    "N": "-2"
+   },
+   "parameters": {
+    "c0": 13.32806434279723,
+    "c1": -65.98616126305916
+   },
+   "complexity_k": 3,
+   "dimensionally_consistent": null,
+   "train_bic": 124.84024497059953,
+   "val_rmse": 280.9848771905269,
+   "holdout_valid": true,
+   "holdout_rmse": 16.576149926444927,
+   "holdout_r2": -10.0,
+   "holdout_r2_clipped": true,
+   "holdout_r2_raw": -46.09209392699944,
+   "id": "C_LAW_13"
+  },
+  {
+   "family": "exponential",
+   "expr": "worst_steps = 8.8424 * exp(8.15689e-06 * N)",
+   "exponents": {},
+   "parameters": {
+    "c0": 8.842402033984312,
+    "c1": 8.156892899491036e-06
+   },
+   "complexity_k": 2,
+   "dimensionally_consistent": null,
+   "train_bic": 131.14290910523093,
+   "val_rmse": 2.387907679726334e+19,
+   "holdout_valid": true,
+   "holdout_rmse": 7.092680577798902e+35,
+   "holdout_r2": -10.0,
+   "holdout_r2_clipped": true,
+   "holdout_r2_raw": -8.621870044222349e+70,
+   "id": "C_LAW_14"
+  }
+ ],
+ "pareto_frontier": [
+  {
+   "id": "C_LAW_7",
+   "complexity_k": 1,
+   "val_rmse": 8.134666389092338,
+   "holdout_rmse": 17.44080898874299,
+   "expr": "worst_steps = 12.4545"
+  },
+  {
+   "id": "C_LAW_1",
+   "complexity_k": 2,
+   "val_rmse": 0.2659379286489691,
+   "holdout_rmse": 0.3250011700224874,
+   "expr": "worst_steps = -0.437655 + 2.07003 * ln(N)"
+  }
+ ],
+ "falsifier_point": {
+  "N": 100000000.0
+ },
+ "falsifier_prediction": "At (N=1e+08) (beyond observed N max 1e+07), candidate C_LAW_1 ('worst_steps = -0.437655 + 2.07003 * ln(N)') must predict worst_steps ≈ 37.6937 with max_abs_error <= 0.975.",
+ "falsifier_struct": {
+  "at": {
+   "N": 100000000.0
+  },
+  "predicted": 37.693727892131996,
+  "tolerance": 0.9750035100674622,
+  "relative": false
+ },
+ "data_file": "appendix/data/worst_case.csv",
+ "data_sha256": "f4ec0c1fe4a3a5a4960a51f5e50526ff7c3b82ea73e2b489ff12409d946a54db",
+ "sealed_utc": "2026-11-28T14:32:52Z",
+ "sha256": "96adc21c1f1ac2d1dbcc27af5bb642e1b8ccdb112200c732c90b9b707fd7bba2"
+}

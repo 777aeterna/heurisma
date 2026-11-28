@@ -35,6 +35,22 @@ def _write_cross_platform_exe(bin_dir: Path, name: str, py_body: str) -> Path:
     return exe_path
 
 
+def _axioms_line_to_replay_lines(axioms_line: str) -> list[str]:
+    """Translate legacy `#print axioms` fixture strings into `_HeurismaKernelReplay.lean` output."""
+    import re  # noqa: PLC0415
+
+    m_list = re.search(r"'([^']+)'\s+depends on axioms:\s*\[([^\]]*)\]", axioms_line)
+    if m_list:
+        sol_q = m_list.group(1)
+        toks = [t.strip() for t in m_list.group(2).split(",") if t.strip()]
+        ax_val = ",".join(toks) if toks else "NONE"
+        return [f"HEURISMA_THM_AXIOMS {sol_q} {ax_val}", "HEURISMA_REPLAY_OK"]
+    m_none = re.search(r"'([^']+)'\s+does not depend on any axioms", axioms_line)
+    if m_none:
+        return [f"HEURISMA_THM_AXIOMS {m_none.group(1)} NONE", "HEURISMA_REPLAY_OK"]
+    return [axioms_line]
+
+
 def _make_fake_toolchain(
     bin_dir: Path,
     *,
@@ -42,8 +58,16 @@ def _make_fake_toolchain(
     build_rc: int = 0,
     audit_rc: int = 0,
     record_env_file: Path | None = None,
+    record_audit_file: Path | None = None,
 ) -> tuple[Path, Path]:
     """Create deterministic fake `lake` and `lean` executables in bin_dir."""
+    replay_lines = _axioms_line_to_replay_lines(axioms_line) if audit_rc == 0 else [axioms_line]
+    audit_dump = (
+        f"    if p.is_file():\n"
+        f"        pathlib.Path({str(record_audit_file)!r}).write_text(p.read_text(encoding='utf-8'), encoding='utf-8')\n"
+        if record_audit_file is not None
+        else "    pass\n"
+    )
     lean_body = (
         "import pathlib, sys\n"
         "if '--version' in sys.argv:\n"
@@ -52,9 +76,9 @@ def _make_fake_toolchain(
         "audit_files = [a for a in sys.argv[1:] if a.endswith('.lean')]\n"
         "if audit_files:\n"
         "    p = pathlib.Path(audit_files[-1])\n"
-        "    if p.is_file():\n"
-        "        pathlib.Path('_last_audit_seen.txt').write_text(p.read_text(encoding='utf-8'), encoding='utf-8')\n"
-        f"print({axioms_line!r})\n"
+        f"{audit_dump}"
+        f"for ln in {replay_lines!r}:\n"
+        "    print(ln)\n"
         f"sys.exit({audit_rc})\n"
     )
     lean_path = _write_cross_platform_exe(bin_dir, "lean", lean_body)
@@ -213,11 +237,13 @@ class TestFormalMathAdapter(unittest.TestCase):
                 statement="(n : Nat) : n + 0 = n",
             )
             env_log = ws / "env_dump.json"
+            audit_log = ws / "_last_audit_seen.txt"
             bin_ok = ws / "bin_ok"
             lake_ok, lean_ok = _make_fake_toolchain(
                 bin_ok,
                 axioms_line="'Solution.main_claim' depends on axioms: [propext, Classical.choice]",
                 record_env_file=env_log,
+                record_audit_file=audit_log,
             )
             env_ok = {
                 "PATH": str(bin_ok),
@@ -229,12 +255,14 @@ class TestFormalMathAdapter(unittest.TestCase):
             res_ok = formal_math.check_project(app, "nat_id", env=env_ok)
             self.assertEqual(res_ok["status"], "kernel-verified", res_ok)
             self.assertEqual(res_ok["verification_mode"], "kernel-defeq")
-            # Confirm _HeurismaAxiomAudit.lean enforced _heurisma_same_stmt (@Challenge.main_claim) (@Solution.main_claim)
-            audit_seen = (proj / "_last_audit_seen.txt").read_text(encoding="utf-8")
-            self.assertIn("_heurisma_same_stmt", audit_seen)
-            self.assertIn("@Challenge.main_claim", audit_seen)
-            self.assertIn("@Solution.main_claim", audit_seen)
-            (proj / "_last_audit_seen.txt").unlink()
+            # Confirm _HeurismaKernelReplay.lean imports Lean.Replay (never Solution) and verifies Challenge.main_claim vs Solution.main_claim
+            audit_seen = audit_log.read_text(encoding="utf-8")
+            self.assertIn("import Lean.Replay", audit_seen)
+            self.assertNotIn("import Solution", audit_seen)
+            self.assertIn("Kernel.isDefEq", audit_seen)
+            self.assertIn('nameOf ["Challenge", "main_claim"]', audit_seen)
+            self.assertIn('nameOf ["Solution", "main_claim"]', audit_seen)
+            audit_log.unlink()
             # Confirm HEURISMA_OFFLINE=1 locked git network protocols during lake build (P-05)
             dumped_env = json.loads(env_log.read_text(encoding="utf-8"))
             self.assertEqual(dumped_env.get("GIT_CONFIG_VALUE_0"), "never")
@@ -264,25 +292,27 @@ class TestFormalMathAdapter(unittest.TestCase):
             res_unns_bypass = formal_math.check_project(app, "nat_id", env=env_ok)
             self.assertEqual(res_unns_bypass["status"], "failed_statement_mismatch", res_unns_bypass)
 
-            # Valid top-level `<name>_proof` pairing emits kernel `_heurisma_same_stmt (@main_claim) (@main_claim_proof)` witness
+            # Valid top-level `<name>_proof` pairing checks (main_claim, main_claim_proof) via kernel replay
             (proj / "Solution.lean").write_text(
                 "import Challenge\ntheorem main_claim_proof (n : Nat) : n + 0 = n := Nat.add_zero n\n",
                 encoding="utf-8",
             )
+            audit_top_log = ws / "_last_audit_top.txt"
             env_top = dict(
                 env_ok,
                 HEURISMA_LEAN=str(
                     _make_fake_toolchain(
                         ws / "bin_top",
                         axioms_line="'main_claim_proof' depends on axioms: [propext]",
+                        record_audit_file=audit_top_log,
                     )[1]
                 ),
             )
             res_top_ok = formal_math.check_project(app, "nat_id", env=env_top)
             self.assertEqual(res_top_ok["status"], "kernel-verified", res_top_ok)
-            audit_top = (proj / "_last_audit_seen.txt").read_text(encoding="utf-8")
-            self.assertIn("_heurisma_same_stmt (@main_claim) (@main_claim_proof)", audit_top)
-            (proj / "_last_audit_seen.txt").unlink()
+            audit_top = audit_top_log.read_text(encoding="utf-8")
+            self.assertIn('(nameOf ["main_claim"], nameOf ["main_claim_proof"])', audit_top)
+            audit_top_log.unlink()
 
             # Restore namespaced Challenge.lean + Solution.lean and test optional `comparator` binary (P-01)
             (proj / "Challenge.lean").write_text(

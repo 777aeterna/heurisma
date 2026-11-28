@@ -1,5 +1,5 @@
 MODE: subagent
-REVIEWED-SHA256: ab1562c0315f22f60cb32679dbc88f0a3d71982d6c2c2ff7998308e64b8d13d9
+REVIEWED-SHA256: d77bb64d140f75c005a2acfc394364aa7da910497207d4f7094718946ed151ce
 REVIEWED-UTC: 2026-11-24T01:29:43Z
 QUOTE: appendix/output.txt:20: "slope against ln(number of spins N): 0.8668 +/- 0.0156"
 QUOTE: appendix/numbers.json:148: " "gnu_tri": "1.729","

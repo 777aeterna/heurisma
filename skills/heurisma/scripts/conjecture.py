@@ -457,16 +457,322 @@ def _rmse(y_true: list[float], y_pred: list[float]) -> float:
     return math.sqrt(sum((a - b) ** 2 for a, b in zip(y_true, y_pred)) / max(n, 1))
 
 
-def _r2(y_true: list[float], y_pred: list[float]) -> float:
+def _r2_detailed(y_true: list[float], y_pred: list[float]) -> tuple[float, float, bool]:
+    """Return (clipped_r2, raw_r2, was_clipped) with clipped_r2 clamped to [-10.0, 1.0]."""
     if not y_true:
-        return 0.0
+        return 0.0, 0.0, False
     mean_y = sum(y_true) / len(y_true)
     ss_tot = sum((y - mean_y) ** 2 for y in y_true)
     ss_res = sum((a - b) ** 2 for a, b in zip(y_true, y_pred))
     if ss_tot <= 1e-30:
-        return 1.0 if ss_res <= 1e-30 else 0.0
-    val = 1.0 - ss_res / ss_tot
-    return max(-10.0, min(1.0, val))
+        val = 1.0 if ss_res <= 1e-30 else 0.0
+        return val, val, False
+    raw = 1.0 - ss_res / ss_tot
+    if not math.isfinite(raw):
+        return -10.0, raw, True
+    clipped = max(-10.0, min(1.0, raw))
+    return clipped, raw, clipped != raw
+
+
+def _r2(y_true: list[float], y_pred: list[float]) -> float:
+    clipped, _, _ = _r2_detailed(y_true, y_pred)
+    return clipped
+
+
+def _make_log_affine_fn(c0: float, c1: float, col: str) -> Callable[[dict[str, float]], float]:
+    """Typed predictor for y = c0 + c1 * ln(col) with non-positive domain guard."""
+    def _predict(row: dict[str, float]) -> float:
+        val = row[col]
+        if val <= 0.0:
+            return float("nan")
+        return c0 + c1 * math.log(val)
+    return _predict
+
+
+def _make_iterated_log_fn(c0: float, c1: float, col: str) -> Callable[[dict[str, float]], float]:
+    """Typed predictor for y = c0 + c1 * ln(ln(col)) with col <= 1.0 domain guard."""
+    def _predict(row: dict[str, float]) -> float:
+        val = row[col]
+        if val <= 1.0:
+            return float("nan")
+        lv = math.log(val)
+        if lv <= 0.0:
+            return float("nan")
+        return c0 + c1 * math.log(lv)
+    return _predict
+
+
+_POWER_AFFINE_FLOOR = 0.05
+_POWER_AFFINE_CEIL = 2.0
+_POWER_AFFINE_GRID: tuple[float, ...] = (
+    -2.0, -1.5, -1.0, -0.75, -0.5, -0.33, -0.25, -0.15, -0.1,
+    0.1, 0.15, 0.2, 0.25, 0.33, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0,
+)
+
+
+def _make_power_affine_fn(
+    c0: float, c1: float, exp_p: float, col: str
+) -> Callable[[dict[str, float]], float]:
+    """Typed predictor for y = c0 + c1 * col^exp_p with non-positive and overflow guards."""
+    def _predict(row: dict[str, float]) -> float:
+        val = row[col]
+        if val <= 0.0:
+            return float("nan")
+        try:
+            p_val = val ** exp_p
+        except (ValueError, ZeroDivisionError, OverflowError):
+            return float("nan")
+        if not math.isfinite(p_val):
+            return float("nan")
+        out = c0 + c1 * p_val
+        return out if math.isfinite(out) else float("nan")
+    return _predict
+
+
+def _fit_power_affine_given_p(
+    xs: list[float], ys: list[float], exp_p: float
+) -> tuple[float, float, float] | None:
+    """Solve 1D OLS (c0, c1) for y = c0 + c1 * x^exp_p; return (sse, c0, c1) or None."""
+    n = len(xs)
+    if n < 2 or len(ys) != n or abs(exp_p) < 0.05:
+        return None
+    zs: list[float] = []
+    for x in xs:
+        if x <= 0.0:
+            return None
+        try:
+            z = x ** exp_p
+        except (ValueError, ZeroDivisionError, OverflowError):
+            return None
+        if not math.isfinite(z):
+            return None
+        zs.append(z)
+    try:
+        mz = sum(zs) / n
+        if not math.isfinite(mz):
+            return None
+        szz = sum((z - mz) ** 2 for z in zs)
+    except OverflowError:
+        return None
+    if not math.isfinite(szz) or szz <= 0.0 or szz <= 1e-24 * max(mz * mz * n, 1e-300):
+        return None
+    max_abs_z = max(abs(z) for z in zs)
+    if max_abs_z >= 1e-4:
+        # Match _solve_linear regularization on normal-scale predictors so p=1.0 never beats linear (k_eff=2.0).
+        b = _solve_linear([[1.0, z] for z in zs], ys)
+        if b is None:
+            return None
+        c0, c1 = b
+    else:
+        my = sum(ys) / n
+        szy = sum((z - mz) * (y - my) for z, y in zip(zs, ys))
+        c1 = szy / szz
+        c0 = my - c1 * mz
+    if not (math.isfinite(c0) and math.isfinite(c1)):
+        return None
+    try:
+        sse = sum((y - (c0 + c1 * z)) ** 2 for z, y in zip(zs, ys))
+    except OverflowError:
+        return None
+    if not math.isfinite(sse):
+        return None
+    return sse, c0, c1
+
+
+def _search_power_affine_exponent(
+    xs: list[float],
+    ys: list[float],
+    *,
+    snap_rationals: bool,
+    max_denom: int,
+) -> tuple[float, float, float, Fraction | None] | None:
+    """Coarse-grid + bounded 15-iteration golden-section search for exponent p in [-2, 2], |p| >= 0.05."""
+    best_idx = -1
+    best_p = 0.0
+    best_c0 = 0.0
+    best_c1 = 0.0
+    best_sse = float("inf")
+    for idx, p_cand in enumerate(_POWER_AFFINE_GRID):
+        fit = _fit_power_affine_given_p(xs, ys, p_cand)
+        if fit is not None and fit[0] < best_sse:
+            best_sse, best_c0, best_c1 = fit
+            best_p, best_idx = p_cand, idx
+    if best_idx < 0:
+        return None
+
+    if best_p < 0.0:
+        lo = _POWER_AFFINE_GRID[best_idx - 1] if best_idx > 0 and _POWER_AFFINE_GRID[best_idx - 1] < 0.0 else best_p
+        hi = (
+            _POWER_AFFINE_GRID[best_idx + 1]
+            if best_idx + 1 < len(_POWER_AFFINE_GRID) and _POWER_AFFINE_GRID[best_idx + 1] < 0.0
+            else -0.05
+        )
+    else:
+        lo = _POWER_AFFINE_GRID[best_idx - 1] if best_idx > 0 and _POWER_AFFINE_GRID[best_idx - 1] > 0.0 else 0.05
+        hi = (
+            _POWER_AFFINE_GRID[best_idx + 1]
+            if best_idx + 1 < len(_POWER_AFFINE_GRID) and _POWER_AFFINE_GRID[best_idx + 1] > 0.0
+            else best_p
+        )
+
+    if hi > lo:
+        phi_inv = (math.sqrt(5.0) - 1.0) / 2.0
+        a, b = lo, hi
+        x1 = b - phi_inv * (b - a)
+        x2 = a + phi_inv * (b - a)
+        f1 = _fit_power_affine_given_p(xs, ys, x1)
+        f2 = _fit_power_affine_given_p(xs, ys, x2)
+        sse1 = f1[0] if f1 is not None else float("inf")
+        sse2 = f2[0] if f2 is not None else float("inf")
+        if f1 is not None and sse1 < best_sse:
+            best_sse, best_p, best_c0, best_c1 = sse1, x1, f1[1], f1[2]
+        if f2 is not None and sse2 < best_sse:
+            best_sse, best_p, best_c0, best_c1 = sse2, x2, f2[1], f2[2]
+        for _ in range(15):
+            if sse1 <= sse2:
+                b = x2
+                x2, sse2, f2 = x1, sse1, f1
+                x1 = b - phi_inv * (b - a)
+                f1 = _fit_power_affine_given_p(xs, ys, x1)
+                sse1 = f1[0] if f1 is not None else float("inf")
+                if f1 is not None and sse1 < best_sse:
+                    best_sse, best_p, best_c0, best_c1 = sse1, x1, f1[1], f1[2]
+            else:
+                a = x1
+                x1, sse1, f1 = x2, sse2, f2
+                x2 = a + phi_inv * (b - a)
+                f2 = _fit_power_affine_given_p(xs, ys, x2)
+                sse2 = f2[0] if f2 is not None else float("inf")
+                if f2 is not None and sse2 < best_sse:
+                    best_sse, best_p, best_c0, best_c1 = sse2, x2, f2[1], f2[2]
+
+    snapped_q: Fraction | None = None
+    if snap_rationals:
+        q = Fraction(best_p).limit_denominator(max_denom)
+        if q != 0 and abs(float(q)) >= 0.05 and abs(float(q) - best_p) <= 5e-4:
+            q_fit = _fit_power_affine_given_p(xs, ys, float(q))
+            if q_fit is not None:
+                y_energy = sum(y * y for y in ys)
+                if math.isfinite(y_energy) and q_fit[0] <= best_sse * (1.0 + 1e-5) + 1e-24 * max(y_energy, 1e-300):
+                    snapped_q = q
+                    best_p = float(q)
+                    best_c0, best_c1 = q_fit[1], q_fit[2]
+    return best_p, best_c0, best_c1, snapped_q
+
+
+def _fit_1d_slope_for_drift(
+    half: list[dict[str, float]], col: str, target: str, family: str
+) -> float | None:
+    """Refit a 1D slope or power-law exponent on a train half-window if well-conditioned."""
+    if len(half) < 3:
+        return None
+    xs: list[float] = []
+    ys: list[float] = []
+    for r in half:
+        x = r[col]
+        y = r[target]
+        if family == "linear":
+            xs.append(x)
+            ys.append(y)
+        elif family == "log_affine":
+            if x <= 0.0:
+                return None
+            xs.append(math.log(x))
+            ys.append(y)
+        elif family == "iterated_log":
+            if x <= 1.0 + 1e-12:
+                return None
+            xs.append(math.log(math.log(x)))
+            ys.append(y)
+        elif family == "power_law":
+            if x <= 0.0 or y <= 0.0:
+                return None
+            xs.append(math.log(x))
+            ys.append(math.log(y))
+        else:
+            return None
+    n = len(xs)
+    mx = sum(xs) / n
+    sxx = sum((v - mx) ** 2 for v in xs)
+    if sxx <= 0.0 or sxx <= 1e-24 * max(mx * mx * n, 1e-300):
+        return None
+    my = sum(ys) / n
+    sxy = sum((v - mx) * (y - my) for v, y in zip(xs, ys))
+    slope = sxy / sxx
+    if not math.isfinite(slope):
+        return None
+    return float(slope)
+
+
+def _fit_power_affine_slope(half: list[dict[str, float]], col: str, target: str, exp_p: float) -> float | None:
+    """Slope c1 of y = c0 + c1 * x^p on a train half-window with the winning exponent held fixed."""
+    if len(half) < 3:
+        return None
+    fit = _fit_power_affine_given_p([r[col] for r in half], [r[target] for r in half], exp_p)
+    return None if fit is None else float(fit[2])
+
+
+_DRIFT_FAMILIES = ("linear", "log_affine", "iterated_log", "power_law", "power_affine")
+
+
+def _compute_windowed_drift(
+    train: list[dict[str, float]],
+    sort_col: str,
+    target: str,
+    cand: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Half-window slope drift on sorted train for a one-predictor candidate, or ``{"value": None, "reason": ...}``."""
+
+    def missing(reason: str) -> dict[str, Any]:
+        return {"value": None, "reason": reason}
+
+    if cand is None:
+        return missing("no such candidate was evaluated")
+    fam = str(cand.get("family") or "")
+    if fam not in _DRIFT_FAMILIES:
+        return missing(f"family {fam!r} has no single slope to compare between halves")
+    if len(train) < 12:
+        return missing(f"needs at least 12 training rows (got {len(train)})")
+    involved = cand.get("_involved_predictors") or list((cand.get("exponents") or {}).keys())
+    if len(involved) != 1:
+        return missing(f"needs exactly one predictor (candidate uses {len(involved)})")
+    col = str(involved[0])
+    ordered = sorted(train, key=lambda r: r[sort_col])
+    mid = len(ordered) // 2
+    halves = (ordered[:mid], ordered[mid:])
+    if fam == "power_affine":
+        exp_p = float((cand.get("parameters") or {}).get("p", 0.0))
+        s1, s2 = (_fit_power_affine_slope(h, col, target, exp_p) for h in halves)
+    else:
+        s1, s2 = (_fit_1d_slope_for_drift(h, col, target, fam) for h in halves)
+    if s1 is None or s2 is None:
+        return missing("a half-window refit was not well conditioned")
+    rel_pct = 100.0 * (s2 - s1) / max(abs(s1), 1e-30)
+    if not math.isfinite(rel_pct):
+        return missing("the relative drift is not finite")
+    return {
+        "predictor": col,
+        "family": fam,
+        "first_half_slope": _num(s1),
+        "second_half_slope": _num(s2),
+        "relative_drift_pct": _num(rel_pct),
+    }
+
+
+def _same_predictions(a: dict[str, Any], b: dict[str, Any]) -> bool:
+    """True when a linear fit on a transformed column and a logarithmic family are the same model.
+
+    Other pairs with equal predictions (e.g. a free power law and a dimensional monomial) stay listed: they are
+    different hypotheses that happen to agree on this data.
+    """
+    families = {str(a.get("family")), str(b.get("family"))}
+    if "linear" not in families or not families & {"log_affine", "iterated_log"}:
+        return False
+    pa, pb = a.get("_pred_tr"), b.get("_pred_tr")
+    if not pa or not pb or len(pa) != len(pb):
+        return False
+    scale = max(max(abs(v) for v in pa), 1e-30)
+    return all(math.isclose(x, y, rel_tol=1e-7, abs_tol=1e-9 * scale) for x, y in zip(pa, pb))
 
 
 def _clean_rows(rows: list[dict[str, Any]], cols: list[str]) -> list[dict[str, float]]:
@@ -563,6 +869,15 @@ def _pareto_frontier_internal(candidates: list[dict[str, Any]]) -> list[dict[str
             )
             best_rmse = cand["val_rmse"]
     return frontier
+
+
+def _invariant_constant(candidate: dict[str, Any]) -> float | None:
+    params = candidate.get("parameters")
+    try:
+        value = float(params["constant"]) if isinstance(params, dict) else None
+    except (KeyError, TypeError, ValueError):
+        return None
+    return _num(value) if value is not None and math.isfinite(value) else None
 
 
 def _discover_invariants(
@@ -749,12 +1064,13 @@ def _discover_invariants(
 
     # Rank strictly by internal (val_rmse, train_bic, complexity_k) — never holdout!
     raw_candidates.sort(key=lambda c: (c["val_rmse"], c["train_bic"], c["complexity_k"]))
-    candidates: list[dict[str, Any]] = []
-    for i, cand in enumerate(raw_candidates[:6], start=1):
+    all_candidates: list[dict[str, Any]] = []
+    for i, cand in enumerate(raw_candidates, start=1):
         cand_clean = {k: v for k, v in cand.items() if not k.startswith("_")}
         cand_clean["id"] = f"C_INV_{i}"
         cand_clean["train_bic"] = _num(float(cand_clean["train_bic"]))
-        candidates.append(cand_clean)
+        all_candidates.append(cand_clean)
+    candidates = all_candidates[:6]
 
     best = candidates[0]
     rng = random.Random(seed)
@@ -838,8 +1154,15 @@ def _discover_invariants(
         "beats_null": beats_null,
         "warnings": inv_warnings,
         "candidates": candidates,
+        "all_candidates": all_candidates,
         "pareto_frontier": _pareto_frontier_internal(candidates),
         "falsifier_point": falsifier_point,
+        "falsifier_struct": {
+            "at": dict(falsifier_point),
+            "predicted": _invariant_constant(best),
+            "tolerance": _num(falsifier_tol),
+            "relative": True,
+        },
         "falsifier_prediction": (
             f"Along an independent trajectory outside {sort_col} in [{sort_min:.4g}, {sort_max:.4g}] "
             f"(falsifier point: {point_str}), "
@@ -854,6 +1177,7 @@ def _is_candidate_dimensionally_consistent(
     target: str,
     predictors: list[str],
     parsed_units: dict[str, tuple[Fraction, ...]] | None,
+    involved_predictors: list[str] | None = None,
 ) -> bool | None:
     """Dimensional consistency for a fitted candidate, or None when the family has no
     dimensionless-exponent interpretation to evaluate (``not evaluated``, distinct from ``False``)."""
@@ -869,7 +1193,7 @@ def _is_candidate_dimensionally_consistent(
     # Monomial families: prod(p^e_p) must have exactly the target's base dimension (so the
     # leading constant is a pure dimensionless scale). shifted_power carries a real exponent
     # {col: -a}, so it is checked the same way as power_law.
-    if family in ("power_law", "power_law_rational", "shifted_power"):
+    if family in ("power_law", "power_law_rational", "shifted_power", "power_affine"):
         if not exps:
             return False
         rhs_vec = list(zero_vec)
@@ -892,6 +1216,17 @@ def _is_candidate_dimensionally_consistent(
         if not involved:
             return None
         return all(parsed_units[p] == t_vec for p in involved)
+
+    # Logarithmic families: logarithm of a dimensional quantity is dimensionally inconsistent.
+    # If predictor is dimensionless, check consistently with inverse_log (True when target is also
+    # dimensionless, None otherwise).
+    if family in ("log_affine", "iterated_log"):
+        involved = [p for p in (involved_predictors or ()) if p in parsed_units]
+        if not involved:
+            return None
+        if any(parsed_units[p] != zero_vec for p in involved):
+            return False
+        return True if t_vec == zero_vec else None
 
     # Families with no dimensionless-exponent interpretation (inverse_log, exponential,
     # rational_ratio) are genuinely "not evaluated" rather than "known inconsistent".
@@ -960,6 +1295,17 @@ def discover_laws(
         seed=seed,
     )
     warnings_list: list[str] = []
+    if holdout_mode == "random" and sort_col in cleaned[0]:
+        sort_seq = [r[sort_col] for r in cleaned]
+        n_distinct_sort = len(set(sort_seq))
+        is_mono_inc = all(sort_seq[i] <= sort_seq[i + 1] for i in range(len(sort_seq) - 1))
+        is_mono_dec = all(sort_seq[i] >= sort_seq[i + 1] for i in range(len(sort_seq) - 1))
+        if (is_mono_inc or is_mono_dec) and n_distinct_sort >= 8:
+            warnings_list.append(
+                f"holdout_mode='random' on monotonically ordered data ('{sort_col}') "
+                "interpolates within the observed range and can accept wrong scaling laws; "
+                "use --holdout-mode tail to test extrapolation."
+            )
     if len(train) < 10:
         warnings_list.append(
             f"Small training partition (train_count={len(train)}, fewer than 10 rows; holdout_count={len(holdout)}); "
@@ -1022,6 +1368,9 @@ def discover_laws(
         fit_fn: Callable[[list[dict[str, float]], list[float]], tuple[str, Callable[[dict[str, float]], float], dict[str, str], dict[str, float]] | None],
         complexity_k: int,
         k_eff: float,
+        *,
+        involved_predictors: list[str] | None = None,
+        denom_col: str | None = None,
     ) -> None:
         full_fit = fit_fn(train, y_tr)
         if full_fit is None:
@@ -1061,9 +1410,40 @@ def discover_laws(
         tr_bic = _bic(y_tr, pred_tr, k_eff)
         val_bic = _bic(y_tr, oof_preds, k_eff)
         val_rmse = _rmse(y_tr, oof_preds)
-        ho_rmse = _rmse(y_ho, pred_ho) if holdout_valid else ho_fallback_rmse
-        ho_r2 = _r2(y_ho, pred_ho) if holdout_valid else -10.0
-        dim_ok = _is_candidate_dimensionally_consistent(family, exps, target, predictors, parsed_units)
+        ho_r2_clipped = False
+        ho_r2_raw: float | None = None
+        if holdout_valid:
+            try:
+                ho_rmse = _rmse(y_ho, pred_ho)
+                ho_r2, raw_r2, ho_r2_clipped = _r2_detailed(y_ho, pred_ho)
+                if not math.isfinite(ho_rmse):
+                    holdout_valid = False
+                    ho_rmse = ho_fallback_rmse
+                    ho_r2 = -10.0
+                    ho_r2_clipped = False
+                    ho_r2_raw = None
+                else:
+                    ho_r2_raw = _num(raw_r2) if math.isfinite(raw_r2) else None
+            except OverflowError:
+                holdout_valid = False
+                ho_rmse = ho_fallback_rmse
+                ho_r2 = -10.0
+                ho_r2_clipped = False
+                ho_r2_raw = None
+        else:
+            ho_rmse = ho_fallback_rmse
+            ho_r2 = -10.0
+            ho_r2_clipped = False
+            ho_r2_raw = None
+
+        dim_ok = _is_candidate_dimensionally_consistent(
+            family,
+            exps,
+            target,
+            predictors,
+            parsed_units,
+            involved_predictors=involved_predictors,
+        )
         cand_entry: dict[str, Any] = {
             "family": family,
             "expr": expr,
@@ -1073,12 +1453,17 @@ def discover_laws(
             "dimensionally_consistent": dim_ok,
             "_k_eff": k_eff,
             "_val_bic": val_bic,
-            "_holdout_valid": holdout_valid,
             "_pred_fn": pred_fn_full,
+            "_pred_tr": pred_tr,
+            "_denom_col": denom_col,
+            "_involved_predictors": list(involved_predictors) if involved_predictors else [],
             "train_bic": _num(tr_bic),
             "val_rmse": _num(val_rmse),
+            "holdout_valid": holdout_valid,
             "holdout_rmse": _num(ho_rmse),
             "holdout_r2": _num(ho_r2),
+            "holdout_r2_clipped": ho_r2_clipped,
+            "holdout_r2_raw": ho_r2_raw,
         }
         raw_candidates.append(cand_entry)
 
@@ -1188,7 +1573,13 @@ def discover_laws(
                 )
             return _fit
 
-        evaluate_and_add("linear", _make_lin(p_col), complexity_k=2, k_eff=2.0)
+        evaluate_and_add(
+            "linear",
+            _make_lin(p_col),
+            complexity_k=2,
+            k_eff=2.0,
+            involved_predictors=[p_col],
+        )
 
     if len(free_predictors) >= 2:
         for i in range(len(free_predictors)):
@@ -1244,7 +1635,13 @@ def discover_laws(
                 return _fit
 
             k_free = 1 + len(sub_p)
-            evaluate_and_add("power_law", _make_pl_free(sub_p), complexity_k=k_free, k_eff=float(k_free))
+            evaluate_and_add(
+                "power_law",
+                _make_pl_free(sub_p),
+                complexity_k=k_free,
+                k_eff=float(k_free),
+                involved_predictors=list(sub_p),
+            )
 
             if snap_rationals:
                 b_tr_pl = _solve_linear(
@@ -1318,6 +1715,39 @@ def discover_laws(
 
                 evaluate_and_add("shifted_power", _make_shift(p_col, alpha_q), complexity_k=3, k_eff=2.5)
 
+            def _make_power_affine(
+                col: str,
+            ) -> Callable[[list[dict[str, float]], list[float]], tuple[str, Callable[[dict[str, float]], float], dict[str, str], dict[str, float]] | None]:
+                def _fit(
+                    ds: list[dict[str, float]], ys: list[float]
+                ) -> tuple[str, Callable[[dict[str, float]], float], dict[str, str], dict[str, float]] | None:
+                    fitted = _search_power_affine_exponent(
+                        [r[col] for r in ds],
+                        ys,
+                        snap_rationals=snap_rationals,
+                        max_denom=max_denom,
+                    )
+                    if fitted is None:
+                        return None
+                    exp_p, c0, c1, snapped_q = fitted
+                    exp_lbl = str(snapped_q) if snapped_q is not None else f"{exp_p:.4g}"
+                    exp_dict_val = str(snapped_q) if snapped_q is not None else _fmt_num(exp_p)
+                    return (
+                        f"{target} = {_fmt_num(c0)} + {_fmt_num(c1)} * {col}^({exp_lbl})",
+                        _make_power_affine_fn(c0, c1, exp_p, col),
+                        {col: exp_dict_val},
+                        {"c0": _num(c0), "c1": _num(c1), "p": _num(exp_p)},
+                    )
+                return _fit
+
+            evaluate_and_add(
+                "power_affine",
+                _make_power_affine(p_col),
+                complexity_k=3,
+                k_eff=3.5,
+                involved_predictors=[p_col],
+            )
+
         if all(r[p_col] > 1.05 for r in train):
             def _make_invlog(col: str) -> Callable[[list[dict[str, float]], list[float]], Any]:
                 def _fit(ds: list[dict[str, float]], ys: list[float]) -> Any:
@@ -1334,6 +1764,80 @@ def discover_laws(
                 return _fit
 
             evaluate_and_add("inverse_log", _make_invlog(p_col), complexity_k=2, k_eff=2.25)
+
+        if all(r[p_col] > 0.0 for r in train):
+            log_tr = [math.log(r[p_col]) for r in train]
+            mean_log_tr = sum(log_tr) / len(log_tr)
+            var_log_tr = sum((v - mean_log_tr) ** 2 for v in log_tr) / len(log_tr)
+            if var_log_tr > 1e-12:
+                def _make_log_affine(
+                    col: str,
+                ) -> Callable[[list[dict[str, float]], list[float]], tuple[str, Callable[[dict[str, float]], float], dict[str, str], dict[str, float]] | None]:
+                    def _fit(
+                        ds: list[dict[str, float]], ys: list[float]
+                    ) -> tuple[str, Callable[[dict[str, float]], float], dict[str, str], dict[str, float]] | None:
+                        if any(r[col] <= 0.0 for r in ds):
+                            return None
+                        lvals = [math.log(r[col]) for r in ds]
+                        ml = sum(lvals) / len(lvals)
+                        if sum((v - ml) ** 2 for v in lvals) / len(lvals) <= 1e-12:
+                            return None
+                        b = _solve_linear([[1.0, lv] for lv in lvals], ys)
+                        if b is None:
+                            return None
+                        c0, c1 = b
+                        return (
+                            f"{target} = {_fmt_num(c0)} + {_fmt_num(c1)} * ln({col})",
+                            _make_log_affine_fn(c0, c1, col),
+                            {},
+                            {"c0": _num(c0), "c1": _num(c1)},
+                        )
+                    return _fit
+
+                evaluate_and_add(
+                    "log_affine",
+                    _make_log_affine(p_col),
+                    complexity_k=2,
+                    k_eff=2.25,
+                    involved_predictors=[p_col],
+                )
+
+        if all(r[p_col] > 1.0 + 1e-12 for r in train):
+            ll_tr = [math.log(math.log(r[p_col])) for r in train]
+            mean_ll_tr = sum(ll_tr) / len(ll_tr)
+            var_ll_tr = sum((v - mean_ll_tr) ** 2 for v in ll_tr) / len(ll_tr)
+            if var_ll_tr > 1e-12:
+                def _make_iterated_log(
+                    col: str,
+                ) -> Callable[[list[dict[str, float]], list[float]], tuple[str, Callable[[dict[str, float]], float], dict[str, str], dict[str, float]] | None]:
+                    def _fit(
+                        ds: list[dict[str, float]], ys: list[float]
+                    ) -> tuple[str, Callable[[dict[str, float]], float], dict[str, str], dict[str, float]] | None:
+                        if any(r[col] <= 1.0 + 1e-12 for r in ds):
+                            return None
+                        llvals = [math.log(math.log(r[col])) for r in ds]
+                        mll = sum(llvals) / len(llvals)
+                        if sum((v - mll) ** 2 for v in llvals) / len(llvals) <= 1e-12:
+                            return None
+                        b = _solve_linear([[1.0, llv] for llv in llvals], ys)
+                        if b is None:
+                            return None
+                        c0, c1 = b
+                        return (
+                            f"{target} = {_fmt_num(c0)} + {_fmt_num(c1)} * ln(ln({col}))",
+                            _make_iterated_log_fn(c0, c1, col),
+                            {},
+                            {"c0": _num(c0), "c1": _num(c1)},
+                        )
+                    return _fit
+
+                evaluate_and_add(
+                    "iterated_log",
+                    _make_iterated_log(p_col),
+                    complexity_k=2,
+                    k_eff=2.25,
+                    involved_predictors=[p_col],
+                )
 
         if pos_y:
             def _make_exp(col: str) -> Callable[[list[dict[str, float]], list[float]], Any]:
@@ -1383,7 +1887,7 @@ def discover_laws(
                     )
                 return _fit
 
-            evaluate_and_add("rational_ratio", _make_rat(p1, p2), complexity_k=3, k_eff=3.0)
+            evaluate_and_add("rational_ratio", _make_rat(p1, p2), complexity_k=3, k_eff=3.0, denom_col=p2)
 
     raw_non_null = [c for c in raw_candidates if c["family"] != "null_constant"]
     n_candidates_evaluated = len(raw_non_null)
@@ -1405,8 +1909,8 @@ def discover_laws(
             item["train_bic"],
         ),
     ):
-        if c["expr"] in seen_expr:
-            continue
+        if c["expr"] in seen_expr or any(_same_predictions(c, kept) for kept in deduped):
+            continue  # the same model written twice (e.g. linear on lnN and log_affine on N) is ranked once
         seen_expr.add(c["expr"])
         deduped.append(c)
 
@@ -1419,7 +1923,7 @@ def discover_laws(
     if non_null_ranked:
         winner = non_null_ranked[0]
         if (
-            bool(winner.get("_holdout_valid", True))
+            bool(winner.get("holdout_valid", True))
             and (null_val_bic - float(winner["_val_bic"])) >= bic_margin
             and float(winner["val_rmse"]) < null_val_rmse
             and float(winner["holdout_rmse"]) < 0.95 * null_holdout_rmse
@@ -1434,21 +1938,63 @@ def discover_laws(
     )
 
     top_pred_fn = ordered_final[0].get("_pred_fn")
-    candidates: list[dict[str, Any]] = []
-    for idx, c in enumerate(ordered_final[:8], start=1):
+    top_denom_col = ordered_final[0].get("_denom_col")
+    all_candidates: list[dict[str, Any]] = []
+    for idx, c in enumerate(ordered_final, start=1):
         clean_c = {k: v for k, v in c.items() if not k.startswith("_")}
         clean_c["id"] = f"C_LAW_{idx}"
-        candidates.append(clean_c)
+        all_candidates.append(clean_c)
+    candidates = all_candidates[:8]
 
     top = candidates[0]
+    for cand in candidates:
+        if cand["family"] != "power_affine":
+            continue
+        size = abs(float((cand.get("parameters") or {}).get("p", 0.0)))
+        edge = next((b for b in (_POWER_AFFINE_FLOOR, _POWER_AFFINE_CEIL) if abs(size - b) < 1e-3), None)
+        if edge is not None:
+            cand["boundary_exponent"] = True  # every such candidate is marked; only a winner raises the warning
+        if edge is not None and cand["id"] == top["id"]:
+            warnings_list.append(
+                f"boundary_exponent: {cand['id']} ('{cand['expr']}') has |p| = {size:.4g} on the search limit {edge:g}; "
+                "the exponent is not identified. Compare the logarithmic family (ln(x) or ln(ln(x))) instead of "
+                "reading it as a power law."
+            )
+
+    windowed_drift = _compute_windowed_drift(train, sort_col, target, ordered_final[0])
+    log_fits = [c for c in raw_candidates if c["family"] in ("log_affine", "iterated_log")]
+    best_log = min(log_fits, key=lambda c: c["_val_bic"], default=None)
+    windowed_drift_log = _compute_windowed_drift(train, sort_col, target, best_log)
+    if "relative_drift_pct" in windowed_drift and abs(float(windowed_drift["relative_drift_pct"])) >= 5.0:
+        warnings_list.append(
+            f"Winning {windowed_drift['family']} slope drifts by {windowed_drift['relative_drift_pct']:+.1f}% "
+            f"between first half ({windowed_drift['first_half_slope']:.4g}) and second half "
+            f"({windowed_drift['second_half_slope']:.4g}) of training data; asymptotic constant may not have converged."
+        )
+
+    mean_abs_y = sum(abs(v) for v in y_all) / len(y_all)
+    # Warn if another evaluated candidate beats the CV-selected winner on holdout without leaking holdout into ranking.
+    valid_others = [
+        c for c in candidates
+        if c["id"] != top["id"] and bool(c.get("holdout_valid", True))
+    ]
+    if valid_others and float(top["holdout_rmse"]) > 1e-12 * max(mean_abs_y, 1e-30):
+        best_ho = min(valid_others, key=lambda c: float(c["holdout_rmse"]))
+        if float(best_ho["holdout_rmse"]) < float(top["holdout_rmse"]) * 0.99:
+            warnings_list.append(
+                f"Selected winner {top['id']} ({top['family']}) has holdout_rmse={float(top['holdout_rmse']):.4g}, "
+                f"worse than {best_ho['id']} ({best_ho['family']}, holdout_rmse={float(best_ho['holdout_rmse']):.4g}); "
+                "ranking remains fixed by training CV BIC without holdout leakage."
+            )
+
     # D1: a holdout RMSE at machine precision relative to the target scale means the model
     # memorized the data (circular discovery), not a real generalization.
-    mean_abs_y = sum(abs(v) for v in y_all) / len(y_all)
     if float(top["holdout_rmse"]) / max(mean_abs_y, 1e-30) < 1e-10:
         warnings_list.append(
             f"Top candidate holdout RMSE ({top['holdout_rmse']:.3g}) is below 1e-10 of the target scale "
             f"(mean|y|={mean_abs_y:.3g}); this is a machine-precision fit and likely circular discovery."
         )
+    min_sort = min(r[sort_col] for r in cleaned)
     max_sort = max(r[sort_col] for r in cleaned)
     next_regime = max_sort * 1.5 if max_sort > 0 else max_sort + 1.0
     falsifier_point: dict[str, float] = {
@@ -1460,14 +2006,68 @@ def discover_laws(
             if fk not in predictors:
                 raise ConjectureError(f"falsifier_at column {fk!r} is not in predictors {predictors!r}.")
             falsifier_point[fk] = float(fv)
+
+    # Warn if a winning rational_ratio candidate has a finite pole inside/near the observed range or above observed min.
+    if top["family"] == "rational_ratio" and isinstance(top_denom_col, str) and top_denom_col in cleaned[0]:
+        c2_val = float(top["parameters"].get("c2", 0.0))
+        if abs(c2_val) > 1e-12:
+            x_pole = -1.0 / c2_val
+            x_obs_min = min(r[top_denom_col] for r in cleaned)
+            x_obs_max = max(r[top_denom_col] for r in cleaned)
+            x_span = max(x_obs_max - x_obs_min, 1e-12)
+            falsifier_x = falsifier_point.get(top_denom_col, x_obs_max)
+            lo_bound = min(x_obs_min - 2.0 * x_span, falsifier_x)
+            hi_bound = max(x_obs_max + 2.0 * x_span, falsifier_x)
+            if lo_bound <= x_pole <= hi_bound or x_pole > 0.0:
+                if x_pole > 0.0:
+                    pole_note = (
+                        f"(positive pole above observed min {x_obs_min:.4g})"
+                        if x_pole > x_obs_min
+                        else "(positive pole)"
+                    )
+                    warnings_list.append(
+                        f"Winning rational_ratio candidate {top['id']} has a finite pole at "
+                        f"{top_denom_col} = {x_pole:.4g} {pole_note}, "
+                        "which can diverge on extrapolation and limits asymptotic extrapolation."
+                    )
+                else:
+                    warnings_list.append(
+                        f"Winning rational_ratio candidate {top['id']} has a finite pole at "
+                        f"{top_denom_col} = {x_pole:.4g}, which can diverge on extrapolation."
+                    )
+
+    second_best_family: str | None = str(candidates[1]["family"]) if len(candidates) >= 2 else None
+    delta_bic_vs_second: float | None = None
+    if len(ordered_final) >= 2:
+        raw_delta = float(ordered_final[1]["_val_bic"]) - float(ordered_final[0]["_val_bic"])
+        if math.isfinite(raw_delta):
+            delta_bic_vs_second = _num(raw_delta)
+
+    monotone_tail_baseline_note: str | None = None
+    if holdout_mode == "tail" and beats_null and len(candidates) >= 2:
+        ordered_cleaned = sorted(cleaned, key=lambda r: r[sort_col])
+        y_sorted = [r[target] for r in ordered_cleaned]
+        if len(set(y_sorted)) >= 8:
+            y_inc = all(y_sorted[i] <= y_sorted[i + 1] for i in range(len(y_sorted) - 1))
+            y_dec = all(y_sorted[i] >= y_sorted[i + 1] for i in range(len(y_sorted) - 1))
+            if y_inc or y_dec:
+                delta_str = f"{delta_bic_vs_second:.4g}" if delta_bic_vs_second is not None else "n/a"
+                monotone_tail_baseline_note = (
+                    f"Note: beats_null against a constant mean is a weak baseline on a monotone tail; "
+                    f"compare runner-up {second_best_family} (delta_bic={delta_str})."
+                )
+                warnings_list.append(monotone_tail_baseline_note)
+
     point_str = ", ".join(f"{p}={falsifier_point[p]:.4g}" for p in predictors)
     pred_note = ""
+    predicted: float | None = None
     falsifier_tol = float(top["holdout_rmse"]) * 3.0
     if callable(top_pred_fn):
         try:
             y_f = float(top_pred_fn(falsifier_point))
             if math.isfinite(y_f):
                 pred_note = f"{target} ≈ {y_f:.6g} with "
+                predicted = y_f
                 # N3: RELATIVE tolerance floor scaled by the predicted magnitude, never an absolute
                 # 1e-4 (unit-dependent and physically meaningless).
                 falsifier_tol = max(float(top["holdout_rmse"]) * 3.0, 1e-6 * abs(y_f))
@@ -1478,8 +2078,15 @@ def discover_laws(
                     )
         except (TypeError, ValueError, ZeroDivisionError, OverflowError):
             pred_note = ""
+    f_sort_val = falsifier_point[sort_col]
+    if min_sort <= f_sort_val <= max_sort:
+        regime_note = f"(within observed {sort_col} range [{min_sort:.4g}, {max_sort:.4g}])"
+    elif f_sort_val < min_sort:
+        regime_note = f"(below observed {sort_col} min {min_sort:.4g})"
+    else:
+        regime_note = f"(beyond observed {sort_col} max {max_sort:.4g})"
     falsifier = (
-        f"At ({point_str}) (beyond observed {sort_col} max {max_sort:.4g}), "
+        f"At ({point_str}) {regime_note}, "
         f"candidate {top['id']} ('{top['expr']}') must predict {pred_note}"
         f"max_abs_error <= {falsifier_tol:.4g}."
     )
@@ -1499,11 +2106,23 @@ def discover_laws(
         "null_val_rmse": _num(null_val_rmse),
         "null_holdout_rmse": _num(null_holdout_rmse),
         "beats_null": beats_null,
+        "windowed_drift": windowed_drift,
+        "windowed_drift_log": windowed_drift_log,
+        "second_best_family": second_best_family,
+        "delta_bic_vs_second": delta_bic_vs_second,
+        "monotone_tail_baseline_note": monotone_tail_baseline_note,
         "warnings": warnings_list,
         "candidates": candidates,
+        "all_candidates": all_candidates,
         "pareto_frontier": _pareto_frontier_internal(candidates),
         "falsifier_point": falsifier_point,
         "falsifier_prediction": falsifier,
+        "falsifier_struct": {
+            "at": dict(falsifier_point),
+            "predicted": None if predicted is None else _num(predicted),
+            "tolerance": _num(falsifier_tol),
+            "relative": False,
+        },
     }
 
 
@@ -1518,15 +2137,64 @@ def seal_conjectures(
     payload: dict[str, Any],
     *,
     out_path: Path | None = None,
+    force: bool = False,
 ) -> Path:
     """Seal candidate conjectures to appendix/conjectures.json with strict JSON and SHA-256."""
     dest = out_path if out_path is not None else (Path(report_dir) / "appendix" / CONJECTURES_JSON)
     dest.parent.mkdir(parents=True, exist_ok=True)
+    if dest.exists() and not force:
+        raise ConjectureError(
+            f"Refusing to overwrite existing sealed conjecture file {dest}; "
+            "pass --force to replace it (previous seal will be archived in conjecture_history.jsonl) "
+            "or choose a distinct --out path."
+        )
+
     record: dict[str, Any] = dict(payload)
     record.setdefault("sealed_utc", datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
     record.pop("sha256", None)
     record["sha256"] = compute_conjectures_sha256(record)
-    dest.write_text(json.dumps(record, indent=1, allow_nan=False, ensure_ascii=False) + "\n", encoding="utf-8")
+    serialized = json.dumps(record, indent=1, allow_nan=False, ensure_ascii=False) + "\n"
+
+    if dest.exists():
+        prev_raw = dest.read_text(encoding="utf-8", errors="replace")
+        prev_data: dict[str, Any] = {}
+
+        def _reject_non_finite_constant(token: str) -> Any:
+            raise ValueError(f"Non-finite JSON constant: {token}")
+
+        try:
+            parsed_prev = json.loads(prev_raw, parse_constant=_reject_non_finite_constant)
+            if isinstance(parsed_prev, dict):
+                prev_data = parsed_prev
+        except (json.JSONDecodeError, ValueError):
+            prev_data = {}
+        prev_cands = prev_data.get("candidates")
+        top_expr: str | None = None
+        if isinstance(prev_cands, list) and prev_cands and isinstance(prev_cands[0], dict):
+            raw_expr = prev_cands[0].get("expr")
+            if isinstance(raw_expr, str):
+                top_expr = raw_expr
+        prev_sha = prev_data.get("sha256")
+        if not isinstance(prev_sha, str) or not prev_sha:
+            prev_sha = hashlib.sha256(prev_raw.encode("utf-8")).hexdigest()
+        history_entry: dict[str, Any] = {
+            "out_file": dest.name,
+            "replaced_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "previous_sha256": prev_sha,
+            "sealed_utc": prev_data.get("sealed_utc"),
+            "target": prev_data.get("target"),
+            "predictors": prev_data.get("predictors"),
+            "holdout_mode": prev_data.get("holdout_mode"),
+            "train_count": prev_data.get("train_count"),
+            "holdout_count": prev_data.get("holdout_count"),
+            "beats_null": prev_data.get("beats_null"),
+            "expr": top_expr,
+        }
+        history_path = dest.parent / "conjecture_history.jsonl"
+        with history_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(history_entry, allow_nan=False, ensure_ascii=False) + "\n")
+
+    dest.write_text(serialized, encoding="utf-8")
     return dest
 
 
@@ -1569,6 +2237,55 @@ def _cmd_units(args: argparse.Namespace) -> int:
         for g in groups:
             print(f"{g['name']}: {g['expr']}  exponents={g['exponents']}")
     return 0
+
+
+def _cmd_evaluate(args: argparse.Namespace) -> int:
+    """Compare an observed value with a sealed falsifier; the sealed file is read, never rewritten."""
+    path: Path = args.sealed
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        print(f"Error: Unable to read {path}: {exc}", file=sys.stderr)
+        return 1
+    if not isinstance(payload, dict) or payload.get("sha256") != compute_conjectures_sha256(payload):
+        print(f"Error: {path} does not match its sha256 seal; it was edited after sealing.", file=sys.stderr)
+        return 1
+    struct = payload.get("falsifier_struct")
+    if not isinstance(struct, dict) or struct.get("predicted") is None:
+        print(f"Error: {path} has no usable falsifier_struct (sealed by an older version or without a finite "
+              "prediction); re-run discover.", file=sys.stderr)
+        return 1
+    if not math.isfinite(args.observed) or (args.se is not None and not (math.isfinite(args.se) and args.se > 0)):
+        print("Error: --observed must be finite and --se a positive number.", file=sys.stderr)
+        return 1
+    predicted, tolerance = float(struct["predicted"]), float(struct["tolerance"])
+    error = abs(args.observed - predicted)
+    if struct.get("relative"):
+        error /= max(abs(predicted), 1e-30)
+    passes = error <= tolerance
+    record: dict[str, Any] = {
+        "evaluated_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "sealed_file": path.name,
+        "sealed_sha256": payload["sha256"],
+        "at": struct.get("at"),
+        "predicted": predicted,
+        "observed": args.observed,
+        "tolerance": tolerance,
+        "relative": bool(struct.get("relative")),
+        "error": _num(error),
+        "verdict": "passes" if passes else "fails",
+    }
+    if args.se is not None:
+        record["se"] = args.se
+        record["deviation_in_se"] = _num(abs(args.observed - predicted) / args.se)
+    log = path.parent / "falsifier_evaluations.jsonl"
+    with log.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(record, allow_nan=False, ensure_ascii=False) + "\n")
+    kind = "relative error" if record["relative"] else "absolute error"
+    extra = f", {record['deviation_in_se']:.3g} SE from the prediction" if args.se is not None else ""
+    print(f"{record['verdict']}: {kind} {error:.6g} vs tolerance {tolerance:.6g} (predicted {predicted:.6g}, "
+          f"observed {args.observed:.6g}{extra}); recorded in {log.name}")
+    return 0 if passes else 3
 
 
 def _cmd_discover(args: argparse.Namespace) -> int:
@@ -1641,11 +2358,14 @@ def _cmd_discover(args: argparse.Namespace) -> int:
         # the sealed artifact reproducible across machines.
         try:
             rel_data = os.path.relpath(args.csv_path, Path.cwd()).replace(os.sep, "/")
+            if rel_data == ".." or rel_data.startswith("../"):
+                # The same folder spelled through a symlink (macOS /var -> /private/var): compare real paths.
+                rel_data = os.path.relpath(args.csv_path.resolve(), Path.cwd().resolve()).replace(os.sep, "/")
         except ValueError:
             rel_data = args.csv_path.name
         result["data_file"] = rel_data
         result["data_sha256"] = hashlib.sha256(args.csv_path.read_bytes()).hexdigest()
-        sealed = seal_conjectures(Path.cwd(), result, out_path=args.out)
+        sealed = seal_conjectures(Path.cwd(), result, out_path=args.out, force=args.force)
     except (ConjectureError, UnitError, ValueError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
@@ -1706,9 +2426,21 @@ def main(argv: list[str] | None = None) -> int:
     p_disc.add_argument("--no-snap", action="store_true", help="Disable rational exponent snapping.")
     p_disc.add_argument("--seed", type=int, default=0, help="Deterministic PRNG seed.")
     p_disc.add_argument("--out", type=Path, default=Path("appendix") / CONJECTURES_JSON, help="Output JSON path.")
+    p_disc.add_argument(
+        "--force",
+        action="store_true",
+        help="Allow overwriting an existing sealed output file (archives previous seal metadata to conjecture_history.jsonl).",
+    )
     p_disc.add_argument("--json", action="store_true", help="Print sealed JSON to stdout.")
 
+    p_eval = sub.add_parser("evaluate", help="Check an observed value against a sealed falsifier (exit 0 passes, 3 fails).")
+    p_eval.add_argument("sealed", type=Path, help="Sealed conjectures*.json file.")
+    p_eval.add_argument("--observed", type=float, required=True, help="Observed target value at the sealed point.")
+    p_eval.add_argument("--se", type=float, default=None, help="Standard error of the observation (reported, not used in the verdict).")
+
     args = parser.parse_args(argv)
+    if args.subcommand == "evaluate":
+        return _cmd_evaluate(args)
     if args.subcommand == "units":
         return _cmd_units(args)
     if args.subcommand == "discover":

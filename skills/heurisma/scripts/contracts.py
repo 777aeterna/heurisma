@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-__version__ = "0.11.1"
+__version__ = "0.11.2"
 
 # Epistemic confidence tags (canonical English + localized Spanish)
 TAG_TO_CANONICAL: dict[str, str] = {
@@ -80,6 +80,7 @@ ATTEMPT_COLS: tuple[str, ...] = CANONICAL_DATA_ATTEMPTS_COLS + ("attempted_utc",
 # Paper connector (scripts/papers.py): the registry columns and the work types it can tell apart
 PAPER_COLS: tuple[str, ...] = (
     "doi",
+    "alt_ids",
     "title",
     "first_author",
     "n_authors",
@@ -89,6 +90,7 @@ PAPER_COLS: tuple[str, ...] = (
     "is_retracted",
     "is_oa",
     "oa_url",
+    "oa_urls",
     "pmcid",
     "abstract_sha256",
     "fulltext_file",
@@ -105,6 +107,8 @@ NON_PEER_REVIEWED: tuple[str, ...] = ("preprint", "report")
 
 # Verification gates
 GATE_FILES: tuple[str, ...] = ("source_verifier", "reviewer", "qa")
+# 2: the source verifier also binds report Sections 4 and 6; QA ignores the Section 7 qa-disclosure block
+GATE_HASH_VERSION = 2
 GATES_BY_LEVEL: dict[int, tuple[str, ...]] = {
     2: ("source_verifier", "qa"),
     3: ("source_verifier", "reviewer", "qa"),

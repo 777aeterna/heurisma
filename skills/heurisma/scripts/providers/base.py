@@ -81,12 +81,21 @@ def record_key(text: Any) -> str | None:
     doi = normalize_doi(text)
     if doi:
         return doi
-    if isinstance(text, str) and re.match(r"^(?:arxiv|openalex|epmc):\S+$", text.strip(), re.IGNORECASE):
-        return text.strip().lower()
+    if isinstance(text, str):
+        m = re.match(r"^(arxiv|openalex|epmc):(\S+)$", text.strip(), re.IGNORECASE)
+        if m:
+            prefix, ident = m.group(1).lower(), m.group(2).lower()
+            if prefix == "arxiv":
+                ident = re.sub(r"v\d+$", "", ident)
+                if not ident:
+                    return None
+            return f"{prefix}:{ident}"
     return None
 
 
-_ARXIV_URL = re.compile(r"arxiv\.org/(?:abs|pdf)/(.+?)(?:v\d+)?(?:\.pdf)?$", re.IGNORECASE)
+# Publisher view and file suffixes that follow a DOI inside a URL and are not part of it.
+_DOI_URL_SUFFIX = re.compile(r"(?:(?:/(?:full(?:text)?|pdf|epdf|abstract))|\.(?:pdf|html?|xml|epub|full))+$", re.IGNORECASE)
+_ARXIV_URL = re.compile(r"arxiv\.org/(?:abs|pdf|html)/(.+?)(?:v\d+)?(?:\.pdf)?$", re.IGNORECASE)
 _ARXIV_DOI = re.compile(r"^(?:10\.48550/arxiv\.|arxiv:)(.+?)(?:v\d+)?$", re.IGNORECASE)
 _OPENALEX_URL = re.compile(r"openalex\.org/(W\d+)", re.IGNORECASE)
 _EPMC_URL = re.compile(r"europepmc\.org/article/([A-Za-z]+)/([^\s?#/]+)", re.IGNORECASE)
@@ -101,7 +110,8 @@ def arxiv_id_from_doi(text: Any) -> str | None:
     m = _ARXIV_DOI.match(key)
     if m:
         return m.group(1).lower()
-    m_url = _ARXIV_URL.search(re.split(r"[?#]", text.strip(), maxsplit=1)[0])
+    bare = re.split(r"[?#]", text.strip(), maxsplit=1)[0].rstrip("/")
+    m_url = _ARXIV_URL.search(bare)
     if m_url:
         return m_url.group(1).lower()
     return None
@@ -125,16 +135,68 @@ def key_from_url(url: Any) -> str | None:
     text = unquote(str(url or "")).strip()
     if not text:
         return None
-    bare = re.split(r"[?#]", text, maxsplit=1)[0]
+    bare = re.split(r"[?#]", text, maxsplit=1)[0].rstrip("/")
     if m := _ARXIV_URL.search(bare):
         return f"arxiv:{m.group(1).lower()}"
     if m := _OPENALEX_URL.search(text):
         return f"openalex:{m.group(1).lower()}"
     if m := _EPMC_URL.search(text):
-        return f"epmc:{m.group(1).lower()}:{m.group(2)}"
+        return f"epmc:{m.group(1).lower()}:{m.group(2).lower()}"
     if m := _DOI_RE.search(text):
-        return normalize_doi(re.split(r"[?#]", m.group(0), maxsplit=1)[0])
+        found = re.split(r"[?#]", m.group(0), maxsplit=1)[0].rstrip("/")
+        if "?" in text[: m.start()]:  # a DOI inside a query string ends where the next parameter starts
+            found = found.split("&", 1)[0]
+        return normalize_doi(_DOI_URL_SUFFIX.sub("", found))
     return None
+
+
+def key_from_row(row: Mapping[str, Any]) -> str | None:
+    """The registry key of a ``sources.csv`` row: a valid explicit ``doi`` column wins over whatever the URL spells."""
+    return normalize_doi(row.get("doi")) or key_from_url(row.get("url") or "")
+
+
+def join_tokens(*groups: str, sort: bool = False) -> str:
+    """Deduplicate semicolon-separated tokens across ``groups``, preserving order (or sorting)."""
+    seen: list[str] = []
+    seen_set: set[str] = set()
+    for group in groups:
+        for raw in (group or "").split(";"):
+            tok = raw.strip()
+            if tok and tok not in seen_set:
+                seen_set.add(tok)
+                seen.append(tok)
+    return ";".join(sorted(seen) if sort else seen)
+
+
+def all_record_keys(rec: Mapping[str, str]) -> set[str]:
+    """Return every canonical registry key for ``rec`` (primary ``doi``, ``alt_ids``, and arXiv equivalents)."""
+    keys: set[str] = set()
+    raw_tokens: list[str] = []
+    doi = (rec.get("doi") or "").strip()
+    if doi:
+        raw_tokens.append(doi)
+    for tok in (rec.get("alt_ids") or "").split(";"):
+        tok = tok.strip()
+        if tok:
+            raw_tokens.append(tok)
+    for item in raw_tokens:
+        k = record_key(item) or item.lower()
+        if k:
+            keys.add(k)
+    url_tokens: list[str] = []
+    oa_url = (rec.get("oa_url") or "").strip()
+    if oa_url:
+        url_tokens.append(oa_url)
+    for tok in (rec.get("oa_urls") or "").split(";"):
+        tok = tok.strip()
+        if tok:
+            url_tokens.append(tok)
+    for item in [*list(keys), *url_tokens]:
+        aid = arxiv_id_from_doi(item)
+        if aid:
+            keys.add(f"arxiv:{aid}")
+            keys.add(f"10.48550/arxiv.{aid}")
+    return keys
 
 
 _SECRET_ENV = ("HEURISMA_OPENALEX_KEY", "HEURISMA_MAILTO")
@@ -217,7 +279,10 @@ def empty_record() -> Record:
 
 
 _TITLE_STOP = {"the", "and", "for", "with", "from", "that", "this", "are", "was", "were", "into", "its", "their", "than", "then"}
-_LABEL_RE = re.compile(r"\((?:abstract only|preprint|report|web summary|metadata only)\)", re.IGNORECASE)
+_LABEL_RE = re.compile(
+    r"\((?:abstract only|preprint|report|web summary|metadata only|arXiv preprint full text)\)",
+    re.IGNORECASE,
+)
 
 
 def _title_words(title: str) -> set[str]:
@@ -351,18 +416,28 @@ class Context:
         self.last_raw = f"appendix/data/papers/raw/{stem}-{n:03d}.{ext}"
         return path.read_bytes()
 
-    def download(self, provider: str, url: str, filename: str, *, headers: dict[str, str] | None = None, timeout: float = 20) -> Path:
+    def download(
+        self,
+        provider: str,
+        url: str,
+        filename: str,
+        *,
+        headers: dict[str, str] | None = None,
+        timeout: float = 20,
+        target: str | None = None,
+    ) -> Path:
         """Fetch ``url`` into ``appendix/data/<filename>`` (hashed and logged by ``fetch_lib``); raise on failure or offline mode."""
         shown = redact(url, self.env)
+        target_name = target or f"{provider} request"
         if self.offline:
-            local_data.append_attempt(self._attempts(), f"{provider} request", provider, f"GET {shown}", "offline mode", "network disabled by HEURISMA_OFFLINE=1")
+            local_data.append_attempt(self._attempts(), target_name, provider, f"GET {shown}", "offline mode", "network disabled by HEURISMA_OFFLINE=1")
             raise ProviderUnavailable("offline mode: HEURISMA_OFFLINE=1 blocks every connector request")
         wait = self.min_interval.get(provider, 0.0) - (self.clock() - self._last_call[provider]) if provider in self._last_call else 0.0
         if wait > 0:
             self.sleep(wait)
         failure: list[str] = []
         path = fetch_lib.fetch(
-            f"{provider} request", provider, url, filename, self.appendix,
+            target_name, provider, url, filename, self.appendix,
             backoff=self.backoff * self.backoff_scale.get(provider, 1.0), sleep=self.sleep, headers=headers, log_url=shown, timeout=timeout,
             allow_private=False, allowed_hosts=self.configured_hosts(), on_fail=lambda outcome, _reason: failure.append(outcome),
         )

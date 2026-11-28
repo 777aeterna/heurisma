@@ -30,7 +30,18 @@
   },
   "showcase-hybrid-work@2": {
    "errors": [],
-   "warnings": []
+   "warnings": [
+    [
+     "GATE-SV",
+     "appendix/gates/source_verifier.md",
+     "[accepted] source-verifier FAIL accepted for 3 problem(s) in Section 7; see appendix/gates/source_verifier.md."
+    ],
+    [
+     "GATE-QA",
+     "appendix/gates/qa.md",
+     "[accepted] QA accepted with 1 failed checks (3); see appendix/gates/qa.md and Section 7."
+    ]
+   ]
   },
   "showcase-hybrid-work@3": {
    "errors": [
@@ -50,7 +61,18 @@
      "Level 3 report requires a Reviewer #2 Disposition table recording each critique and its action (Fixed / Refuted / Deferred)."
     ]
    ],
-   "warnings": []
+   "warnings": [
+    [
+     "GATE-SV",
+     "appendix/gates/source_verifier.md",
+     "[accepted] source-verifier FAIL accepted for 3 problem(s) in Section 7; see appendix/gates/source_verifier.md."
+    ],
+    [
+     "GATE-QA",
+     "appendix/gates/qa.md",
+     "[accepted] QA accepted with 1 failed checks (3); see appendix/gates/qa.md and Section 7."
+    ]
+   ]
   }
  },
  "mutations": {
@@ -78,18 +100,23 @@
     "GATE-BINDING",
     "appendix/gates/qa.md",
     "appendix/gates/qa.md is missing header field(s): MODE:, REVIEWED-SHA256:, REVIEWED-UTC:, QUOTE: <file>:<line>: \"…\" (at least 2); the gate must say who wrote it, which version it reviewed (validate_report.py --gate-hash qa) and quote what it read."
+   ],
+   [
+    "GATE-QA",
+    "appendix/gates/qa.md",
+    "Section 7 has a qa-disclosure block although appendix/gates/qa.md says QA: PASS; remove it."
    ]
   ],
   "M04": [
    [
     "GATE-BINDING",
     "appendix/gates/source_verifier.md",
-    "appendix/gates/source_verifier.md reviewed an earlier version: REVIEWED-SHA256 235232b98d2c647e != current 2879510bde818094; re-run the gate on the current files."
+    "appendix/gates/source_verifier.md reviewed an earlier version: REVIEWED-SHA256 2a140e7eed6d94fa != current 09822f64d8aaef2f; re-run the gate on the current files."
    ],
    [
     "GATE-BINDING",
     "appendix/gates/qa.md",
-    "appendix/gates/qa.md reviewed an earlier version: REVIEWED-SHA256 0dfe9561b22df8aa != current 3a1c89fc4fef7ca3; re-run the gate on the current files."
+    "appendix/gates/qa.md reviewed an earlier version: REVIEWED-SHA256 51cb0bdde9f6db87 != current cdf70913a46b7236; re-run the gate on the current files."
    ]
   ],
   "M05": [
@@ -243,7 +270,7 @@
    [
     "HTML-STALE",
     "report.html",
-    "HTML 'report.html' is stale (out of date): sources hash 6c1ad83a627f != embedded 4366d54ebf71; re-run render_report.py."
+    "HTML 'report.html' is stale (out of date): sources hash d4fb71ccba9d != embedded d83e7e04e31a; re-run render_report.py."
    ]
   ],
   "M17": [
@@ -439,7 +466,7 @@
    [
     "P2-PREREG",
     "appendix/preregistration.json",
-    "appendix/data/parameters.csv was added after preregistration sealing (appendix/preregistration.json) without a download_log.csv or intake.md entry; document its provenance in Section 3, or run `local_data.py intake` before `prereg`."
+    "appendix/data/parameters.csv was added after preregistration sealing (appendix/preregistration.json) without accepted provenance (an entry in appendix/download_log.csv or appendix/intake.md, or registered in appendix/sources.csv as agent-fetched/own-computation AND documented in Section 3); document its provenance in Section 3 and register it, or run `local_data.py intake` before `prereg`."
    ],
    [
     "P2-PREREG",
@@ -491,7 +518,7 @@
    [
     "P2-PREREG",
     "appendix/preregistration.json",
-    "appendix/data/hybrid_rct_sites.csv was added after preregistration sealing (appendix/preregistration.json) without a download_log.csv or intake.md entry; document its provenance in Section 3, or run `local_data.py intake` before `prereg`."
+    "appendix/data/hybrid_rct_sites.csv was added after preregistration sealing (appendix/preregistration.json) without accepted provenance (an entry in appendix/download_log.csv or appendix/intake.md, or registered in appendix/sources.csv as agent-fetched/own-computation AND documented in Section 3); document its provenance in Section 3 and register it, or run `local_data.py intake` before `prereg`."
    ],
    [
     "P2-PREREG",
@@ -847,7 +874,7 @@
    [
     "GATE-SV",
     "appendix/gates/source_verifier.md",
-    "appendix/gates/source_verifier.md ends in SOURCE-VERIFIER: FAIL; fix the problems and re-run the gate, or name each accepted problem with its justification in the report (cite appendix/gates/source_verifier.md in Section 7)."
+    "appendix/gates/source_verifier.md ends in SOURCE-VERIFIER: FAIL; fix the problems and re-run the gate, or cite appendix/gates/source_verifier.md in Section 7 and give each accepted problem its own line naming it, with a [reason-code] (permission-denied, tool-unavailable, external-outage, known-limitation, upstream-blocked, environment-limit) and a justification."
    ]
   ],
   "M54": [
@@ -855,6 +882,11 @@
     "GATE-BINDING",
     "appendix/gates/source_verifier.md",
     "appendix/gates/source_verifier.md has 2 REVIEWED-SHA256 lines; a later pass must replace the file, not append."
+   ],
+   [
+    "GATE-SV",
+    "appendix/gates/source_verifier.md",
+    "appendix/gates/source_verifier.md ends in SOURCE-VERIFIER: FAIL; fix the problems and re-run the gate, or cite appendix/gates/source_verifier.md in Section 7 and give each accepted problem its own line naming it, with a [reason-code] (permission-denied, tool-unavailable, external-outage, known-limitation, upstream-blocked, environment-limit) and a justification. Missing a line for: C3; C1; C4."
    ]
   ],
   "M55": [
@@ -862,6 +894,11 @@
     "P4-LEAN",
     "appendix/formal_proofs.csv",
     "appendix/formal/bound_proof/Solution.lean: contains forbidden Lean escape hazard(s): sorry."
+   ],
+   [
+    "P4-LEAN",
+    "appendix/formal_proofs.csv",
+    "appendix/formal/bound_proof/Solution.lean: missing proof theorem against Challenge.lean (Challenge theorem 'Challenge.main_claim' has no matching proof theorem in Solution.lean (expected Solution.main_claim))."
    ]
   ],
   "M56": [
@@ -880,7 +917,7 @@
    [
     "P4-LEAN",
     "appendix/formal_proofs.csv",
-    "appendix/formal/bound_proof/Solution.lean: missing proof theorem against Challenge.lean (Challenge theorem 'main_claim' has no matching proof theorem in Solution.lean)."
+    "appendix/formal/bound_proof/Solution.lean: missing proof theorem against Challenge.lean (Challenge theorem 'main_claim' has no matching proof theorem in Solution.lean (expected Solution.main_claim))."
    ]
   ],
   "M58": [
@@ -922,7 +959,7 @@
    [
     "GATE-SV",
     "appendix/gates/source_verifier.md",
-    "appendix/gates/source_verifier.md ends in SOURCE-VERIFIER: FAIL; fix the problems and re-run the gate, or name each accepted problem with its justification in the report (cite appendix/gates/source_verifier.md in Section 7)."
+    "appendix/gates/source_verifier.md ends in SOURCE-VERIFIER: FAIL; fix the problems and re-run the gate, or cite appendix/gates/source_verifier.md in Section 7 and give each accepted problem its own line naming it, with a [reason-code] (permission-denied, tool-unavailable, external-outage, known-limitation, upstream-blocked, environment-limit) and a justification."
    ]
   ],
   "M64": [
@@ -938,5 +975,5 @@
    ]
   ]
  },
- "version": "0.11.1"
+ "version": "0.11.2"
 }

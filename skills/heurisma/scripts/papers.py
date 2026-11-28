@@ -34,6 +34,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
+from urllib.parse import unquote, urlparse
 
 _SCRIPTS_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPTS_DIR not in sys.path:
@@ -197,11 +198,59 @@ def _tri(values: list[str]) -> str:
     return "true" if "true" in values else "false" if "false" in values else ""
 
 
+def _is_published_doi(key: str) -> bool:
+    norm = base.normalize_doi(key)
+    return bool(norm and not norm.startswith("10.48550/arxiv."))
+
+
+def _canonical_doi(records: list[Record]) -> str:
+    dois = [(r.get("doi") or "").strip() for r in records if (r.get("doi") or "").strip()]
+    return (
+        next((d for d in dois if _is_published_doi(d)), "")
+        or next((d for d in dois if d.lower().startswith("10.48550/arxiv.")), "")
+        or (dois[0] if dois else "")
+    )
+
+
+def _is_arxiv_pdf_url(url: str) -> bool:
+    low = url.lower()
+    return "arxiv.org/pdf/" in low or "/arxiv/pdf/" in low
+
+
 def merge(records: list[Record]) -> Record:
     """One record from several providers' views of the same work, keeping the cautious reading of every disagreement."""
     out = base.empty_record()
     for col in out:
         out[col] = next((r.get(col, "") for r in records if r.get(col, "")), "")
+    out["doi"] = _canonical_doi(records)
+    raw_alts: list[str] = []
+    for r in records:
+        if r.get("alt_ids"):
+            raw_alts.append(r["alt_ids"])
+        r_doi = (r.get("doi") or "").strip()
+        if r_doi and r_doi != out["doi"]:
+            raw_alts.append(r_doi)
+    norm_alts: list[str] = []
+    for group in raw_alts:
+        for tok in group.split(";"):
+            tok = tok.strip()
+            if tok:
+                norm_alts.append(base.record_key(tok) or tok.lower())
+    out["alt_ids"] = base.join_tokens(*norm_alts, sort=True)
+    oa_list: list[str] = []
+    for r in records:
+        for item in (r.get("oa_url", ""), r.get("oa_urls", "")):
+            for u in item.split(";"):
+                u = u.strip()
+                if u:
+                    oa_list.append(u)
+    out["oa_urls"] = base.join_tokens(*oa_list)
+    all_oa = [u for u in out["oa_urls"].split(";") if u]
+    out["oa_url"] = (
+        next((u for u in all_oa if _is_arxiv_pdf_url(u)), "")
+        or next((r.get("oa_url", "") for r in records if r.get("oa_url", "")), "")
+        or (all_oa[0] if all_oa else "")
+    )
     out["work_type"] = base.most_conservative_type([r.get("work_type", "") for r in records])
     out["is_retracted"] = _tri([r.get("is_retracted", "") for r in records])
     out["is_oa"] = _tri([r.get("is_oa", "") for r in records])
@@ -212,24 +261,43 @@ def merge(records: list[Record]) -> Record:
     return out
 
 
+def _index_row(index: dict[str, int], row: Record, idx: int) -> None:
+    if row.get("doi"):
+        index[row["doi"]] = idx
+    for k in base.all_record_keys(row):
+        index.setdefault(k, idx)
+
+
 def upsert(appendix: Path, records: list[Record], query_id: str) -> None:
-    """Add records to papers.csv, merging by DOI (or ``arxiv:`` key) and keeping the first ``query_id`` that found a work."""
+    """Add records to papers.csv, merging by any known key and keeping the first ``query_id`` that found a work."""
     with _locked(appendix):
         rows = read_papers(appendix)
-        index = {r["doi"]: i for i, r in enumerate(rows) if r["doi"]}
+        index: dict[str, int] = {}
+        for i, r in enumerate(rows):
+            if r.get("doi"):
+                index[r["doi"]] = i
+        for i, r in enumerate(rows):
+            _index_row(index, r, i)
         for rec in records:
-            key = rec.get("doi", "")
-            if not key:
+            rec_keys = base.all_record_keys(rec)
+            primary = (rec.get("doi") or "").strip()
+            if not primary and not rec_keys:
                 continue
+            match_idx = index.get(primary) if primary else None
+            if match_idx is None:
+                match_idx = next((index[k] for k in sorted(rec_keys) if k in index), None)
             new = {**rec, "query_id": query_id}
-            if key in index:
-                merged = merge([rows[index[key]], new])
-                merged["query_id"] = rows[index[key]]["query_id"] or query_id
-                rows[index[key]] = merged
+            if match_idx is not None:
+                merged = merge([rows[match_idx], new])
+                merged["query_id"] = rows[match_idx]["query_id"] or query_id
+                rows[match_idx] = merged
+                _index_row(index, merged, match_idx)
             else:
-                index[key] = len(rows)
-                rows.append(merge([new]))
-                rows[-1]["query_id"] = query_id
+                idx = len(rows)
+                merged = merge([new])
+                merged["query_id"] = query_id
+                rows.append(merged)
+                _index_row(index, merged, idx)
         _write_atomic(appendix / "papers.csv", PAPER_COLS, rows)
 
 
@@ -251,34 +319,75 @@ def search(ctx: Context, provider: str, query: str, *, limit: int = 25, filters:
     return qid, records
 
 
-def lookup(ctx: Context, doi: str, providers: tuple[str, ...] = ("openalex", "crossref")) -> Record | None:
-    """Fetch one work by DOI from each provider, merge the answers and record the result; None if nobody has it.
-
-    P1 fix: DataCite arXiv DOIs (`10.48550/arXiv.<id>`) are not indexed in Crossref; route them to OpenAlex + arXiv instead."""
-    key = base.normalize_doi(doi)
-    if not key:
-        raise ProviderUnavailable(f"'{doi}' is not a DOI")
-    arxiv_id = base.arxiv_id_from_doi(key)
-    eff_providers = tuple("arxiv" if (p == "crossref" and arxiv_id) else p for p in providers)
-    found: list[Record] = []
-    errors: list[ProviderUnavailable] = []
-    not_found = False
-    for name in eff_providers:
-        try:
-            if name == "arxiv" and arxiv_id:
-                rec = arxiv.lookup(ctx, arxiv_id)
-                if rec:
-                    rec = {**rec, "doi": key}
-            else:
-                rec = PROVIDERS[name].lookup(ctx, key)
-        except NotFound:
-            not_found = True
+def _query_published_providers(
+    ctx: Context, pub_doi: str, providers: tuple[str, ...], found: list[Record]
+) -> None:
+    """Query remaining non-arXiv ``providers`` for a newly discovered published DOI, appending hits into ``found``."""
+    seen_provs = {p for r in found for p in r.get("providers", "").split(";") if p}
+    for name in providers:
+        if name == "arxiv" or name in seen_provs:
             continue
-        except ProviderUnavailable as exc:
-            errors.append(exc)
+        try:
+            rec = PROVIDERS[name].lookup(ctx, pub_doi)
+        except (NotFound, ProviderUnavailable):
             continue
         if rec:
             found.append(rec)
+
+
+def lookup(ctx: Context, doi: str, providers: tuple[str, ...] = ("openalex", "crossref")) -> Record | None:
+    """Fetch one work by DOI or ``arxiv:<id>`` from each provider, merge the answers and record the result; None if nobody has it.
+
+    DataCite arXiv DOIs (`10.48550/arXiv.<id>`) and `arxiv:<id>` keys route to arXiv (plus OpenAlex/Crossref when a published DOI exists)."""
+    norm_doi = base.normalize_doi(doi)
+    rk = base.record_key(doi)
+    key = norm_doi or (rk if rk and rk.startswith("arxiv:") else None)
+    if not key:
+        raise ProviderUnavailable(f"'{doi}' is not a DOI or arXiv identifier")
+    arxiv_id = base.arxiv_id_from_doi(key)
+    found: list[Record] = []
+    errors: list[ProviderUnavailable] = []
+    not_found = False
+    if key.startswith("arxiv:") and arxiv_id:
+        try:
+            ax_rec = arxiv.lookup(ctx, arxiv_id)
+        except NotFound:
+            ax_rec = None
+            not_found = True
+        except ProviderUnavailable as exc:
+            ax_rec = None
+            errors.append(exc)
+        if ax_rec is not None:
+            found.append(ax_rec)
+            pub_doi = (ax_rec.get("doi") or "").strip()
+            if _is_published_doi(pub_doi):
+                _query_published_providers(ctx, pub_doi, providers, found)
+        elif not errors:
+            not_found = True
+    else:
+        eff_providers: list[str] = []
+        for p in providers:
+            target = "arxiv" if (p == "crossref" and arxiv_id) else p
+            if target not in eff_providers:
+                eff_providers.append(target)
+        for name in eff_providers:
+            try:
+                if name == "arxiv" and arxiv_id:
+                    rec = arxiv.lookup(ctx, arxiv_id)
+                else:
+                    rec = PROVIDERS[name].lookup(ctx, key)
+            except NotFound:
+                not_found = True
+                continue
+            except ProviderUnavailable as exc:
+                errors.append(exc)
+                continue
+            if rec:
+                found.append(rec)
+        if arxiv_id and found:
+            pub_doi = next((d for r in found if _is_published_doi(d := (r.get("doi") or "").strip())), "")
+            if pub_doi:
+                _query_published_providers(ctx, pub_doi, providers, found)
     if not found:
         if not_found:
             # one provider answered 404 (the work is not there), so the answer is "not found" even though another
@@ -293,13 +402,24 @@ def lookup(ctx: Context, doi: str, providers: tuple[str, ...] = ("openalex", "cr
             raise errors[-1]
         return None
     merged = merge(found)
+    if arxiv_id:
+        if not _is_published_doi(merged["doi"]):
+            merged["doi"] = key
+        merged["alt_ids"] = base.join_tokens(
+            merged.get("alt_ids", ""), f"arxiv:{arxiv_id}", f"10.48550/arxiv.{arxiv_id}", sort=True
+        )
     upsert(ctx.appendix, [merged], "lookup")
     return merged
 
 
 def _find(appendix: Path, text: str) -> Record | None:
-    key = base.record_key(text)
-    return next((r for r in read_papers(appendix) if r["doi"] == key), None) if key else None
+    key = base.record_key(text) or base.key_from_url(text)
+    if not key:
+        return None
+    rows = read_papers(appendix)
+    return next((r for r in rows if r["doi"] == key), None) or next(
+        (r for r in rows if key in base.all_record_keys(r)), None
+    )
 
 
 def source_url(rec: Record) -> str:
@@ -310,6 +430,66 @@ def source_url(rec: Record) -> str:
 def _next_claim_id(rows: list[dict[str, str]]) -> str:
     used = {int(m.group(1)) for r in rows if (m := re.match(r"^C(\d+)$", r.get("claim_id", "")))}
     return f"C{max(used, default=0) + 1}"
+
+
+def _is_arxiv_download_url(ctx: Context, dl_url: str) -> bool:
+    """True when ``dl_url`` is anchored to arXiv (arxiv.org, doi.org arXiv DOI, configured arXiv base, or loopback /arxiv/ route)."""
+    if not dl_url:
+        return False
+    try:
+        parsed = urlparse(dl_url)
+        req_port = parsed.port
+    except ValueError:
+        return False
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    if scheme not in ("http", "https") or not host:
+        return False
+    if host == "arxiv.org" or host.endswith(".arxiv.org"):
+        return True
+    if host in ("doi.org", "dx.doi.org") and base.arxiv_id_from_doi(dl_url):
+        return True
+    arxiv_base = ctx.base_url("arxiv", arxiv.DEFAULT_URL).strip().rstrip("/")
+    if arxiv_base:
+        try:
+            base_parsed = urlparse(arxiv_base)
+            base_port = base_parsed.port
+        except ValueError:
+            base_parsed, base_port = None, None
+        if base_parsed is not None:
+            base_scheme = base_parsed.scheme.lower()
+            base_host = (base_parsed.hostname or "").lower()
+            eff_req_port = (443 if scheme == "https" else 80) if req_port is None else req_port
+            eff_base_port = (443 if base_scheme == "https" else 80) if base_port is None else base_port
+            if (scheme, host, eff_req_port) == (base_scheme, base_host, eff_base_port):
+                base_path = base_parsed.path.rstrip("/")
+                req_path = parsed.path
+                if base_path:
+                    if req_path == base_path or req_path.startswith(base_path + "/"):
+                        return True
+                elif req_path.startswith(("/pdf/", "/abs/", "/html/")):
+                    return True
+    if host in ("127.0.0.1", "localhost", "::1"):
+        low_path = parsed.path.lower()
+        return "/arxiv/pdf/" in low_path or "/arxiv/abs/" in low_path
+    return False
+
+
+def _fulltext_from_arxiv(ctx: Context, fulltext_file: str) -> bool:
+    """True when the newest ``download_log.csv`` row for ``fulltext_file`` originated from arXiv."""
+    rel = fulltext_file.strip()
+    if not rel:
+        return False
+    if rel.startswith("appendix/data/"):
+        rel = rel[len("appendix/data/"):]
+    try:
+        rows = _read(ctx.appendix / "download_log.csv")
+    except (OSError, csv.Error, UnicodeDecodeError):
+        return False
+    for row in reversed(rows):
+        if (row.get("file") or "").strip() == rel:
+            return _is_arxiv_download_url(ctx, (row.get("url") or "").strip())
+    return False
 
 
 def cite(ctx: Context, doi: str, *, tier: str, claim_id: str | None = None, fulltext: bool = False) -> dict[str, str]:
@@ -369,6 +549,8 @@ def cite(ctx: Context, doi: str, *, tier: str, claim_id: str | None = None, full
         labels = [f"({rec['work_type']})"] if rec["work_type"] in NON_PEER_REVIEWED else []
         if not has_text:
             labels.append("(abstract only)")
+        elif rec["work_type"] not in NON_PEER_REVIEWED and _fulltext_from_arxiv(ctx, rec["fulltext_file"]):
+            labels.append("(arXiv preprint full text)")
         row = {
             "claim_id": cid, "source_title": " ".join([rec["title"], *labels]), "url": url, "tier": tier,
             "accessed_date": datetime.now(timezone.utc).strftime("%Y-%m-%d"), "data_as_of": rec["year"], "kind": "literature",
@@ -404,47 +586,61 @@ def _drop_download_row(appendix: Path, filename: str) -> None:
     _write_atomic(log, fetch_lib.DOWNLOAD_COLS, rows)
 
 
+def _looks_like_pdf_url(url: str) -> bool:
+    path = urlparse(url).path.lower()
+    return path.endswith((".pdf", "/pdf")) or "/pdf/" in path
+
+
 def fulltext(ctx: Context, rec: Record) -> Path | None:
     """Save the open-access full text of ``rec`` under ``appendix/data/papers/`` (hash in download_log.csv); None if there is none.
 
-    Only a work flagged open access is tried: Europe PMC full text (by PMCID), then the arXiv or publisher link the
-    databases gave, and only if both fail Unpaywall (when ``HEURISMA_MAILTO`` is set, so the address is sent only when needed).
+    Only a work flagged open access is tried: Europe PMC full text (by PMCID), then direct arXiv PDF whenever an
+    arXiv ID is known, then remaining candidate OA URLs in ``oa_url``/``oa_urls`` (PDF links before landing pages),
+    and only if all fail Unpaywall (when ``HEURISMA_MAILTO`` is set, so the address is sent only when needed).
     A download that is not a PDF or XML document (a landing page, a cookie wall) is deleted and logged as rejected."""
     if rec.get("is_oa") != "true":
         return None
     candidates: list[tuple[str, str, str]] = []
+    seen_urls: set[str] = set()
     if rec.get("pmcid"):
-        candidates.append(("europepmc", f"{ctx.base_url('europepmc', europepmc.DEFAULT_URL)}/{rec['pmcid']}/fullTextXML", "xml"))
-    arxiv_id = base.arxiv_id_from_doi(rec.get("doi", "")) or base.arxiv_id_from_doi(rec.get("oa_url", ""))
-    oa_url = (rec.get("oa_url") or "").strip()
-    if oa_url:
-        is_arxiv_oa = (
-            "arxiv.org" in oa_url.lower()
-            or oa_url.startswith(ctx.base_url("arxiv", arxiv.DEFAULT_URL))
-            or bool(arxiv_id and "10.48550/arxiv." in oa_url.lower())
-        )
-        # P2 fix: if an arXiv record's oa_url points to a doi.org/10.48550 landing page or arxiv.org/abs/<id>
-        # (or a real https://arxiv.org/pdf/ link while HEURISMA_ARXIV_URL overrides the host), rewrite to <arxiv_base>/pdf/<id>.pdf
-        arxiv_override = (ctx.env.get("HEURISMA_ARXIV_URL") or "").strip().rstrip("/")
-        if arxiv_id and (
-            "doi.org/10.48550/arxiv." in oa_url.lower()
-            or "/abs/" in oa_url.lower()
-            or (arxiv_override and "arxiv.org/pdf/" in oa_url.lower())
-        ):
-            arxiv_base = arxiv_override or "https://arxiv.org"
-            oa_url = f"{arxiv_base}/pdf/{arxiv_id}.pdf"
-            is_arxiv_oa = True
-        candidates.append(("arxiv" if is_arxiv_oa else "publisher", oa_url, "pdf"))
-    elif arxiv_id:
-        arxiv_base = (ctx.env.get("HEURISMA_ARXIV_URL") or "").strip().rstrip("/") or "https://arxiv.org"
-        candidates.append(("arxiv", f"{arxiv_base}/pdf/{arxiv_id}.pdf", "pdf"))
-    if not ctx.mailto and base.normalize_doi(rec["doi"]) and not candidates:
-        ctx.warn("unpaywall was skipped: set HEURISMA_MAILTO to a contact address you choose to let it look for an open-access copy")
+        epmc_url = f"{ctx.base_url('europepmc', europepmc.DEFAULT_URL)}/{rec['pmcid']}/fullTextXML"
+        candidates.append(("europepmc", epmc_url, "xml"))
+        seen_urls.add(epmc_url)
+
+    raw_urls: list[str] = []
+    for raw_item in [rec.get("oa_url") or "", *(rec.get("oa_urls") or "").split(";")]:
+        u = raw_item.strip()
+        if u and u not in raw_urls:
+            raw_urls.append(u)
+
+    arxiv_ids: list[str] = []
+    for tok in [rec.get("doi") or "", *(rec.get("alt_ids") or "").split(";"), *raw_urls]:
+        aid = base.arxiv_id_from_doi(tok.strip())
+        if aid and aid not in arxiv_ids:
+            arxiv_ids.append(aid)
+
+    arxiv_override = (ctx.env.get("HEURISMA_ARXIV_URL") or "").strip().rstrip("/")
+    arxiv_base = arxiv_override or "https://arxiv.org"
+    for aid in arxiv_ids:
+        ax_pdf = f"{arxiv_base}/pdf/{aid}.pdf"
+        if ax_pdf not in seen_urls:
+            candidates.append(("arxiv", ax_pdf, "pdf"))
+            seen_urls.add(ax_pdf)
+
+    remaining = [u for u in raw_urls if u not in seen_urls and not base.arxiv_id_from_doi(u)]
+    remaining.sort(key=lambda u: 0 if _looks_like_pdf_url(u) else 1)
+    arxiv_ctx_base = ctx.base_url("arxiv", arxiv.DEFAULT_URL)
+    for u in remaining:
+        if u in seen_urls:
+            continue
+        seen_urls.add(u)
+        is_arxiv_oa = "arxiv.org" in u.lower() or u.startswith(arxiv_ctx_base)
+        candidates.append(("arxiv" if is_arxiv_oa else "publisher", u, "pdf"))
 
     def attempt(provider: str, url: str, ext: str) -> Path | None:
         filename = fulltext_filename(rec["doi"], ext)
         try:
-            path = ctx.download(provider, url, filename, timeout=60)
+            path = ctx.download(provider, url, filename, timeout=60, target=f"{rec['doi']} full text")
         except NotFound:
             return None
         except ProviderUnavailable:
@@ -463,8 +659,9 @@ def fulltext(ctx: Context, rec: Record) -> Path | None:
         digest = hashlib.sha256(path.read_bytes()).hexdigest()
         with _locked(ctx.appendix):
             rows = read_papers(ctx.appendix)
+            exact_match = any(row["doi"] == rec["doi"] for row in rows)
             for row in rows:
-                if row["doi"] == rec["doi"]:
+                if row["doi"] == rec["doi"] or (not exact_match and rec["doi"] in base.all_record_keys(row)):
                     row["fulltext_file"], row["fulltext_sha256"] = f"appendix/data/{filename}", digest
             _write_atomic(ctx.appendix / "papers.csv", PAPER_COLS, rows)
         return path
@@ -473,18 +670,21 @@ def fulltext(ctx: Context, rec: Record) -> Path | None:
         saved = attempt(provider, url, ext)
         if saved is not None:
             return saved
-    if ctx.mailto and base.normalize_doi(rec["doi"]):
-        try:
-            loc = unpaywall.oa_location(ctx, rec["doi"])
-        except NotFound:
-            return None
-        except ProviderUnavailable as exc:
-            if ctx.offline:
-                raise
-            ctx.warn(f"unpaywall could not be asked ({base.redact(str(exc), ctx.env)})")
-            return None
-        if loc and all(loc["pdf_url"] != c[1] for c in candidates):
-            return attempt("publisher", loc["pdf_url"], "pdf")
+    if base.normalize_doi(rec["doi"]):
+        if not ctx.mailto:
+            ctx.warn("unpaywall was skipped: set HEURISMA_MAILTO to a contact address you choose to let it look for an open-access copy")
+        else:
+            try:
+                loc = unpaywall.oa_location(ctx, rec["doi"])
+            except NotFound:
+                return None
+            except ProviderUnavailable as exc:
+                if ctx.offline:
+                    raise
+                ctx.warn(f"unpaywall could not be asked ({base.redact(str(exc), ctx.env)})")
+                return None
+            if loc and loc["pdf_url"] not in seen_urls:
+                return attempt("publisher", loc["pdf_url"], "pdf")
     return None
 
 
@@ -502,17 +702,12 @@ def verify(ctx: Context) -> list[str]:
     for row in _read(ctx.appendix / "sources.csv"):
         if row.get("kind") == "own-computation":
             continue
-        key = base.key_from_url(row.get("url", ""))
+        key = base.key_from_row(row)
         if not key or not (base.normalize_doi(key) or key.startswith("arxiv:")):
             continue  # a local file, or a work known only by its database id: there is nothing to look up
         cid = row.get("claim_id", "?")
         try:
-            if key.startswith("arxiv:"):
-                rec = arxiv.lookup(ctx, key[len("arxiv:"):])
-                if rec is not None:
-                    upsert(ctx.appendix, [rec], "lookup")
-            else:
-                rec = lookup(ctx, key)
+            rec = lookup(ctx, key)
         except ProviderUnavailable as exc:
             if ctx.offline:
                 raise
@@ -579,6 +774,14 @@ RETRIEVAL_SLACK_SECONDS = 120
 _DESCRIPTIVE = ("title", "first_author", "n_authors", "year", "venue", "abstract_sha256")
 
 
+def _view_keys(v: Record, extra_view_keys: dict[int, set[str]]) -> set[str]:
+    keys = base.all_record_keys(v) | extra_view_keys.get(id(v), set())
+    doi = (v.get("doi") or "").strip()
+    if doi:
+        keys.add(base.record_key(doi) or doi.lower())
+    return keys
+
+
 def replay(ctx: Context) -> list[str]:
     """Rebuild what ``papers.csv`` should contain from the cached raw responses alone (no network) and report every row it
     cannot account for: a hand-edited field, a hand-added row, a cache file that went missing, or a response that is not the
@@ -591,7 +794,9 @@ def replay(ctx: Context) -> list[str]:
     for rel in sorted(ledger):
         if rel.startswith("papers/raw/") and not (ctx.appendix / "data" / rel).is_file():
             problems.append(f"{rel}: the cache file listed in download_log.csv is missing")
-    expected: dict[str, list[Record]] = {}
+    exact_expected: dict[str, list[Record]] = {}
+    key_expected: dict[str, list[Record]] = {}
+    extra_view_keys: dict[int, set[str]] = {}
     arxiv_views: dict[str, list[Record]] = {}
     for cache in sorted(raw_dir.glob("*")) if raw_dir.is_dir() else []:
         found = _provider_of(cache.name)
@@ -613,36 +818,103 @@ def replay(ctx: Context) -> list[str]:
             records = PROVIDERS[name].parse(payload)
         except ProviderUnavailable:
             continue  # an unreadable or malformed body supports no row; a row that needed it is reported below
+        logged_url = unquote(logged.get("url", ""))
+        logged_aid = base.arxiv_id_from_doi(logged_url) if "10.48550/arxiv." in logged_url.lower() else None
         for rec in records:
             if imported:
                 rec["via"] = "import"
             rec["retrieved_utc"] = logged.get("retrieved_utc", "")
-            expected.setdefault(rec["doi"], []).append(rec)
+            if rec["doi"]:
+                exact_expected.setdefault(rec["doi"], []).append(rec)
+                rec_doi_norm = base.record_key(rec["doi"]) or rec["doi"].lower()
+                if rec_doi_norm != rec["doi"]:
+                    exact_expected.setdefault(rec_doi_norm, []).append(rec)
+            keys_for_rec = base.all_record_keys(rec)
+            if logged_aid:
+                extra = {f"arxiv:{logged_aid}", f"10.48550/arxiv.{logged_aid}"}
+                keys_for_rec |= extra
+                extra_view_keys[id(rec)] = extra
+            for k in keys_for_rec:
+                key_expected.setdefault(k, []).append(rec)
             if name == "arxiv":
                 aid = base.arxiv_id_from_doi(rec.get("doi", "")) or base.arxiv_id_from_doi(rec.get("oa_url", ""))
                 if aid:
                     arxiv_views.setdefault(aid, []).append(rec)
-    for row in read_papers(ctx.appendix):
-        views = list(expected.get(row["doi"], []))
-        # N2 + PAP-1: reproduce the exact key override `lookup` applies for a DataCite arXiv DOI (10.48550/arxiv.<id>):
-        # the arXiv view is stored under arxiv:<id> (no published DOI) or under the published DOI (<arxiv:doi> present),
-        # never under the DataCite DOI, so re-tag it here and merge it even when OpenAlex also returned a view.
-        if row["doi"].startswith("10.48550/arxiv.") and (
-            row.get("query_id") == "lookup"
-            or "arxiv" in {p for p in row.get("providers", "").split(";") if p}
-            or not views
-        ):
-            aid = base.arxiv_id_from_doi(row["doi"])
-            if aid:
-                for v in arxiv_views.get(aid, []):
-                    if v["doi"] != row["doi"]:
-                        views.append({**v, "doi": row["doi"]})
+    rows = read_papers(ctx.appendix)
+    row_dois = {
+        (base.record_key(r["doi"]) or r["doi"].strip().lower())
+        for r in rows
+        if (r.get("doi") or "").strip()
+    }
+    for row in rows:
+        row_doi = (row.get("doi") or "").strip()
+        row_doi_norm = (base.record_key(row_doi) or row_doi.lower()) if row_doi else ""
+        row_providers = {p for p in row.get("providers", "").split(";") if p}
+        views: list[Record] = []
+        seen_ids: set[int] = set()
+
+        def _attach(candidates: list[Record]) -> None:
+            for v in candidates:
+                if id(v) in seen_ids:
+                    continue
+                v_provs = {p for p in v.get("providers", "").split(";") if p}
+                v_doi = (v.get("doi") or "").strip()
+                v_doi_norm = (base.record_key(v_doi) or v_doi.lower()) if v_doi else ""
+                if views and v_doi_norm != row_doi_norm and v_doi_norm in row_dois and not (v_provs <= row_providers):
+                    continue
+                seen_ids.add(id(v))
+                views.append(v)
+
+        if row_doi:
+            _attach(exact_expected.get(row_doi, []))
+            if row_doi_norm != row_doi:
+                _attach(exact_expected.get(row_doi_norm, []))
+            _attach(key_expected.get(row_doi_norm, []))
+            # Preserve legacy DataCite fallback for rows without alt_ids that came from lookup/arxiv merge
+            if row_doi_norm.startswith("10.48550/arxiv.") and (
+                row.get("query_id") == "lookup"
+                or "arxiv" in row_providers
+                or not views
+            ):
+                aid = base.arxiv_id_from_doi(row_doi)
+                if aid:
+                    _attach(arxiv_views.get(aid, []))
+            # Fixed-point expansion strictly over keys on cached views (never untrusted row columns)
+            idx = 0
+            while idx < len(views):
+                v = views[idx]
+                idx += 1
+                for k in sorted(_view_keys(v, extra_view_keys)):
+                    _attach(key_expected.get(k, []))
         if not views:
-            problems.append(f"{row['doi']}: no cached response supports this row (added by hand, or its cache file is missing)")
+            problems.append(f"{row['doi'] or '(empty)'}: no cached response supports this row (added by hand, or its cache file is missing)")
             continue
-        for col in ("title", "first_author", "n_authors", "year", "venue", "abstract_sha256", "oa_url", "pmcid"):
+        view_keys = {k for v in views for k in _view_keys(v, extra_view_keys)}
+        if not row_doi_norm or row_doi_norm not in view_keys:
+            problems.append(f"{row['doi'] or '(empty)'}: doi '{row_doi[:60]}' differs from every cached response")
+        for col in ("title", "first_author", "n_authors", "year", "venue", "abstract_sha256", "pmcid"):
             if row[col] and row[col] not in {v[col] for v in views}:
                 problems.append(f"{row['doi']}: {col} '{row[col][:60]}' differs from every cached response")
+        candidate_oa_urls = {
+            u.strip()
+            for v in views
+            for u in [v.get("oa_url", ""), *(v.get("oa_urls") or "").split(";")]
+            if u.strip()
+        }
+        if row["oa_url"] and row["oa_url"] not in candidate_oa_urls:
+            problems.append(f"{row['doi']}: oa_url '{row['oa_url'][:60]}' differs from every cached response")
+        row_oa_urls = {u.strip() for u in (row.get("oa_urls") or "").split(";") if u.strip()}
+        if row_oa_urls - candidate_oa_urls:
+            bad_oa = sorted(row_oa_urls - candidate_oa_urls)[0]
+            problems.append(f"{row['doi']}: oa_urls '{bad_oa[:60]}' differs from every cached response")
+        row_alt_ids = {
+            k
+            for tok in (row.get("alt_ids") or "").split(";")
+            if tok.strip() and (k := base.record_key(tok.strip()) or tok.strip().lower())
+        }
+        if row_alt_ids - view_keys:
+            bad_alt = sorted(row_alt_ids - view_keys)[0]
+            problems.append(f"{row['doi']}: alt_ids '{bad_alt[:60]}' differs from every cached response")
         for col in _DESCRIPTIVE:
             given = next((v[col] for v in views if v[col]), "")
             if not row[col] and given:
@@ -683,9 +955,9 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--query", required=True)
     s.add_argument("--limit", type=int, default=25)
     s.add_argument("--filter", action="append", default=[], metavar="KEY=VALUE", help="Provider filter, repeatable (openalex: language=en; europepmc: open_access=true).")
-    lk = sub.add_parser("lookup", help="Fetch one work by DOI from OpenAlex and Crossref.")
+    lk = sub.add_parser("lookup", help="Fetch one work by DOI or arxiv:<id> from OpenAlex, Crossref, and arXiv.")
     common(lk)
-    lk.add_argument("doi")
+    lk.add_argument("doi", help="DOI or arxiv:<id> identifier.")
     vf = sub.add_parser("verify", help="Look up every DOI cited in sources.csv again; report the ones that do not hold.")
     common(vf)
     rp = sub.add_parser("replay", help="Rebuild papers.csv from the cached responses (offline) and report what it cannot account for.")
@@ -711,7 +983,8 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "lookup":
             rec = lookup(ctx, args.doi)
             if rec is None:
-                print(f"{args.doi}: not found in OpenAlex or Crossref (a DOI that does not resolve is not evidence)", file=sys.stderr)
+                src_label = "arXiv" if args.doi.strip().lower().startswith("arxiv:") else "OpenAlex or Crossref"
+                print(f"{args.doi}: not found in {src_label} (an identifier that does not resolve is not evidence)", file=sys.stderr)
                 return 1
             _print_records([rec])
         elif args.command == "verify":

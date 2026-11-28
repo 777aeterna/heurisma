@@ -4,7 +4,8 @@
 Usage:
   python3 -B local_data.py inventory [dir ...]
   python3 -B local_data.py preview <file> [--n 10] [--sheet NAME]
-  python3 -B local_data.py register <file> --sources appendix/sources.csv --tier "Tier 3" --title "..." [--claim L1] [--as-of YYYY-MM-DD] [--lang en|es]
+  python3 -B local_data.py register <file> --sources appendix/sources.csv --tier "Tier 3" --title "..." [--claim L1] [--as-of YYYY-MM-DD] [--lang en|es] [--from-download]
+  python3 -B local_data.py sources-update --sources appendix/sources.csv --claim C1 [--tier "Tier 2"] [--title "..."] [--kind ...] [--selection ...] [--as-of ...] [--retrieved-utc ...] [--url ...] [--refresh-sha]
   python3 -B local_data.py import <file> --into appendix/data --sources appendix/sources.csv --tier "Tier 3" --title "..." [--lang en|es]
   python3 -B local_data.py run-start --appendix appendix
   python3 -B local_data.py attempt --csv appendix/data_attempts.csv --target "..." --source "..." --query "..." --outcome "..." [--failure-reason "..."] [--fallback "..."]
@@ -28,6 +29,7 @@ import os
 import re
 import shutil
 import sys
+import tempfile
 import xml.etree.ElementTree as ET
 import zipfile
 from datetime import date, datetime, timezone
@@ -41,10 +43,11 @@ from contracts import (  # noqa: E402
     SOURCE_COLS,
     VALID_KINDS,
     VALID_SELECTIONS,
+    VALID_TIERS,
     __version__,
 )
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, unquote, urlparse
 
 DEFAULT_ROOTS: tuple[str, ...] = ("datos", "data", "appendix/data")
 DATA_EXT: dict[str, str] = {
@@ -92,18 +95,24 @@ def candidate_roots(extra: list[str] | None = None) -> list[Path]:
     return [r for r in roots if r.exists()]
 
 
-def inventory(roots: list[str] | None = None, max_depth: int = 4) -> list[dict[str, Any]]:
-    """List supported local data files with kind, byte size, modified timestamp, and sha256_12."""
+def inventory_with_skipped(
+    roots: list[str] | None = None, max_depth: int = 4
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    """List supported local data files and count skipped unsupported files by lowercase extension."""
     rows: list[dict[str, Any]] = []
+    skipped: dict[str, int] = {}
     for root in candidate_roots(roots):
         files = [root] if root.is_file() else sorted(root.rglob("*"))
         for p in files:
-            if not p.is_file() or "__pycache__" in p.parts:
+            if not p.is_file() or "__pycache__" in p.parts or p.suffix.lower() == ".pyc":
                 continue
             if p != root and len(p.relative_to(root).parts) > max_depth:
                 continue
-            kind = DATA_EXT.get(p.suffix.lower())
+            ext = p.suffix.lower()
+            kind = DATA_EXT.get(ext)
             if not kind:
+                key = ext or "(no ext)"
+                skipped[key] = skipped.get(key, 0) + 1
                 continue
             st = p.stat()
             rows.append(
@@ -115,6 +124,12 @@ def inventory(roots: list[str] | None = None, max_depth: int = 4) -> list[dict[s
                     "sha256_12": sha12(p),
                 }
             )
+    return rows, skipped
+
+
+def inventory(roots: list[str] | None = None, max_depth: int = 4) -> list[dict[str, Any]]:
+    """List supported local data files with kind, byte size, modified timestamp, and sha256_12."""
+    rows, _ = inventory_with_skipped(roots, max_depth=max_depth)
     return rows
 
 
@@ -687,6 +702,240 @@ def _relative_or_uri(p: Path, base: Path) -> str:
     return quote(rel) if not rel.startswith("../") else p.as_uri()
 
 
+def _norm_download_rel(raw: str) -> str:
+    """Normalize a download_log.csv ``file`` column to a POSIX path relative to ``appendix/data/``."""
+    norm = unquote(raw.strip().replace("\\", "/"))
+    norm = re.sub(r"^(?:\./)+", "", norm)
+    for prefix in ("appendix/data/", "data/"):
+        if norm.startswith(prefix):
+            return norm[len(prefix) :]
+    return norm
+
+
+def _lookup_download_log(
+    p: Path,
+    sha: str,
+    sources_csv: Path,
+    download_log: str | Path | None = None,
+) -> dict[str, str]:
+    """Find the newest matching row in ``download_log.csv`` and verify the file's on-disk 64-hex SHA-256."""
+    dl_path = Path(download_log) if download_log is not None else sources_csv.resolve().parent / "download_log.csv"
+    if not dl_path.is_file():
+        raise ValueError(f"download_log.csv not found: {dl_path}")
+    try:
+        with dl_path.open(encoding="utf-8-sig", newline="") as fh:
+            dl_rows = list(csv.DictReader(fh))
+    except (OSError, csv.Error, UnicodeDecodeError) as exc:
+        raise ValueError(f"Unable to read {dl_path}: {exc}") from exc
+    if not dl_rows:
+        raise ValueError(f"download_log.csv has no rows: {dl_path}")
+
+    data_dir = (sources_csv.resolve().parent / "data").resolve()
+    rel_under_data: str | None = None
+    try:
+        rel_under_data = p.relative_to(data_dir).as_posix()
+    except ValueError:
+        rel_under_data = None
+
+    matched: dict[str, str] | None = None
+    if rel_under_data is not None:
+        for row in reversed(dl_rows):
+            if _norm_download_rel(row.get("file") or "") == rel_under_data:
+                matched = row
+                break
+    if matched is None:
+        sha_low = sha.lower()
+        for row in reversed(dl_rows):
+            logged = (row.get("sha256") or "").strip().lower()
+            if re.fullmatch(r"[0-9a-f]{64}", logged) and logged == sha_low:
+                matched = row
+                break
+    if matched is None:
+        raise ValueError(f"{p.name} not found in {dl_path} (no matching path or SHA-256).")
+
+    logged_sha = (matched.get("sha256") or "").strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{64}", logged_sha) or logged_sha != sha.lower():
+        raise ValueError(
+            f"SHA-256 mismatch for {p.name}: on-disk {sha} != logged {logged_sha or '(missing)'} in {dl_path}."
+        )
+    logged_url = (matched.get("url") or "").strip()
+    if not logged_url:
+        raise ValueError(f"download_log.csv row for {p.name} has an empty url.")
+    return matched
+
+
+def _resolve_source_local_file(url: str, sources_csv: Path, report_dir: str | Path | None = None) -> Path | None:
+    """Resolve the on-disk local file corresponding to a ``sources.csv`` ``url`` (or its ``download_log.csv`` copy)."""
+    eff_url = url.strip()
+    if not eff_url:
+        return None
+    sp = sources_csv.resolve()
+    root = Path(report_dir).resolve() if report_dir is not None else sp.parent.parent
+    if eff_url.startswith(("http://", "https://")):
+        dl_path = sp.parent / "download_log.csv"
+        if not dl_path.is_file():
+            return None
+        try:
+            with dl_path.open(encoding="utf-8-sig", newline="") as fh:
+                dl_rows = list(csv.DictReader(fh))
+        except (OSError, csv.Error, UnicodeDecodeError):
+            return None
+        data_dir = (sp.parent / "data").resolve()
+        for row in reversed(dl_rows):
+            if (row.get("url") or "").strip() == eff_url:
+                rel = _norm_download_rel(row.get("file") or "")
+                if rel:
+                    cand = (data_dir / rel).resolve()
+                    try:
+                        cand.relative_to(data_dir)
+                    except ValueError:
+                        continue
+                    if cand.is_file():
+                        return cand
+        return None
+    if eff_url.startswith("file://"):
+        parsed = urlparse(eff_url)
+        raw_rel = unquote(eff_url[len("file://") :]).lstrip("/\\")
+        cand_rel = (root / raw_rel).resolve()
+        try:
+            cand_rel.relative_to(root)
+            if cand_rel.is_file():
+                return cand_rel
+        except ValueError:
+            pass
+        if eff_url.startswith("file:///"):
+            raw_abs = unquote(parsed.path)
+            if re.match(r"^/[A-Za-z]:/", raw_abs):
+                raw_abs = raw_abs[1:]
+            cand_abs = Path(raw_abs).resolve()
+            if cand_abs.is_file():
+                return cand_abs
+        return None
+    cand = (root / unquote(eff_url)).resolve()
+    try:
+        cand.relative_to(root)
+    except ValueError:
+        return None
+    return cand
+
+
+def _write_csv_atomic(csv_path: Path, fieldnames: list[str], rows: list[dict[str, str]]) -> None:
+    """Write ``rows`` atomically with UTF-8 encoding and ``\\n`` line endings."""
+    csv_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_name = ""
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            dir=csv_path.parent,
+            prefix=f".{csv_path.name}.",
+            suffix=".tmp",
+            delete=False,
+            encoding="utf-8",
+            newline="",
+        ) as fh:
+            tmp_name = fh.name
+            writer = csv.DictWriter(fh, fieldnames=fieldnames, extrasaction="ignore", restval="", lineterminator="\n")
+            writer.writeheader()
+            writer.writerows(rows)
+        os.replace(tmp_name, csv_path)
+    except BaseException:
+        if tmp_name:
+            try:
+                Path(tmp_name).unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
+
+
+def update_source_row(
+    sources_csv: str | Path,
+    claim_id: str,
+    *,
+    tier: str | None = None,
+    title: str | None = None,
+    kind: str | None = None,
+    selection: str | None = None,
+    data_as_of: str | None = None,
+    retrieved_utc: str | None = None,
+    url: str | None = None,
+    refresh_sha: bool = False,
+    report_dir: str | Path | None = None,
+) -> dict[str, str]:
+    """Update a matching ``claim_id`` row in ``sources.csv`` in-place (preserving exact row order) and return it."""
+    cid = claim_id.strip()
+    if not cid:
+        raise ValueError("claim_id must not be empty")
+    if tier is not None and tier not in VALID_TIERS:
+        raise ValueError(f"tier must be one of {', '.join(VALID_TIERS)}; got {tier!r}")
+    if kind is not None and kind not in VALID_KINDS:
+        raise ValueError(f"kind must be one of {', '.join(VALID_KINDS)}; got {kind!r}")
+    if selection is not None and selection not in VALID_SELECTIONS:
+        raise ValueError(f"selection must be one of {', '.join(VALID_SELECTIONS)}; got {selection!r}")
+
+    sp = Path(sources_csv)
+    if not sp.is_file():
+        raise ValueError(f"sources.csv not found: {sp}")
+    try:
+        with sp.open(encoding="utf-8-sig", newline="") as fh:
+            reader = csv.DictReader(fh)
+            raw_fields = list(reader.fieldnames or [])
+            reader.fieldnames = [c.strip() if c is not None else "" for c in raw_fields]
+            fieldnames = [c for c in reader.fieldnames if c]
+            rows = list(reader)
+    except (OSError, csv.Error, UnicodeDecodeError) as exc:
+        raise ValueError(f"Unable to read {sp}: {exc}") from exc
+
+    target_row: dict[str, str] | None = None
+    for row in rows:
+        if (row.get("claim_id") or "").strip() == cid:
+            target_row = row
+            break
+    if target_row is None:
+        raise ValueError(f"claim_id {cid!r} not found in {sp}")
+
+    updates: dict[str, str] = {}
+    if tier is not None:
+        updates["tier"] = tier
+    if title is not None:
+        updates["source_title"] = title
+    if kind is not None:
+        updates["kind"] = kind
+    if selection is not None:
+        updates["selection"] = selection
+    if data_as_of is not None:
+        updates["data_as_of"] = data_as_of
+    if retrieved_utc is not None:
+        updates["retrieved_utc"] = retrieved_utc
+    if url is not None:
+        updates["url"] = url
+
+    for key, val in updates.items():
+        target_row[key] = val
+        if key not in fieldnames:
+            fieldnames.append(key)
+
+    if refresh_sha:
+        target_path = _resolve_source_local_file(target_row.get("url") or "", sp, report_dir=report_dir)
+        if target_path is None or not target_path.is_file():
+            raise ValueError(
+                f"Cannot refresh SHA-256 for {cid!r}: local file not found for url {target_row.get('url')!r}."
+            )
+        new_sha = sha256_file(target_path)
+        target_row["sha256"] = new_sha
+        if "sha256" not in fieldnames:
+            fieldnames.append("sha256")
+        cur_title = target_row.get("source_title") or ""
+        if cur_title:
+            target_row["source_title"] = re.sub(
+                r"(?i)(\bsha256[\s:=]+)[0-9a-f]{12,64}\b",
+                lambda m: m.group(1) + new_sha,
+                cur_title,
+            )
+
+    _write_csv_atomic(sp, fieldnames, rows)
+    return dict(target_row)
+
+
 def register_local(
     path: str | Path,
     sources_csv: str | Path,
@@ -697,8 +946,10 @@ def register_local(
     lang: str = "en",
     relative_to: str | Path | None = None,
     kind: str = "data",
-    selection: str = "user-curated",
-    retrieved_utc: str = "unknown",
+    selection: str | None = None,
+    retrieved_utc: str | None = None,
+    from_download: bool = False,
+    download_log: str | Path | None = None,
 ) -> dict[str, str]:
     """Append a local-file provenance row to sources.csv (project-relative path + SHA-256) and return it.
 
@@ -708,33 +959,45 @@ def register_local(
       folder; ``file:///abs/path`` is kept only for files outside it (a ``file://appendix/...`` URI would read
       ``appendix`` as a host name).
     - ``lang`` (``en``/``es``) localizes the "(local file, sha256 ...)" suffix.
-    - ``selection``: who chose the file (``user-curated`` by default for a file the user supplied, ``agent-fetched``,
-      ``third-party``); ``retrieved_utc``: when it was obtained from its origin, or ``unknown`` (then the validator
-      keeps a user-curated row at Tier 3).
+    - ``selection``: when ``None``, defaults to ``agent-fetched`` for ``kind="own-computation"`` (or
+      ``from_download=True``), else ``user-curated``.
+    - ``retrieved_utc``: when ``None``, defaults to the logged ``retrieved_utc`` when ``from_download=True``,
+      current UTC for ``kind="own-computation"``, else ``unknown``.
+    - ``from_download=True`` looks up the file in ``download_log.csv``, verifies its on-disk 64-hex SHA-256 matches
+      the logged SHA-256, and populates ``url`` and ``retrieved_utc`` from the download log.
     """
     p = Path(path).resolve()
     sha = sha256_file(p)
-    url = _relative_or_uri(p, Path(relative_to)) if relative_to is not None else p.as_uri()
     if kind not in VALID_KINDS:
         raise ValueError(f"kind must be one of {', '.join(VALID_KINDS)}; got {kind!r}")
-    if selection not in VALID_SELECTIONS:
-        raise ValueError(f"selection must be one of {', '.join(VALID_SELECTIONS)}; got {selection!r}")
     sp = Path(sources_csv)
+    if from_download:
+        matched = _lookup_download_log(p, sha, sp, download_log=download_log)
+        url = (matched.get("url") or "").strip()
+        eff_selection = selection if selection is not None else "agent-fetched"
+        eff_retrieved = retrieved_utc if retrieved_utc is not None else ((matched.get("retrieved_utc") or "").strip() or "unknown")
+    else:
+        url = _relative_or_uri(p, Path(relative_to)) if relative_to is not None else p.as_uri()
+        eff_selection = selection if selection is not None else ("agent-fetched" if kind == "own-computation" else "user-curated")
+        eff_retrieved = retrieved_utc if retrieved_utc is not None else (utc_now() if kind == "own-computation" else "unknown")
+    if eff_selection not in VALID_SELECTIONS:
+        raise ValueError(f"selection must be one of {', '.join(VALID_SELECTIONS)}; got {eff_selection!r}")
     existing = _find_registered(sp, url, sha)
     if existing is not None:
         return dict(existing)
     label = _LOCAL_LABEL.get(lang, _LOCAL_LABEL["en"])
+    source_title = f"{title} (sha256 {sha})" if from_download else f"{title} ({label}, sha256 {sha})"
     row = {
         "claim_id": claim_id or next_local_id(sp),
-        "source_title": f"{title} ({label}, sha256 {sha})",
+        "source_title": source_title,
         "url": url,
         "tier": tier,
-        "accessed_date": date.today().isoformat(),
+        "accessed_date": datetime.now(timezone.utc).date().isoformat(),
         "data_as_of": data_as_of,
         "kind": kind,
         "sha256": sha,
-        "selection": selection,
-        "retrieved_utc": retrieved_utc or "unknown",
+        "selection": eff_selection,
+        "retrieved_utc": eff_retrieved or "unknown",
     }
     _append_row(sp, SOURCE_COLS, row)
     return row
@@ -749,8 +1012,8 @@ def import_local(
     lang: str = "en",
     claim_id: str = "",
     data_as_of: str = "",
-    selection: str = "user-curated",
-    retrieved_utc: str = "unknown",
+    selection: str | None = None,
+    retrieved_utc: str | None = None,
     kind: str = "data",
 ) -> dict[str, str]:
     """Copy a user file into ``into`` (appendix/data), register the COPY, and log the rung in data_attempts.csv.
@@ -935,11 +1198,26 @@ def preregister(
         raise ValueError(f"{path} already exists; a preregistration is sealed once (explain any change in Section 3)")
     if not hypotheses.get("H0") or not hypotheses.get("H1"):
         raise ValueError("preregister needs at least H0 and H1")
-    post_hoc_files = [name for name in ("output.txt", "numbers.json") if (app / name).is_file()]
+    post_hoc_files: list[str] = [
+        name for name in ("output.txt", "numbers.json", "formal_proofs.csv") if (app / name).is_file()
+    ]
+    if app.is_dir():
+        post_hoc_files.extend(
+            p.relative_to(app).as_posix()
+            for p in sorted(app.glob("*conjecture*.json"))
+            if p.is_file()
+        )
+        formal_dir = app / "formal"
+        if formal_dir.is_dir():
+            post_hoc_files.extend(
+                p.relative_to(app).as_posix()
+                for p in sorted(formal_dir.glob("*/verify.json"))
+                if p.is_file()
+            )
     if post_hoc_files and not allow_post_hoc:
         raise ValueError(
-            f"Cannot seal preregistration after analysis outputs already exist ({', '.join(post_hoc_files)}); "
-            f"run prereg in Stage 1 before analysis.py (or pass --allow-post-hoc to mark it post-hoc)."
+            f"Cannot seal preregistration after analysis/discovery outputs already exist ({', '.join(post_hoc_files)}); "
+            f"run prereg in Stage 1 before analysis.py, conjecture.py, or formal_math.py (or pass --allow-post-hoc to mark it post-hoc)."
         )
     known_artifacts: dict[str, str] = {}
     if app.is_dir():
@@ -987,9 +1265,49 @@ def main(argv: list[str] | None = None) -> int:
     c.add_argument("--title", required=True, help="Human-readable source title.")
     c.add_argument("--claim", default="", help="Optional claim_id (default: next free L<n>).")
     c.add_argument("--as-of", default="", help="Optional data_as_of date.")
-    c.add_argument("--selection", choices=VALID_SELECTIONS, default="user-curated", help="Provenance selection channel.")
-    c.add_argument("--retrieved-utc", default="unknown", help="ISO-8601 UTC retrieval timestamp (or 'unknown').")
+    c.add_argument("--kind", choices=VALID_KINDS, default="data", help="Source kind (default: data).")
+    c.add_argument(
+        "--selection",
+        choices=VALID_SELECTIONS,
+        default=None,
+        help="Provenance selection channel (default: agent-fetched for own-computation/--from-download, else user-curated).",
+    )
+    c.add_argument(
+        "--retrieved-utc",
+        default=None,
+        help="ISO-8601 UTC retrieval timestamp (default: from download log, current UTC for own-computation, else 'unknown').",
+    )
     c.add_argument("--lang", choices=("en", "es"), default="en", help="Language of the registered title suffix.")
+    c.add_argument(
+        "--from-download",
+        action="store_true",
+        help="Look up the file in download_log.csv, verify its SHA-256, and populate url, retrieved_utc, and selection=agent-fetched.",
+    )
+    c.add_argument(
+        "--download-log",
+        default=None,
+        help="Optional path to download_log.csv used with --from-download (default: <sources dir>/download_log.csv).",
+    )
+
+    u = sub.add_parser(
+        "sources-update",
+        help="Update an existing sources.csv row in-place by claim_id (preserves row order and line endings).",
+    )
+    u.add_argument("--sources", required=True, help="Path to appendix/sources.csv.")
+    u.add_argument("--claim", required=True, help="claim_id of the row to update.")
+    u.add_argument("--tier", choices=VALID_TIERS, default=None, help="New evidence tier.")
+    u.add_argument("--title", default=None, help="New source_title.")
+    u.add_argument("--kind", choices=VALID_KINDS, default=None, help="New source kind.")
+    u.add_argument("--selection", choices=VALID_SELECTIONS, default=None, help="New provenance selection.")
+    u.add_argument("--as-of", default=None, help="New data_as_of value.")
+    u.add_argument("--retrieved-utc", default=None, help="New retrieved_utc value.")
+    u.add_argument("--url", default=None, help="New URL or project-relative path.")
+    u.add_argument(
+        "--refresh-sha",
+        action="store_true",
+        help="Recompute the 64-hex SHA-256 of the local file and update both sha256 and any embedded sha256 in source_title.",
+    )
+    u.add_argument("--report-dir", default=None, help="Optional report root directory for resolving relative paths.")
 
     d = sub.add_parser("import", help="Copy a file into appendix/data/, register the copy and log the rung in one step.")
     d.add_argument("path", help="Path to the user's local file.")
@@ -999,8 +1317,18 @@ def main(argv: list[str] | None = None) -> int:
     d.add_argument("--title", required=True, help="Human-readable source title.")
     d.add_argument("--claim", default="", help="Optional claim_id (default: next free L<n>).")
     d.add_argument("--as-of", default="", help="Optional data_as_of date.")
-    d.add_argument("--selection", choices=VALID_SELECTIONS, default="user-curated", help="Provenance selection channel.")
-    d.add_argument("--retrieved-utc", default="unknown", help="ISO-8601 UTC retrieval timestamp (or 'unknown').")
+    d.add_argument("--kind", choices=VALID_KINDS, default="data", help="Source kind (default: data).")
+    d.add_argument(
+        "--selection",
+        choices=VALID_SELECTIONS,
+        default=None,
+        help="Provenance selection channel (default: agent-fetched for own-computation, else user-curated).",
+    )
+    d.add_argument(
+        "--retrieved-utc",
+        default=None,
+        help="ISO-8601 UTC retrieval timestamp (default: current UTC for own-computation, else 'unknown').",
+    )
     d.add_argument("--lang", choices=("en", "es"), default="en", help="Language of the registered title suffix.")
 
     e = sub.add_parser("attempt", help="Log one cascade rung in data_attempts.csv with a tool-stamped attempted_utc.")
@@ -1037,11 +1365,15 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     try:
         if args.cmd == "inventory":
-            rows = inventory(args.roots)
+            rows, skipped = inventory_with_skipped(args.roots)
             if not rows:
                 print("No local data files found in:", args.roots or list(DEFAULT_ROOTS))
             for r in rows:
                 print(f"{r['kind']:<10} {r['bytes']:>12,}  {r['modified']}  {r['sha256_12']}  {r['path']}")
+            if skipped:
+                total_skipped = sum(skipped.values())
+                breakdown = ", ".join(f"{ext} ({cnt})" for ext, cnt in sorted(skipped.items()))
+                print(f"Skipped {total_skipped} unsupported file(s): {breakdown}")
         elif args.cmd == "preview":
             print(preview(args.path, args.n, args.sheet, keep_strings=[c for c in args.keep_strings.split(",") if c]))
         elif args.cmd == "register":
@@ -1049,8 +1381,25 @@ def main(argv: list[str] | None = None) -> int:
             print(
                 register_local(
                     args.path, args.sources, args.tier, args.title, args.claim, args.as_of,
-                    lang=args.lang, relative_to=report_root,
+                    lang=args.lang, relative_to=report_root, kind=args.kind,
                     selection=args.selection, retrieved_utc=args.retrieved_utc,
+                    from_download=args.from_download, download_log=args.download_log,
+                )
+            )
+        elif args.cmd == "sources-update":
+            print(
+                update_source_row(
+                    args.sources,
+                    args.claim,
+                    tier=args.tier,
+                    title=args.title,
+                    kind=args.kind,
+                    selection=args.selection,
+                    data_as_of=args.as_of,
+                    retrieved_utc=args.retrieved_utc,
+                    url=args.url,
+                    refresh_sha=args.refresh_sha,
+                    report_dir=args.report_dir,
                 )
             )
         elif args.cmd == "intake":
@@ -1077,7 +1426,7 @@ def main(argv: list[str] | None = None) -> int:
                 import_local(
                     args.path, args.into, args.sources, args.tier, args.title,
                     lang=args.lang, claim_id=args.claim, data_as_of=args.as_of,
-                    selection=args.selection, retrieved_utc=args.retrieved_utc,
+                    selection=args.selection, retrieved_utc=args.retrieved_utc, kind=args.kind,
                 )
             )
     except (ValueError, OSError) as exc:

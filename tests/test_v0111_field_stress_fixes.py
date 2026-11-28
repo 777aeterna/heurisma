@@ -1,4 +1,4 @@
-"""Regression tests for the 6 findings uncovered by the live v0.11.1 exoplanet Level 3 stress test.
+"""Regression tests for the 6 findings uncovered by the live v0.11.1 Level 3 stress test.
 
 Covers:
 1. conjecture.py --target __invariant__: dimensional homogeneity filter when --units is supplied,
@@ -91,7 +91,7 @@ class TestV0111FieldStressFixes(unittest.TestCase):
             "holdout_count": 10,
             "beats_null": False,
             "source_ids": ["C1"],
-            "data_file": "appendix/data/exoplanets_clean.csv",
+            "data_file": "appendix/data/observations_clean.csv",
             "data_sha256": "a" * 64,
             "candidates": [{"id": "C_INV_1", "expr": "P_s * a_m^(-3/2) * GM^(1/2) = 6.27"}],
             "warnings": [],
@@ -118,7 +118,7 @@ class TestV0111FieldStressFixes(unittest.TestCase):
             "| Mass-radius breaks down | Physics | [@C1; @C2] | `[Moderate]` | Test |\n"
         )
         sources = [
-            {"claim_id": "C1", "kind": "data", "tier": "Tier 1", "url": "appendix/data/exoplanets_clean.csv", "sha256": "a" * 64},
+            {"claim_id": "C1", "kind": "data", "tier": "Tier 1", "url": "appendix/data/observations_clean.csv", "sha256": "a" * 64},
             {"claim_id": "C2", "kind": "literature", "tier": "Tier 1", "url": "https://doi.org/10.3847/x", "sha256": "b" * 64},
         ]
         with tempfile.TemporaryDirectory() as tmp:
@@ -242,11 +242,11 @@ class TestV0111FieldStressFixes(unittest.TestCase):
         tmp, ws = M.fresh_workspace()
         try:
             app = ws / "appendix"
-            formal_math.init_project(app, "kepler_demo", theorem_name="kepler_law")
+            formal_math.init_project(app, "lean_demo", theorem_name="demo_law")
             qa_before = gates.gate_hash(ws, "qa")
             html_before = render_report.compute_source_hash(ws / "report.md", ws / "charts.json", None, app)
 
-            lake_lib = app / "formal" / "kepler_demo" / ".lake" / "build" / "lib"
+            lake_lib = app / "formal" / "lean_demo" / ".lake" / "build" / "lib"
             lake_lib.mkdir(parents=True, exist_ok=True)
             (lake_lib / "Solution.trace").write_text('{"log":[{"message":"/home/alice/.elan/bin/lean"}]}', encoding="utf-8")
             (lake_lib / "Solution.olean").write_bytes(b"\x00\x01lean-binary")
@@ -255,6 +255,10 @@ class TestV0111FieldStressFixes(unittest.TestCase):
             self.assertEqual(render_report.compute_source_hash(ws / "report.md", ws / "charts.json", None, app), html_before)
             rendered = render_report._render_appendices(app, render_report.I18N["en"])
             self.assertNotIn(".lake", rendered)
+            _, warns = validate_report.validate_report_full(
+                (ws / "report.md").read_text(encoding="utf-8"), level=2, report_dir=ws
+            )
+            self.assertTrue(any(".lake" in w for w in warns), warns)
         finally:
             tmp.cleanup()
 
