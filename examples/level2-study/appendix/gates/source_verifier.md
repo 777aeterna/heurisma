@@ -1,5 +1,5 @@
 MODE: self-review
-REVIEWED-SHA256: 6bab03f0cacc299262cf911942f526038978f93b98068e73b8bec726552dcd05
+REVIEWED-SHA256: b91b72238ae572123f8f991945c2ba0a21b99383b1ea02e3d6a3c9bb1ce2cd7b
 REVIEWED-UTC: 2026-11-21T12:27:08Z
 QUOTE: appendix/sources.csv:2: "C1,Internal 12-team pair-programming CSV"
 QUOTE: appendix/sources.csv:3: "C2,Own computation: sensitivity & bootstrap script"

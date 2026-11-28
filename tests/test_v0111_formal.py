@@ -64,7 +64,7 @@ class TestSha256Exact(unittest.TestCase):
 
 class TestTrivialProofScan(unittest.TestCase):
     def test_flags_nlinarith_and_simpa(self):
-        tactic_warnings, _unused = fm._scan_trivial_proofs(
+        tactic_warnings = fm._scan_trivial_proofs(
             "theorem foo (h : 0 < c) : c = c := by nlinarith\n"
             "theorem bar (h : 0 < c) : c = c := by simpa [h]\n"
         )
@@ -72,29 +72,10 @@ class TestTrivialProofScan(unittest.TestCase):
         self.assertIn("single_tactic_proof:bar:simpa", tactic_warnings)
 
     def test_flags_all_goals_combinator(self):
-        tactic_warnings, _unused = fm._scan_trivial_proofs(
+        tactic_warnings = fm._scan_trivial_proofs(
             "theorem foo (h : 0 < c) : c = c := by intro x <;> ring\n"
         )
         self.assertIn("single_tactic_proof:foo:ring", tactic_warnings)
-
-
-class TestUnusedHypothesis(unittest.TestCase):
-    def test_sees_implicit_and_forall_binders(self):
-        _tactic, unused = fm._scan_trivial_proofs(
-            "theorem a {h : 0 < c} : c = c := by rfl\n"
-            "theorem b : ∀ h : 0 < c, c = c := by rfl\n"
-        )
-        self.assertIn("unused_hypothesis:a:h", unused)
-        self.assertIn("unused_hypothesis:b:h", unused)
-
-    def test_unused_is_separate_from_single_tactic(self):
-        tactic_warnings, unused = fm._scan_trivial_proofs(
-            "theorem a {h : 0 < c} : c = c := by rfl\n"
-        )
-        self.assertIn("single_tactic_proof:a:rfl", tactic_warnings)
-        self.assertIn("unused_hypothesis:a:h", unused)
-        # The informational unused signal must not leak into the hard warning channel.
-        self.assertNotIn("unused_hypothesis:a:h", tactic_warnings)
 
 
 class TestStripper(unittest.TestCase):

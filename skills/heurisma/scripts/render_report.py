@@ -662,6 +662,77 @@ def _render_references(tracker: _CitationTracker, i18n: dict[str, str]) -> str:
     return f'<section class="references"><h2>{i18n["references"]}</h2><ol class="ref-list">' + "".join(items) + "</ol></section>"
 
 
+def _render_qa_fail_banner(appendix_dir: Path | None, resolved_lang: str) -> str:
+    """Return an accessible alert banner below the header when appendix/gates/qa.md is not a clean QA: PASS."""
+    if appendix_dir is None:
+        return ""
+    qa_path = appendix_dir / "gates" / "qa.md"
+    if not qa_path.is_file():
+        return ""
+    qa_text = qa_path.read_text(encoding="utf-8", errors="replace")
+    has_qa_pass = bool(re.search(r"^\s*QA:\s*PASS\b", qa_text, re.MULTILINE | re.IGNORECASE))
+    has_qa_fail = bool(re.search(r"^\s*QA:\s*FAIL\b", qa_text, re.MULTILINE | re.IGNORECASE))
+    failed_checks = [m.group(1) for m in re.finditer(r"^\s*(\d+)[.)]?\s+FAIL\b", qa_text, re.MULTILINE | re.IGNORECASE)]
+    fail_count_m = re.search(r"^\s*FAIL\s+count:\s*(\d+)\b", qa_text, re.MULTILINE | re.IGNORECASE)
+    fail_count_nz = fail_count_m is not None and int(fail_count_m.group(1)) > 0
+    if has_qa_pass and not has_qa_fail and not failed_checks and not fail_count_nz:
+        return ""
+
+    if has_qa_fail or not has_qa_pass:
+        status_label = "QA: FAIL"
+    elif resolved_lang == "es":
+        status_label = "QA: PASS (líneas FAIL contradictorias)"
+    else:
+        status_label = "QA: PASS (contradictory FAIL lines)"
+    status_esc = html.escape(status_label)
+    if resolved_lang == "es":
+        checks_text = ", ".join(f"chequeo {c}" for c in failed_checks) if failed_checks else "no especificado"
+        checks_esc = html.escape(checks_text)
+        return (
+            f'<div class="qa-fail-banner" role="alert">'
+            f"<strong>Advertencia de control QA ({status_esc}):</strong> "
+            f"Verificación(es) fallida(s): {checks_esc}. "
+            f"Consulte <code>appendix/gates/qa.md</code> y la Sección 7 para la justificación documentada."
+            f"</div>"
+        )
+    checks_text = ", ".join(f"check {c}" for c in failed_checks) if failed_checks else "unspecified"
+    checks_esc = html.escape(checks_text)
+    return (
+        f'<div class="qa-fail-banner" role="alert">'
+        f"<strong>QA Gate Warning ({status_esc}):</strong> "
+        f"Failed check(s): {checks_esc}. "
+        f"See <code>appendix/gates/qa.md</code> and Section 7 for documented justification."
+        f"</div>"
+    )
+
+
+def _render_formal_not_replayed(appendix_dir: Path | None, resolved_lang: str) -> str:
+    """Say on the page that registered Lean proofs could not be replayed here (no `lake` where it was rendered)."""
+    if appendix_dir is None:
+        return ""
+    registry = appendix_dir / "formal_proofs.csv"
+    if not registry.is_file():
+        return ""
+    try:
+        with registry.open(encoding="utf-8-sig", newline="") as fh:
+            verified = any((r.get("status") or "").strip() in ("kernel-verified", "comparator-verified")
+                           for r in csv.DictReader(fh))
+    except (OSError, csv.Error, UnicodeDecodeError):
+        return ""
+    if not verified:
+        return ""
+    import formal_math
+
+    if formal_math.find_lake(formal_math.formal_env())[0] is not None:
+        return ""
+    text = (
+        "las pruebas formales registradas no se volvieron a ejecutar (Lean no está instalado donde se generó esta página)."
+        if resolved_lang == "es"
+        else "registered formal proofs were not replayed (Lean is not installed where this page was rendered)."
+    )
+    return f'<div class="formal-not-replayed" role="note"><strong>FORMAL-NOT-REPLAYED:</strong> {html.escape(text)}</div>'
+
+
 def _render_appendices(appendix_dir: Path | None, i18n: dict[str, str]) -> str:
     """Embed ONLY small (.py, output.txt, sources.csv, data_attempts.csv, numbers.json <=200KB); link raw data/binaries."""
     if appendix_dir is None or not appendix_dir.is_dir():
@@ -768,6 +839,9 @@ def compute_source_hash(
     return digest.hexdigest()[:12]
 
 
+_QA_DISCLOSURE_MARKER_RE = re.compile(r"(?mi)^[ \t]*<!--\s*/?qa-disclosure\s*-->[ \t]*\r?$")
+
+
 def render_html(
     report_md: str,
     *,
@@ -779,6 +853,8 @@ def render_html(
     source_hash: str | None = None,
 ) -> str:
     """Render a Heurisma Markdown report into a print-ready working-paper HTML5 document."""
+    # The Section 7 qa-disclosure markers delimit an acceptance for the validator; only their lines are shown.
+    report_md = _QA_DISCLOSURE_MARKER_RE.sub("", report_md)
     resolved_lang = detect_language(report_md, lang)
     i18n = I18N[resolved_lang]
     hash_comment = f"<!-- heurisma-sources: sha256:{source_hash} -->\n  " if source_hash else ""
@@ -847,6 +923,29 @@ def render_html(
 
     refs_html = _render_references(tracker, i18n)
     appendices_html = _render_appendices(appendix_dir, i18n)
+    qa_banner_html = _render_qa_fail_banner(appendix_dir, resolved_lang)
+    banner_block = f"\n    {qa_banner_html}" if qa_banner_html else ""
+    lean_banner_html = _render_formal_not_replayed(appendix_dir, resolved_lang)
+    lean_banner_css = ""
+    if lean_banner_html:
+        banner_block += f"\n    {lean_banner_html}"
+        lean_banner_css = (
+            "\n    .formal-not-replayed {\n"
+            "      background: #fffbeb; border: 1px solid #fde68a; border-left: 4px solid #b45309; color: #78350f;\n"
+            "      padding: 0.7rem 1.1rem; margin: 0 0 1.5rem; font-family: system-ui, -apple-system, sans-serif;\n"
+            "      font-size: 0.9rem;\n    }"
+        )
+    qa_banner_css = (
+        "\n    .qa-fail-banner {\n"
+        "      background: #fef2f2; border: 1px solid #fecaca; border-left: 4px solid #b91c1c;\n"
+        "      color: #7f1d1d; padding: 0.85rem 1.1rem; margin: 0 0 1.5rem;\n"
+        "      font-family: system-ui, -apple-system, sans-serif; font-size: 0.9rem; line-height: 1.45;\n"
+        "    }\n"
+        "    .qa-fail-banner strong { color: #991b1b; }\n"
+        "    .qa-fail-banner code { background: rgba(185, 28, 28, 0.08); padding: 0.05rem 0.28rem; border-radius: 2px; }"
+        if qa_banner_html
+        else ""
+    )
 
     meta_html = f'<p class="meta-line">{_format_inline(meta_line, tracker)}</p>' if meta_line else ""
     footer_html = f'<footer class="paper-footer">{i18n["credit"]}</footer>' if not no_credit else ""
@@ -870,7 +969,7 @@ def render_html(
     .paper {{ max-width: 720px; margin: 0 auto; padding: 3rem 1.5rem 4.5rem; }}
     header.title-block {{ border-bottom: 1.5px solid var(--rule-dark); padding-bottom: 1.25rem; margin-bottom: 1.75rem; }}
     h1 {{ font-size: 1.9rem; line-height: 1.22; margin: 0 0 0.6rem; font-weight: 700; letter-spacing: -0.01em; }}
-    .meta-line {{ font-size: 0.88rem; color: var(--muted); margin: 0; font-family: system-ui, -apple-system, sans-serif; }}
+    .meta-line {{ font-size: 0.88rem; color: var(--muted); margin: 0; font-family: system-ui, -apple-system, sans-serif; }}{qa_banner_css}{lean_banner_css}
     .abstract {{
       background: var(--tint); border-left: 3px solid var(--accent);
       padding: 1rem 1.25rem; margin: 1.5rem 0 2rem; font-size: 0.96rem;
@@ -941,7 +1040,7 @@ def render_html(
     <header class="title-block">
       <h1>{_format_inline(title, tracker)}</h1>
       {meta_html}
-    </header>
+    </header>{banner_block}
     {abstract_html}
     <main>{body_html}</main>
     {extra_figs_html}

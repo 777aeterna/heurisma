@@ -1,0 +1,66 @@
+========================================================================
+EUCLIDEAN ALGORITHM STEP-COUNT ANALYSIS (LEVEL 3)
+Convention: a > b > 0; 1 step = 1 modulo operation (a, b) -> (b, a % b)
+========================================================================
+Theoretical worst-case slope 1/ln(phi):       2.078087
+Theoretical average-case slope 12*ln(2)/pi^2: 0.842766
+Theoretical worst/average slope ratio:        2.4658x
+
+--- 1. Worst-Case Growth W(N) ---
+Grid points: 44 (N = 2 to 10,000,000)
+W(2,000) = 15; W(10,000,000) = 33
+Full-grid OLS vs ln(N): intercept=-0.4550, slope=2.07289 (95% boot CI [2.05420, 2.09078]), R2=0.999134
+Pearson r(ln N, W) = 0.999567, Spearman rho = 0.999507
+Sealed conjecture.py (raw N, train=33, holdout=11): worst_steps = -0.437655 + 2.07003 * ln(N)
+  Holdout RMSE = 0.3250, Holdout R2 = 0.981897
+  Slope vs 1/ln(phi): 2.07003 vs 2.07809 (-0.39%)
+  Windowed drift: 1st half = 2.05014, 2nd half = 2.07853 (+1.39%; 2nd half vs theory +0.02%)
+
+--- 2. Average-Case Growth E(N) Across Populations ---
+Grid points: 36 (N = 10 to 10,000,000; exact all-pairs N <= 2,000, exact fixed-a N <= 200,000, MC seed=42 M=50,000 beyond)
+At N = 10,000,000: all_pairs = 13.1506 (SE 0.0129), coprime = 13.6266 (SE 0.0162), fixed_a = 13.1418 (SE 0.0130)
+Pearson r(ln N, E_all) = 0.999830, Spearman rho = 1.000000
+All-pairs OLS (full):         slope = 0.82771, intercept = -0.2582, R2 = 0.999660
+All-pairs OLS (exact <=2000): slope = 0.78424, intercept = -0.0419, R2 = 0.998900
+All-pairs OLS (N >= 10,000):  slope = 0.84231 (95% boot CI [0.84018, 0.84473]), vs theory -0.05%, R2 = 0.999951
+Coprime OLS   (N >= 10,000):  slope = 0.84271 (95% boot CI [0.84041, 0.84569]), vs theory -0.01%, R2 = 0.999938
+Fixed-a OLS   (N >= 10,000):  slope = 0.84451 (95% boot CI [0.80731, 0.87653]), vs theory +0.21%, R2 = 0.993312
+Large-N offset (coprime - all): mean = +0.4822 (SD 0.0070), median = +0.4818 (MAD 0.0057)
+Large-N offset (fixed_a - all): mean = -0.1287 (SD 0.1425), median = -0.0274 (MAD 0.0470)
+
+--- 3. Symbolic Discovery (conjecture.py) & N = 10^8 Falsifier Evaluation ---
+Average-case raw N (train=27, holdout=9): mean_all_pairs = -0.198116 + 0.817826 * ln(N)
+  Holdout RMSE = 0.1199, Holdout R2 = 0.981755
+  Slope vs 12*ln(2)/pi^2: 0.81783 vs 0.84277 (-2.96%)
+  Windowed drift: 1st half = 0.77363 (-8.20%), 2nd half = 0.84061 (-0.26%), drift = +8.66%
+Average-case with researcher-added lnN: mean_all_pairs = 0.309714 + 0.593307 * lnN^(1.111) (family=power_affine, exp=1.111)
+  Holdout RMSE = 0.1153, Holdout R2 = 0.983129
+Raw-N power-law holdout R2: power_affine worst = -1.0173, average = 0.0764; best other power family = -22.53
+  Falsifier N=10^8 [conjectures.json]: pred=37.6937, obs=37.0000, err=0.6937, tol=0.9750, verdict=passes
+  Falsifier N=10^8 [conjectures_worst_lnN.json]: pred=37.6937, obs=37.0000, err=0.6937, tol=0.9750, verdict=passes
+  Falsifier N=10^8 [conjectures_avg_raw.json]: pred=14.8668, obs=15.0862, err=0.2194, tol=0.3596, verdict=passes, 16.1 SE
+  Falsifier N=10^8 [conjectures_avg_lnN.json]: pred=15.4237, obs=15.0862, err=0.3375, tol=0.3458, verdict=passes, 24.7 SE
+
+--- 4. Exact Step-Count Distribution & Dispersion Checkpoints ---
+N= 100 all_pairs    : n=   4950, mean=3.5127, sd=1.4406, median=3.0, IQR=2.0, MAD=1.0, max=9, >med+3IQR=0.000%
+N= 100 coprime_pairs: n=   3043, mean=3.9244, sd=1.3906, median=4.0, IQR=2.0, MAD=1.0, max=9, >med+3IQR=0.000%
+N= 500 all_pairs    : n= 124750, mean=4.8218, sd=1.7402, median=5.0, IQR=2.0, MAD=1.0, max=12, >med+3IQR=0.001%
+N= 500 coprime_pairs: n=  76115, mean=5.2835, sd=1.6663, median=5.0, IQR=2.0, MAD=1.0, max=12, >med+3IQR=0.001%
+N=2000 all_pairs    : n=1999000, mean=5.9774, sd=1.9470, median=6.0, IQR=2.0, MAD=1.0, max=15, >med+3IQR=0.031%
+N=2000 coprime_pairs: n=1216587, mean=6.4517, sd=1.8677, median=6.0, IQR=3.0, MAD=1.0, max=15, >med+3IQR=0.000%
+
+--- 5. Post-Review Controls (Reviewer #2 Remediation) ---
+Preregistered exact N=5,000: W(5000)=17, mean_all=6.7460, mean_coprime=7.2238
+Preregistered exact N=1,000,000 fixed-a: mean=11.1963 (n=999,999)
+Deterministic N=10^8: W(10^8)=37 witness=(63245986,39088169); MC E_all(10^8)=15.0862 (SE 0.0137)
+Deeper N=10^9 check: MC E_all(10^9)=17.0244 (SE 0.0146); raw log_affine pred=16.7499 (err -0.2745), lnN^1.111 pred=17.5373 (err +0.5129), large-N log_affine pred=17.0240 (err -0.0005)
+Prime vs Composite fixed-a (15 matched pairs): prime slope=0.84230 (95% t-CI [0.83846, 0.84614]), composite slope=0.86175 (95% t-CI [0.82629, 0.89722]), mean(prime-composite)=+1.0046 (SD 0.1330)
+Expanded n=32 large-N grid (analytic t_30 95% CIs):
+  All pairs:      slope=0.84228 [0.84014, 0.84442]
+  Coprime pairs:  slope=0.84088 [0.83843, 0.84332]
+  Fixed-a(odd):   slope=0.81801 [0.80080, 0.83522]
+  Paired diff (coprime - all): delta_slope=-0.00140, SE=0.00075, t=-1.88, p_holm=0.060
+  Paired diff (fixed_a(odd) - all): delta_slope=-0.02427, SE=0.00831, t=-2.92, p_holm=0.010
+  Paired diff (coprime - fixed_a(odd)): delta_slope=+0.02287, SE=0.00826, t=+2.77, p_holm=0.011
+Multi-seed 9-pt holdout RMSE (raw log_affine vs lnN^1.111): seed42=0.1199 vs 0.1153 (edge +0.0046); seed101=0.1204 vs 0.1130 (edge +0.0075); seed202=0.1283 vs 0.1073 (edge +0.0210)
+Fibonacci-free worst-case control (n=40, 30 train / 10 holdout): intercept=-1.0603, slope=2.06464, holdout RMSE=0.2279

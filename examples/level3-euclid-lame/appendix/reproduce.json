@@ -1,0 +1,12 @@
+{
+ "steps": [
+  "python3 -B appendix/generate_data.py",
+  "python3 -B appendix/analysis.py > appendix/output.txt"
+ ],
+ "outputs": [
+  "appendix/data/worst_case.csv",
+  "appendix/data/average_case.csv",
+  "appendix/data/exact_checkpoint_dist.csv",
+  "appendix/data/post_review_controls.csv"
+ ]
+}

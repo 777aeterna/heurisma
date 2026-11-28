@@ -91,7 +91,7 @@ class TestR4SourceVerifier(unittest.TestCase):
         d = make_report_dir()
         (d / "appendix" / "gates" / "source_verifier.md").write_text(
             _sv_gate("3 · C6 · tier overstated · lower\n"), encoding="utf-8")
-        sec7 = "We cite gates/source_verifier.md: accepted problem C6 with justification."
+        sec7 = "We cite gates/source_verifier.md: accepted problem C6 [known-limitation] with justification."
         _, warnings = vr.validate_report_full(full_report(sec7=sec7), level=2, report_dir=d)
         self.assertFalse(any("ends in SOURCE-VERIFIER: FAIL" in w for w in warnings), warnings)
 
@@ -99,7 +99,7 @@ class TestR4SourceVerifier(unittest.TestCase):
         d = make_report_dir()
         (d / "appendix" / "gates" / "source_verifier.md").write_text(
             _sv_gate("1. 3 · C6 · tier overstated · lower\n"), encoding="utf-8")
-        sec7 = "We cite gates/source_verifier.md: accepted problem C6 with justification."
+        sec7 = "We cite gates/source_verifier.md: accepted problem C6 [known-limitation] with justification."
         _, warnings = vr.validate_report_full(full_report(sec7=sec7), level=2, report_dir=d)
         self.assertFalse(any("ends in SOURCE-VERIFIER: FAIL" in w for w in warnings), warnings)
 
@@ -196,7 +196,11 @@ class TestVal7QaNaming(unittest.TestCase):
     def test_named_failed_check_passes(self):
         d = make_report_dir()
         (d / "appendix" / "gates" / "qa.md").write_text(_qa_gate("3 FAIL — some evidence"), encoding="utf-8")
-        sec7 = "We cite gates/qa.md: accepted FAIL check 3 with justification."
+        sec7 = (
+            "<!-- qa-disclosure -->\n"
+            "check 3 [known-limitation]: accepted with a substantive justification.\n"
+            "<!-- /qa-disclosure -->"
+        )
         _, warnings = vr.validate_report_full(full_report(sec7=sec7), level=2, report_dir=d)
         self.assertFalse(any("has no 'QA: PASS' line" in w for w in warnings), warnings)
 

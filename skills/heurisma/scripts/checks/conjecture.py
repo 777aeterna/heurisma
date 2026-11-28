@@ -18,6 +18,7 @@ from checks.common import (
     _declared_sha,
     _extract_citation_ids,
     _extract_section_slice,
+    _file_sha256,
     _is_separator_row,
     _split_md_table_row,
 )
@@ -103,7 +104,36 @@ def _same_discovery_data(source_row: dict[str, str], rec: dict[str, Any]) -> boo
     return False
 
 
+def _emit_independence_violation(
+    target_list: list[str],
+    where: str,
+    kind: str,
+    file_label: str,
+    disc_tuple: tuple[str, ...],
+) -> None:
+    if kind == "own_data":
+        target_list.append(
+            f"{where} tags an unproved symbolic conjecture as [Strong] ({file_label}) but its only backing "
+            f"is the discovery data itself ({', '.join(disc_tuple)}); cap data-driven "
+            f"conjectures at [Moderate] or [Preliminary] unless backed by a kernel-verified Tier 1 "
+            f"formal proof or independent Tier 1 replication data."
+        )
+    elif kind == "no_replication":
+        target_list.append(
+            f"{where} tags an unproved symbolic conjecture as [Strong] ({file_label}) without a "
+            f"kernel-verified Tier 1 formal proof or independent Tier 1 replication data."
+        )
+    else:
+        target_list.append(
+            f"{where} tags an unproved symbolic conjecture as [Strong] ({file_label}); independence of the "
+            f"cited data from the discovery dataset could not be verified. Re-run `conjecture.py discover` "
+            f"with --source-ids to distinguish discovery sources from replication, or cap the claim at "
+            f"[Moderate]/[Preliminary]."
+        )
+
+
 def _audit_one_conjecture_file(
+    report_dir: Path,
     conj_path: Path,
     rel_name: str,
     clean_text: str,
@@ -112,6 +142,7 @@ def _audit_one_conjecture_file(
     level: int,
     errors: list[str],
     warnings: list[str],
+    pending_indep: dict[tuple[str, int | None, str, tuple[str, ...]], dict[str, Any]] | None = None,
 ) -> None:
     raw_text = conj_path.read_text(encoding="utf-8", errors="replace")
     if re.search(r"(?<![\w\"])-?(?:NaN|Infinity)(?![\w\"])", raw_text):
@@ -152,6 +183,57 @@ def _audit_one_conjecture_file(
             f"{rel_name}: insufficient train/holdout split (train_count={train_count!r}, holdout_count={holdout_count!r}; require train_count >= 4 and holdout_count >= 2)."
         )
 
+    # R1: verify sealed data_sha256 against the local data_file currently on disk
+    raw_data_file = str(rec.get("data_file") or "").strip()
+    data_sha = str(rec.get("data_sha256") or "").strip().lower()
+    if (
+        raw_data_file
+        and not raw_data_file.lower().startswith(("http://", "https://"))
+        and re.fullmatch(r"[0-9a-f]{64}", data_sha)
+    ):
+        norm_df = raw_data_file.replace("\\", "/")
+        is_abs_or_drive = (
+            norm_df.startswith("/")
+            or norm_df.lower().startswith("file://")
+            or re.match(r"^[A-Za-z]:", norm_df) is not None
+            or Path(norm_df).is_absolute()
+        )
+        root_resolved = report_dir.resolve()
+        if is_abs_or_drive or ".." in Path(norm_df).parts:
+            sink.append(f"{rel_name}: data_file '{raw_data_file}' escapes the report directory.")
+        else:
+            target = (report_dir / norm_df).resolve()
+            try:
+                target.relative_to(root_resolved)
+            except ValueError:
+                sink.append(f"{rel_name}: data_file '{raw_data_file}' escapes the report directory.")
+            else:
+                escaped = False
+                if not target.is_file() and "/appendix/" in f"/{norm_df}":
+                    _, suffix = f"/{norm_df}".split("/appendix/", 1)
+                    alt_rel = f"appendix/{suffix}"
+                    alt_target = (report_dir / alt_rel).resolve()
+                    try:
+                        alt_target.relative_to(root_resolved)
+                    except ValueError:
+                        sink.append(f"{rel_name}: data_file '{raw_data_file}' escapes the report directory.")
+                        escaped = True
+                    else:
+                        if alt_target.is_file():
+                            target = alt_target
+                if not escaped:
+                    if not target.is_file():
+                        sink.append(
+                            f"{rel_name}: data_file '{raw_data_file}' does not exist on disk to verify data_sha256."
+                        )
+                    else:
+                        actual = _file_sha256(target)
+                        if actual != data_sha:
+                            sink.append(
+                                f"{rel_name}: data_file '{raw_data_file}' changed since conjecture was sealed "
+                                f"(SHA-256 {actual[:12]} != sealed {data_sha[:12]}); re-run conjecture.py discover."
+                            )
+
     raw_cands = rec.get("candidates")
     candidates: list[Any] = raw_cands if isinstance(raw_cands, list) else []
     cand_ids = [
@@ -178,8 +260,14 @@ def _audit_one_conjecture_file(
     target_var = str(rec.get("target") or "").strip()
     pred_vars = [str(p).strip() for p in (rec.get("predictors") or []) if str(p).strip()]
     decl_source_ids = {str(s).strip() for s in (rec.get("source_ids") or []) if str(s).strip()}
-    target_var_l = target_var.lower()
-    pred_vars_l = [p.lower() for p in pred_vars]
+    formula_re = (
+        re.compile(
+            rf"(?<![\w-]){re.escape(target_var)}(?![\w-])\s*(?:=|∝|~|\\propto)[^|.;]{{0,80}}?(?<!\w)(?:"
+            + "|".join(re.escape(p) for p in pred_vars) + r")(?!\w)"
+        )
+        if target_var and pred_vars
+        else None
+    )
 
     def mentions_conjecture(text: str) -> bool:
         if _CONJECTURE_PROSE_RE.search(text):
@@ -188,15 +276,9 @@ def _audit_one_conjecture_file(
             return True
         if any(expr in text for expr in cand_exprs) or any(rhs in text for rhs in cand_rhs_list):
             return True
-        # R2/DIS-5: variable-name matching normalizes whitespace/case and accepts single-letter
-        # variables (P, a). The __invariant__ skip and the len >= 2 restrictions are removed.
-        norm = re.sub(r"\s+", " ", text).lower()
-        if target_var_l and re.search(rf"\b{re.escape(target_var_l)}\b", norm) and any(
-            re.search(rf"\b{re.escape(p)}\b", norm) for p in pred_vars_l
-        ):
-            if "=" in norm or "^" in norm or "∝" in norm:
-                return True
-        return False
+        # D13: the variable names count only as a formula (``target = ... predictor`` or ``target ∝ ...``), never as
+        # loose words in prose ("the worst observed run ... at N = 10000"). Names are case-sensitive.
+        return formula_re is not None and formula_re.search(re.sub(r"\s+", " ", text)) is not None
 
     source_by_id = {(r.get("claim_id") or "").strip(): r for r in sources_rows if (r.get("claim_id") or "").strip()}
     any_source_matches_discovery = any(_same_discovery_data(r, rec) for r in sources_rows)
@@ -222,12 +304,12 @@ def _audit_one_conjecture_file(
             return True
         return any(_same_discovery_data(source_by_id[cid], rec) for cid in row_cids if cid in source_by_id)
 
-    def _check_independence(text: str, where: str) -> None:
+    def _check_independence(text: str, where: str, line_key: int | None = None) -> None:
         row_cids = [cid for cid in _extract_citation_ids(text) if cid in source_by_id]
         has_formal_t1 = any(_is_t1_formal(cid) for cid in row_cids)
-        discovery_data_ids = [
+        discovery_data_ids = sorted(
             cid for cid in row_cids if _is_t1_data(cid) and _same_discovery_data(source_by_id[cid], rec)
-        ]
+        )
         indep_data_t1_ids = [
             cid for cid in row_cids if _is_t1_data(cid) and not _same_discovery_data(source_by_id[cid], rec)
         ]
@@ -235,26 +317,24 @@ def _audit_one_conjecture_file(
             return
         if discovery_data_ids and discovery_known:
             # VAL-8: known non-independence — the only backing is the discovery data itself.
-            sink.append(
-                f"{where} tags an unproved symbolic conjecture as [Strong] ({rel_name}) but its only backing "
-                f"is the discovery data itself ({', '.join(sorted(discovery_data_ids))}); cap data-driven "
-                f"conjectures at [Moderate] or [Preliminary] unless backed by a kernel-verified Tier 1 "
-                f"formal proof or independent Tier 1 replication data."
-            )
+            kind = "own_data"
+            is_sink = True
         elif discovery_known:
-            sink.append(
-                f"{where} tags an unproved symbolic conjecture as [Strong] ({rel_name}) without a "
-                f"kernel-verified Tier 1 formal proof or independent Tier 1 replication data."
-            )
+            kind = "no_replication"
+            is_sink = True
         else:
             # VAL-8: unknown independence — we cannot confirm the cited data differs from the
             # discovery, so this is a soft downgrade (warning), never a hard error.
-            warnings.append(
-                f"{where} tags an unproved symbolic conjecture as [Strong] ({rel_name}); independence of the "
-                f"cited data from the discovery dataset could not be verified. Re-run `conjecture.py discover` "
-                f"with --source-ids to distinguish discovery sources from replication, or cap the claim at "
-                f"[Moderate]/[Preliminary]."
-            )
+            kind = "unknown_independence"
+            is_sink = False
+        disc_tuple = tuple(discovery_data_ids)
+        if pending_indep is None:
+            _emit_independence_violation(sink if is_sink else warnings, where, kind, rel_name, disc_tuple)
+            return
+        key = (where, line_key, kind, disc_tuple)
+        bucket = pending_indep.setdefault(key, {"files": [], "is_sink": is_sink})
+        if rel_name not in bucket["files"]:
+            bucket["files"].append(rel_name)
 
     if "Claim-Evidence Matrix" in section_positions:
         matrix_block = _extract_section_slice(clean_text, section_positions, "Claim-Evidence Matrix")
@@ -281,13 +361,13 @@ def _audit_one_conjecture_file(
     # unrelated empirical findings that merely share the same raw source_id (e.g. a NASA catalog).
     if "Findings" in section_positions:
         sec4 = _extract_section_slice(clean_text, section_positions, "Findings")
-        for line in sec4.splitlines():
+        for line_idx, line in enumerate(sec4.splitlines(), start=1):
             if not (mentions_conjecture(line) or conj_path.name in line):
                 continue
             has_strong = any(tag in line for tag in STRONG_TAGS)
             has_above = any(tag in line for tag in _ABOVE_PRELIMINARY_TAGS)
             if has_strong:
-                _check_independence(line, "Findings (Section 4)")
+                _check_independence(line, "Findings (Section 4)", line_key=line_idx)
             if rec.get("beats_null") is False and has_above:
                 sink.append(
                     f"Section 4 presents conjectured formula above [Preliminary] although {rel_name} "
@@ -318,9 +398,11 @@ def check_conjectures(
         if p.is_file() and p.name != CONJECTURES_JSON
     )
     targets = ([primary] if primary.is_file() else []) + extra
+    pending_indep: dict[tuple[str, int | None, str, tuple[str, ...]], dict[str, Any]] = {}
     for conj_path in targets:
         rel_name = f"appendix/{conj_path.name}"
         _audit_one_conjecture_file(
+            report_dir,
             conj_path,
             rel_name,
             clean_text,
@@ -329,5 +411,16 @@ def check_conjectures(
             level,
             errors,
             warnings,
+            pending_indep=pending_indep,
         )
+    sink = errors if level == 3 else warnings
+    for (where, _line_key, kind, disc_tuple), info in pending_indep.items():
+        files: list[str] = info["files"]
+        file_label = (
+            files[0]
+            if len(files) == 1
+            else f"{files[0]} (+{len(files) - 1} other sealed conjecture file(s))"
+        )
+        target_list = sink if info["is_sink"] else warnings
+        _emit_independence_violation(target_list, where, kind, file_label, disc_tuple)
     return errors, warnings

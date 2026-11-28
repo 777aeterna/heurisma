@@ -10,7 +10,7 @@
   <a href="https://github.com/777aeterna/heurisma/actions/workflows/validate-skill.yml">
     <img src="https://github.com/777aeterna/heurisma/actions/workflows/validate-skill.yml/badge.svg" alt="CI Validation" />
   </a>
-  <img src="https://img.shields.io/badge/Version-v0.11.1-0072B2?style=flat-square" alt="Version v0.11.1" />
+  <img src="https://img.shields.io/badge/Version-v0.11.2-0072B2?style=flat-square" alt="Version v0.11.2" />
   <img src="https://img.shields.io/badge/Python-%E2%89%A53.9_stdlib_only-009E73?style=flat-square" alt="Python >= 3.9 stdlib only" />
   <img src="https://img.shields.io/badge/OS-Linux_%7C_macOS_%7C_Windows-334155?style=flat-square" alt="OS: Linux | macOS | Windows" />
   <img src="https://img.shields.io/badge/License-MIT-3B82F6?style=flat-square" alt="License: MIT" />
@@ -27,14 +27,28 @@
 </p>
 
 <p align="center">
-  <img src="assets/paper-preview.svg" alt="Heurisma v0.11.1 Level 3 working-paper HTML preview from examples/level3-exoplanet-scaling/report.html" width="96%" />
+  <img src="assets/paper-preview.svg" alt="Heurisma Level 3 working-paper HTML preview from examples/level3-euclid-lame/report.html" width="96%" />
 </p>
 
 <p align="center">
-  <em>Cold-start <strong>Level 3</strong> run in <a href="examples/level3-exoplanet-scaling/PROMPT.md"><code>examples/level3-exoplanet-scaling/</code></a> (<code>v0.11.1</code>): <a href="examples/level3-exoplanet-scaling/report.md"><code>report.md</code></a> · <a href="examples/level3-exoplanet-scaling/report.html"><code>report.html</code></a> (0 JS, 3 inline SVGs, 1,244 NASA exoplanets, Buckingham Π + invariant, Lean 4 <code>kernel-verified</code>, 3 subagent gates) · <a href="examples/level3-exoplanet-scaling/appendix"><code>appendix/</code></a></em>
+  <em><strong>Level 3</strong> run in <a href="examples/level3-euclid-lame/"><code>examples/level3-euclid-lame/</code></a>: <a href="examples/level3-euclid-lame/report.md"><code>report.md</code></a> · <a href="examples/level3-euclid-lame/report.html"><code>report.html</code></a> (0 JS, 4 inline SVG charts, Lamé’s theorem Lean 4 <code>kernel-verified</code>, 3 subagent gates; one preregistered claim refuted) · <a href="examples/level3-euclid-lame/appendix"><code>appendix/</code></a></em>
 </p>
 
 ---
+
+## Known limitations (v0.11.2)
+
+- `own-computation` sources: their file hashes are not recomputed unless `--reproduce` is used, so an edited derived table can pass `--strict`.
+- No check compares the preregistered refutation criteria with the tests that were computed; a report can describe a refuted claim as supported and the reviewer may miss it.
+- `kernel-verified` certifies that `Solution.lean` proves what `Challenge.lean` states, not that the statement matches the report: trivial definitions written in both files pass.
+- Gates assume a cooperative author: re-stamped or fabricated gate files, a relabelled source tier, an empty-meaning disposition cell or a hand-edited and re-sealed conjecture can pass.
+- The contradictory-hypothesis test covers only what `omega` can refute (linear `Nat`/`Int` arithmetic); a conclusion that is literally `False` is accepted.
+- A sealed falsifier passes within three times the holdout RMSE; the observation's standard error is reported but never decides the verdict.
+- `formal_math.py` can hide compiler errors printed to stdout when `lake build` also writes to stderr.
+- `P1-UNTRACED-NUM` can flag comma-grouped integers such as `1,999,000`.
+- The validator accepts an HTML page that still links to a full text withheld through `EXCLUDED.csv` unless it is re-rendered.
+- QA can take several minutes, and it can report `PASS` although the Lean replay did not run because the toolchain was not found.
+- Gate files written by earlier versions must be re-run (gate hash format v2).
 
 ## What Heurisma Checks — and What It Does Not
 
@@ -54,7 +68,7 @@ A passing `--strict` check proves **structural traceability and computational re
 Pick the path that fits what you want to do:
 
 ### Path A — Install as an Agent Skill (Antigravity, Claude Code, Codex, Gemini CLI)
-Download `heurisma-skill-v0.11.1.zip` from the [latest release](https://github.com/777aeterna/heurisma/releases/latest) (contains `heurisma/` and `claude-agents/`), or clone and copy:
+Download `heurisma-skill-v0.11.2.zip` from the [latest release](https://github.com/777aeterna/heurisma/releases/latest) (contains `heurisma/` and `claude-agents/`), or clone and copy:
 
 ```bash
 git clone https://github.com/777aeterna/heurisma.git
@@ -85,11 +99,11 @@ Conventional **Deep Research** tools are primarily *retrieval and summarization 
 
 **Heurisma** (from Greek *heuriskein*, "to discover") pairs a **scientific-method protocol** with a deterministic **epistemic linter**:
 
-| Dimension | Conventional Deep Research | Heurisma (`v0.11.1`) |
+| Dimension | Conventional Deep Research | Heurisma (`v0.11.2`) |
 | :--- | :--- | :--- |
 | **Before Searching** | Launches queries immediately | **Pre-Search Gate:** classifies scientific branch(es), `As-Of Date`, evidence standards, depth level (`Level 0–3`), seals `appendix/run.json`, and offers one non-blocking pre-flight data intake (Stage 0 step 9, idempotent multi-channel `appendix/intake.md`) |
 | **Hypotheses & Forecasts** | Implicit narrative confirmation | Explicit **$H_0$ / $H_1$ falsifiable hypotheses** sealed in `appendix/preregistration.json` before `analysis.py` (anti-post-hoc & anti-HARKing checks), multi-scenario forecasting (*identities ≠ forecasts*), plus **opt-in Buckingham $\Pi$ dimensional analysis & symbolic theory discovery** (`conjecture.py` → `appendix/conjectures.json`) |
-| **Data & Provenance** | Eyeballs tables or declares lazy "data limitations" | **Provenance verified by recomputed SHA-256 over every local file** and `download_log.csv` entry; `fetch_lib.py` + `analysis.py` + `sources.csv` (`kind`, `sha256`, `selection`, `retrieved_utc`) + tool-stamped **Data-Attempts Log**; 4-rung cascade (online primary → alternatives → user's local files → limitation), `user-curated` local files kept at Tier 3 (`agent-fetched` requires `retrieved_utc >= run_started_utc` + download or logged-retrieval proof), and Tier inherited by mixed-source tables through `primary_source_id` |
+| **Data & Provenance** | Eyeballs tables or declares lazy "data limitations" | **Provenance checked by recomputed SHA-256 over local data and downloaded files (own-computation outputs need `--reproduce`)** and `download_log.csv` entry; `fetch_lib.py` + `analysis.py` + `sources.csv` (`kind`, `sha256`, `selection`, `retrieved_utc`) + tool-stamped **Data-Attempts Log**; 4-rung cascade (online primary → alternatives → user's local files → limitation), `user-curated` local files kept at Tier 3 (`agent-fetched` requires `retrieved_utc >= run_started_utc` + download or logged-retrieval proof), and Tier inherited by mixed-source tables through `primary_source_id` |
 | **Numbers in the Text** | Retyped by hand, drift from the analysis | `{{num:key}}` placeholders filled from `appendix/numbers.json` + **numeric closure (`P1-UNTRACED-NUM`)** verifying Section 4 table statistics against `output.txt` / `numbers.json` |
 | **Confirmation Bias** | Summarizes consensus narrative | Mandatory **Counter-Evidence** (`Tier 1/2` `agent-fetched` outside user-curated corpora) + **three gates** (source-verifier, Reviewer #2 with blind back-translation of `Challenge.lean`, QA) with `--gate-header` artifact binding (`REVIEWED-SHA256`, `ANALYSIS-SHA256`, `FORMAL-SHA256`, `REVIEWED-UTC`, literal `QUOTE:` lines, and closed-loop Disposition Table support); independence requires subagents — the inline fallback is self-review and is labelled as such |
 | **Deliverables & Figures** | Wall of text or bloated code dumps | Auditable template source `report.md` (with `{{num:key}}` and `{{fig:id}}` placeholders for deterministic verification) rendered into a lightweight, print-ready **working-paper `report.html`** (zero JS, URL scheme allowlist) with **inline SVG charts** and temporal/fan-anchor schema validation; **byte-for-byte reproducible rendering; `--reproduce` re-runs the analysis and diffs artifacts** |
@@ -101,10 +115,10 @@ Conventional **Deep Research** tools are primarily *retrieval and summarization 
 
 ---
 
-## Architecture & 7-Stage Epistemic Pipeline (`v0.11.1`)
+## Architecture & 7-Stage Epistemic Pipeline (`v0.11.2`)
 
 <p align="center">
-  <img src="assets/architecture.svg" alt="Heurisma v0.11.1 architecture diagram: Host Agent, stdlib-only scripts (local_data, fetch_lib, papers, conjecture, formal_math, render_report, svg_charts, validate_report, checks, contracts), Gate Subagents, sealed appendix/, and standalone report.html" width="100%" />
+  <img src="assets/architecture.svg" alt="Heurisma v0.11.2 architecture diagram: Host Agent, stdlib-only scripts (local_data, fetch_lib, papers, conjecture, formal_math, render_report, svg_charts, validate_report, checks, contracts), Gate Subagents, sealed appendix/, and standalone report.html" width="100%" />
 </p>
 
 Every inquiry runs adaptively across **Levels 0–3** (Level 0 light check → Level 1 rigorous brief → Level 2 empirical study → Level 3 multi-disciplinary paper with independent subagent gates). See [`docs/design.md`](docs/design.md) for the full 7-stage protocol and artifact layout, and [`SECURITY.md`](SECURITY.md) for the threat model and safety limits.
@@ -124,7 +138,7 @@ Every inquiry runs adaptively across **Levels 0–3** (Level 0 light check → L
 - **[`references/validator-codes.md`](skills/heurisma/references/validator-codes.md):** Stable machine-readable diagnostic codes emitted by `validate_report.py --json`.
 - **[`scripts/contracts.py`](skills/heurisma/scripts/contracts.py):** Single source of truth for version, epistemic tags, provenance schemas, gate definitions, and section patterns.
 - **[`scripts/conjecture.py`](skills/heurisma/scripts/conjecture.py):** Opt-in stdlib-only exact rational Buckingham $\Pi$ dimensional analyzer (`units`) and uncontaminated train/K-fold-CV/holdout symbolic conjecture engine (`discover` → `appendix/conjectures.json`).
-- **[`scripts/formal_math.py`](skills/heurisma/scripts/formal_math.py):** Opt-in stdlib-only Lean 4 / Lake formal-verification adapter (`init`, `check`, `fetch-ref`) following the `anthropics/formal-math` `Challenge.lean`/`Solution.lean` layout, with kernel definitional-equality witness, optional `comparator`/`landrun`, and graceful degradation without `lake`.
+- **[`scripts/formal_math.py`](skills/heurisma/scripts/formal_math.py):** Opt-in stdlib-only Lean 4 / Lake formal-verification adapter (`init`, `check`, `fetch-ref`) following the `anthropics/formal-math` `Challenge.lean`/`Solution.lean` layout, with kernel definitional-equality witness, an audit of every `sorry`-backed Challenge declaration in the compiled environment, a contradictory-hypothesis test, optional `comparator`/`landrun`, and graceful degradation without `lake`. `kernel-verified` certifies that `Solution.lean` proves the statements of `Challenge.lean`, not that those statements say what the report claims; see [section 2.3 of the formal guide](skills/heurisma/references/formal-and-discovery.md#23-what-kernel-verified-guarantees-and-what-it-does-not).
 - **[`scripts/local_data.py`](skills/heurisma/scripts/local_data.py):** Zero-dependency (Python ≥ 3.9 stdlib only) local data engine (`inventory`, `preview`, `read_table`, per-column CSV decimal inference that rejects mixed columns, hardened stdlib XLSX reader with XXE/zip-bomb/size caps, `register`, `import`, `intake`, `prereg`, `run-start`, `attempt`, and `HEURISMA_OFFLINE=1`).
 - **[`scripts/fetch_lib.py`](skills/heurisma/scripts/fetch_lib.py):** Zero-dependency HTTP download helper with exponential backoff, configurable User-Agent (`HEURISMA_UA`), optional `headers`/`log_url` redaction, size caps, SHA-256 verification, `download_log.csv` + `data_attempts.csv` logging, and `HEURISMA_OFFLINE=1` support.
 - **[`scripts/papers.py`](skills/heurisma/scripts/papers.py) & [`scripts/providers/`](skills/heurisma/scripts/providers/):** Zero-dependency paper-database connector (`search`, `lookup`, `cite [--fulltext]`, `verify`, `import`, `replay`) with provider adapters (`base`, `openalex`, `crossref`, `europepmc`, `arxiv`, `unpaywall`), raw response caching under `appendix/data/papers/raw/`, credential redaction, and objective citation ceilings.
@@ -164,7 +178,12 @@ For academic literature, `scripts/papers.py` queries structured paper APIs befor
 ## Showcase Examples & CLI Tools
 
 Inspect validated outputs generated with Heurisma:
-- **Level 3 — Full `v0.11.1` Multi-Disciplinary Showcase (Exoplanet Keplerian Scaling & Mass–Radius Degeneracy: 1,244 NASA TAP exoplanets, 6 API-verified papers incl. `10.48550/arXiv.2310.16733`, exact Buckingham $\Pi$ + holdout symbolic discovery + conservation invariant, Lean 4 `kernel-verified` proof on `v4.16.0` with `mode=kernel-defeq`, `0` `sorry`, `axioms=['propext']`, `Tier 1` `[Strong]`, 3 inline SVGs, 3 `MODE: subagent` gates all `PASS`; passes `--level 3 --strict --reproduce`, `--reproduce-lean`, and `papers.py replay` with 0 errors/warnings; 5 PDFs withheld via `EXCLUDED.csv`):** [`examples/level3-exoplanet-scaling/PROMPT.md`](examples/level3-exoplanet-scaling/PROMPT.md) → [`report.md`](examples/level3-exoplanet-scaling/report.md) · [`report.html`](examples/level3-exoplanet-scaling/report.html) · [`appendix/`](examples/level3-exoplanet-scaling/appendix)
+- **Level 3 — Formal-Sciences Showcase (Worst-Case and Average-Case Growth of the Euclidean Algorithm):** [`report.md`](examples/level3-euclid-lame/report.md) · [`report.html`](examples/level3-euclid-lame/report.html) · [`appendix/`](examples/level3-euclid-lame/appendix)
+  - **Formal proof:** core Lean `4.16.0` without Mathlib, `kernel-verified` (`kernel-defeq`, `0` `sorry`, axioms `propext`, `Quot.sound`, `Classical.choice`): consecutive Fibonacci pairs take exactly `n` steps, and every pair taking `n` steps satisfies Lamé’s lower bound. The worst-case slope 1 / ln(φ) and the average-case constant 12 ln(2) / π² are **not** formalized.
+  - **Computation:** deterministic CSV tables up to N = 10,000,000, seeded Monte Carlo beyond the exact ranges, sealed symbolic discovery (sealed raw-`N` slopes `2.07003` worst case and `0.81783` average case, the latter with a flagged `+8.66%` slope drift), 4 inline SVG charts.
+  - **Refuted preregistered claim:** average-case slope invariance across populations fails for fixed-a slices at finite N. On the n = 32 odd-N grid the fixed-a slope is `0.81801` (95% CI [`0.80080`, `0.83522`], excluding `0.84277`) and differs from all pairs (`p_holm = 0.010`) and coprime pairs (`p_holm = 0.011`); no significant all-pairs vs. coprime difference was detected (`p_holm = 0.060`). The test design and grid were adopted after Reviewer #2, and the divisor-structure explanation is post hoc and `[Preliminary]`.
+  - **Sources:** two papers read as open-access full text (Tier 1), two cited `(abstract only)` (Tier 2), five own-computation rows and one formal-proof row; the two PDFs are withheld via `EXCLUDED.csv`, which keeps their hashes.
+  - **Gates (`MODE: subagent`):** Reviewer #2 raised 11 critiques (10 `Fixed`, 1 `Deferred`: the preregistered exact enumeration ranges were not fully met in the sealed data); the Source Verifier passed on its second pass; QA `PASS`. In this repository it passes `--level 3 --strict --reproduce --reproduce-lean` with 0 errors/warnings, and `papers.py replay`.
 - **Level 3 — Cold-Start Multi-Disciplinary Showcase (Emergence in Physics · `v0.10.2` run: 13 API-verified papers, preregistration, 1D/2D Ising Wolff MC + 3×3 block-spin RG + 7 inline SVGs, 2 rounds of Reviewer #2 + Source Verifier + QA `MODE: subagent` gates; passes `--level 3 --strict --reproduce` with 0 errors/warnings in this repository; the seven downloaded PDFs are withheld by an `EXCLUDED.csv` manifest that keeps their hashes, so the original subagent gates stay valid):** [`examples/level3-emergence-in-physics/PROMPT.md`](examples/level3-emergence-in-physics/PROMPT.md) → [`report.md`](examples/level3-emergence-in-physics/report.md) · [`report.html`](examples/level3-emergence-in-physics/report.html) · [`appendix/`](examples/level3-emergence-in-physics/appendix)
 - **Level 2 — Local-Data Showcase (unknown-origin local CSV capped at `[Preliminary]`, exact permutation tests, sources actually read, `MODE: self-review` manual gate records):** [`examples/showcase-hybrid-work/PROMPT.md`](examples/showcase-hybrid-work/PROMPT.md) → [`report.md`](examples/showcase-hybrid-work/report.md) · [`report.html`](examples/showcase-hybrid-work/report.html) · [`appendix/`](examples/showcase-hybrid-work/appendix)
 - **Level 1 — Rigorous Inquiry (Pressure-Tested Board Brief):** [`examples/level1-brief-example.md`](examples/level1-brief-example.md)
@@ -191,7 +210,7 @@ python3 -B skills/heurisma/scripts/validate_report.py examples/level2-study/repo
 
 ## Verification & Quality Assurance
 
-- **779/779 unit tests passing** (`python3 -B -m unittest discover -s tests`); **validator detection rate: `64/64` known violations** (`python3 -B tests/mutation_report.py --min-rate 1.0`, measuring real rule-specific detection even when gates are restamped after tampering).
+- **1055/1055 unit tests passing** (`python3 -B -m unittest discover -s tests`); **validator detection rate: `64/64` known violations** (`python3 -B tests/mutation_report.py --min-rate 1.0`, measuring real rule-specific detection even when gates are restamped after tampering).
 - **Three gates with artifact-bound contracts:** portable prompts in [`skills/heurisma/references/agents/`](skills/heurisma/references/agents) and Claude Code definitions in [`agents/`](agents) (`heurisma-reviewer`, `heurisma-source-verifier`, `heurisma-qa`). Independence requires subagents — when a runtime has no subagent tool, the inline fallback is recorded as `MODE: self-review`, flagged by the validator, and labelled as self-review in Section 3 and the rendered HTML.
 - **Cold-start subagent tests of the skill text:** behavioral rules are added only after a baseline failure is observed. For example, own code registered as Tier 1 fell from 3/3 to 0/3, and reusing an inherited limitation fell from the audited failure to 0/3; conversely, user-curated corpus selection bias did not fail in 6 cold-start trials (0/6), so it is enforced deterministically in `validate_report.py` without bloating `SKILL.md`. A preregistered multi-model rubric lives in [`evals/rubric.md`](evals/rubric.md); its first execution against v0.9.0 passed 78 of 80 checks (compliance on text plans, not lift; see [`evals/results/v0.7.0-agent-evals.md`](evals/results/v0.7.0-agent-evals.md)).
 - **Security & threat model:** see [`SECURITY.md`](SECURITY.md).

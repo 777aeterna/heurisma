@@ -3,3 +3,4 @@
 *.zip binary
 *.xlsx binary
 examples/level3-emergence-in-physics/appendix/*.csv -text
+examples/level3-euclid-lame/appendix/data/*.csv -text

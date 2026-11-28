@@ -1,5 +1,5 @@
 MODE: self-review
-REVIEWED-SHA256: 0dfe9561b22df8aa3669a001a2a1372990e59f4d25458628fb0e227d14cd6169
+REVIEWED-SHA256: 51cb0bdde9f6db871b76444bebbbf17b0563f3dadd313de706fe3d98a349db28
 REVIEWED-UTC: 2026-11-23T18:47:40Z
 QUOTE: report.md:6: "- **Calibrated Verdict:** A six-month"
 QUOTE: appendix/output.txt:1: "Dataset integrity: sites=16, total_engineers=590"

@@ -13,6 +13,7 @@ tool-dated ``data_attempts.csv`` row on failure.
 
 from __future__ import annotations
 
+import contextlib
 import csv
 import hashlib
 import http.client
@@ -27,7 +28,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any, Callable
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 _SCRIPTS_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPTS_DIR not in sys.path:
@@ -47,14 +48,35 @@ QUERY_SECRET = re.compile(r"(?i)\b(api_key|apikey|mailto|email)=([^&\s\"']+)")
 def scrub_url(url: str) -> str:
     """``url`` with any userinfo credentials and the value of every credential-like query parameter replaced by ``REDACTED``."""
     url = QUERY_SECRET.sub(lambda m: f"{m.group(1)}=REDACTED", url)
-    parts = urlparse(url)
-    if parts.hostname and "@" in parts.netloc:
+    try:
+        parts = urlparse(url)
+        host = parts.hostname
+    except ValueError:
+        return url
+    if host and "@" in parts.netloc:
         url = parts._replace(netloc=parts.netloc.rpartition("@")[2]).geturl()
     return url
 
 
 class Refused(urllib.error.URLError):
     """A request the guard refuses (a private address, a redirect to another scheme): final, never retried."""
+
+
+def _is_private_addr(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if (
+        not addr.is_global
+        or addr.is_private
+        or addr.is_loopback
+        or addr.is_link_local
+        or addr.is_reserved
+        or addr.is_multicast
+        or addr.is_unspecified
+    ):
+        return True
+    mapped = getattr(addr, "ipv4_mapped", None)
+    if mapped is not None:
+        return _is_private_addr(mapped)
+    return False
 
 
 def _is_private_host(host: str) -> bool:
@@ -70,7 +92,7 @@ def _is_private_host(host: str) -> bool:
             addr = ipaddress.ip_address(str(info[4][0]).split("%", 1)[0])
         except ValueError:
             continue
-        if addr.is_private or addr.is_loopback or addr.is_link_local or addr.is_reserved or addr.is_multicast or addr.is_unspecified:
+        if _is_private_addr(addr):
             return True
     return False
 
@@ -87,8 +109,8 @@ def _addr_is_private(ip_str: str) -> bool:
     try:
         addr = ipaddress.ip_address(ip_str)
     except ValueError:
-        return False
-    return addr.is_private or addr.is_loopback or addr.is_link_local or addr.is_reserved or addr.is_multicast or addr.is_unspecified
+        return True
+    return _is_private_addr(addr)
 
 
 def _resolve_public_ips(host: str) -> list[str]:
@@ -108,19 +130,32 @@ def _resolve_public_ips(host: str) -> list[str]:
     return ips
 
 
+def _bracket_ip(ip: str) -> str:
+    return f"[{ip}]" if ":" in ip and not ip.startswith("[") else ip
+
+
 class _PinnedHTTPConnection(http.client.HTTPConnection):
     """Connect to a pre-resolved IP while keeping the original host in the Host header (DNS-rebinding defence)."""
 
     def __init__(self, host: str, ip: str, port: int | None = None, **kwargs: Any) -> None:
-        super().__init__(ip, port, **kwargs)
+        super().__init__(_bracket_ip(ip), port, **kwargs)
         self._pinned_host = host
+        self._host_header_sent = False
 
     def putrequest(self, method: str, url: str, skip_host: bool = False, skip_accept_encoding: bool = False) -> None:
+        self._host_header_sent = False
         super().putrequest(method, url, skip_host=True, skip_accept_encoding=skip_accept_encoding)
-        netloc = self._pinned_host
+        netloc = _bracket_ip(self._pinned_host)
         if self.port is not None and self.port != self.default_port:
             netloc = f"{netloc}:{self.port}"
         self.putheader("Host", netloc)
+        self._host_header_sent = True
+
+    def putheader(self, header: str | bytes, *values: Any) -> None:
+        hdr = header.decode("ascii", "ignore") if isinstance(header, bytes) else header
+        if hdr.lower() == "host" and self._host_header_sent:
+            return
+        super().putheader(header, *values)
 
     def connect(self) -> None:
         self.sock = socket.create_connection((self.host, self.port), self.timeout, self.source_address)  # type: ignore[attr-defined]
@@ -134,8 +169,9 @@ class _PinnedHTTPSConnection(_PinnedHTTPConnection, http.client.HTTPSConnection)
     default_port = http.client.HTTPSConnection.default_port
 
     def __init__(self, host: str, ip: str, port: int | None = None, **kwargs: Any) -> None:
-        http.client.HTTPSConnection.__init__(self, ip, port, **kwargs)
+        http.client.HTTPSConnection.__init__(self, _bracket_ip(ip), port, **kwargs)
         self._pinned_host = host
+        self._host_header_sent = False
 
     def connect(self) -> None:
         self.sock = socket.create_connection((self.host, self.port), self.timeout, self.source_address)  # type: ignore[attr-defined]
@@ -148,28 +184,36 @@ class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
     def __init__(self, ip: str) -> None:
         super().__init__()
         self._ip = ip
+        self._req_host: str | None = None
         self._req_port: int | None = None
 
     def https_open(self, req):  # type: ignore[no-untyped-def]
-        self._req_port = urlparse(req.full_url).port
+        parsed = urlparse(req.full_url)
+        self._req_host = parsed.hostname
+        self._req_port = parsed.port
         return self.do_open(self._make_connection, req)
 
     def _make_connection(self, host: str, timeout: float | None = None, **kwargs: Any):  # type: ignore[no-untyped-def]
-        return _PinnedHTTPSConnection(host, self._ip, port=self._req_port, timeout=timeout, context=self._context)  # type: ignore[attr-defined]
+        target_host = self._req_host or host
+        return _PinnedHTTPSConnection(target_host, self._ip, port=self._req_port, timeout=timeout, context=self._context)  # type: ignore[attr-defined]
 
 
 class _PinnedHTTPHandler(urllib.request.HTTPHandler):
     def __init__(self, ip: str) -> None:
         super().__init__()
         self._ip = ip
+        self._req_host: str | None = None
         self._req_port: int | None = None
 
     def http_open(self, req):  # type: ignore[no-untyped-def]
-        self._req_port = urlparse(req.full_url).port
+        parsed = urlparse(req.full_url)
+        self._req_host = parsed.hostname
+        self._req_port = parsed.port
         return self.do_open(self._make_connection, req)
 
     def _make_connection(self, host: str, timeout: float | None = None, **kwargs: Any):  # type: ignore[no-untyped-def]
-        return _PinnedHTTPConnection(host, self._ip, port=self._req_port, timeout=timeout)
+        target_host = self._req_host or host
+        return _PinnedHTTPConnection(target_host, self._ip, port=self._req_port, timeout=timeout)
 
 
 class _GuardedRedirects(urllib.request.HTTPRedirectHandler):
@@ -179,7 +223,11 @@ class _GuardedRedirects(urllib.request.HTTPRedirectHandler):
         self.block_private, self.allowed_hosts, self.pinned_host = block_private, allowed_hosts, pinned_host
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[no-untyped-def]
-        parts = urlparse(newurl)
+        try:
+            parts = urlparse(newurl)
+            _ = parts.port
+        except ValueError as exc:
+            raise Refused(f"malformed redirect URL ({exc})") from exc
         if parts.scheme not in ("http", "https"):
             raise Refused(f"redirect to '{parts.scheme}:' refused (only http and https are followed)")
         if self.pinned_host is not None and (parts.hostname or "").lower() != self.pinned_host.lower():
@@ -187,6 +235,126 @@ class _GuardedRedirects(urllib.request.HTTPRedirectHandler):
         if self.block_private and _blocked(parts.hostname, self.allowed_hosts):
             raise Refused(f"redirect to a private or local address ({parts.hostname}) refused")
         return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+    def http_error_302(self, req, fp, code, msg, headers):  # type: ignore[no-untyped-def]
+        try:
+            return super().http_error_302(req, fp, code, msg, headers)
+        except ValueError as exc:
+            with contextlib.suppress(Exception):
+                if fp is not None:
+                    fp.close()
+            raise Refused(f"malformed redirect URL ({exc})") from exc
+        except Refused:
+            with contextlib.suppress(Exception):
+                if fp is not None:
+                    fp.close()
+            raise
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Disable automatic redirects so pinned fetch() can validate, re-resolve, and re-pin every hop."""
+
+    def http_error_302(self, req, fp, code, msg, headers):  # type: ignore[no-untyped-def]
+        return None
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+
+_REDIRECT_CODES = frozenset({301, 302, 303, 307, 308})
+_SENSITIVE_REDIRECT_HEADERS = frozenset({"authorization", "proxy-authorization", "cookie", "host"})
+MAX_REDIRECTS_DEFAULT = 4
+
+
+def _resolve_public(host: str | None, allowed_hosts: tuple[str, ...], *, is_redirect: bool = False) -> str | None:
+    """Validate ``host`` and resolve a public IP unless ``host`` is allowlisted; raise Refused on private or unstable hosts."""
+    if not host:
+        raise Refused("redirect host is empty" if is_redirect else "the URL has no host")
+    if host.lower() in {h.lower() for h in allowed_hosts}:
+        return None
+    if _blocked(host, allowed_hosts):
+        if is_redirect:
+            raise Refused(f"redirect to a private or local address ({host}) refused")
+        raise Refused("the URL points to a private or local address; a link taken from a response is fetched only if it is public")
+    ips = _resolve_public_ips(host)
+    if not ips:
+        if is_redirect:
+            raise Refused(f"redirect host ({host}) could not be resolved to a stable public address")
+        raise Refused("the URL host could not be resolved to a stable public address")
+    return ips[0]
+
+
+def _parse_http_url(
+    raw_url: str, *, base_url: str | None = None, is_redirect: bool = False
+) -> tuple[str, Any, int | None]:
+    """Parse (and optionally urljoin) an http(s) URL safely; raise Refused on malformed syntax, invalid port, control chars, or non-http(s)."""
+    if any(ch in raw_url for ch in ("\r", "\n", chr(0))):
+        raise Refused("redirect URL contains invalid control characters" if is_redirect else "URL contains invalid control characters")
+    try:
+        resolved = urljoin(base_url, raw_url) if base_url is not None else raw_url
+        parts = urlparse(resolved)
+        port = parts.port
+    except ValueError as exc:
+        raise Refused(
+            f"malformed redirect URL ({exc})" if is_redirect else f"malformed URL ({exc})"
+        ) from exc
+    if parts.scheme not in ("http", "https"):
+        if is_redirect:
+            raise Refused(f"redirect to '{parts.scheme}:' refused (only http and https are followed)")
+        raise Refused(f"unsupported URL scheme '{parts.scheme}:' (only http and https are fetched)")
+    return resolved, parts, port
+
+
+def _origin_key(parts: Any, port: int | None) -> tuple[str, str, int]:
+    eff_port = (443 if parts.scheme == "https" else 80) if port is None else port
+    return (parts.scheme.lower(), (parts.hostname or "").lower(), eff_port)
+
+
+def _fetch_pinned(
+    url: str,
+    req_headers: dict[str, str],
+    timeout: float,
+    max_bytes: int,
+    allowed_hosts: tuple[str, ...],
+    *,
+    max_redirects: int = MAX_REDIRECTS_DEFAULT,
+) -> bytes:
+    """Fetch ``url`` in pinned mode, re-validating scheme/host/DNS and re-pinning every redirect hop."""
+    current_url = url
+    current_headers = {k: v for k, v in req_headers.items() if k.lower() != "host"}
+    hops = 0
+    while True:
+        current_url, parts, port = _parse_http_url(current_url, is_redirect=hops > 0)
+        pinned_ip = _resolve_public(parts.hostname, allowed_hosts, is_redirect=hops > 0)
+        handlers: list[Any] = [_NoRedirectHandler()]
+        if pinned_ip is not None:
+            handlers.insert(0, _PinnedHTTPSHandler(pinned_ip) if parts.scheme == "https" else _PinnedHTTPHandler(pinned_ip))
+        hop_opener = urllib.request.build_opener(*handlers).open
+        req = urllib.request.Request(current_url, headers=current_headers)
+        try:
+            with hop_opener(req, timeout=timeout) as resp:
+                return resp.read(max_bytes + 1)
+        except urllib.error.HTTPError as exc:
+            if exc.code not in _REDIRECT_CODES:
+                with contextlib.suppress(Exception):
+                    exc.close()
+                raise
+            location = (exc.headers.get("location") or exc.headers.get("uri") or "") if exc.headers else ""
+            with contextlib.suppress(Exception):
+                exc.close()
+            if not location.strip():
+                raise
+            hops += 1
+            if hops > max_redirects:
+                raise Refused(f"too many redirects (limit {max_redirects})")
+            cleaned_loc = location.strip().replace(" ", "%20")
+            next_url, next_parts, next_port = _parse_http_url(cleaned_loc, base_url=current_url, is_redirect=True)
+            if _origin_key(next_parts, next_port) != _origin_key(parts, port):
+                current_headers = {
+                    k: v for k, v in current_headers.items() if k.lower() not in _SENSITIVE_REDIRECT_HEADERS
+                }
+            current_url = next_url
 
 
 _LOG_LOCK = threading.Lock()
@@ -258,49 +426,45 @@ def fetch(
     if local_data.offline_enabled():
         fail("offline mode", "network disabled by HEURISMA_OFFLINE=1")
         return None
-    if urlparse(url).scheme not in ("http", "https"):
-        fail("rejected", f"unsupported URL scheme in {shown!r} (only http and https are fetched)")
+    try:
+        _, parsed_init, _ = _parse_http_url(url, is_redirect=False)
+    except Refused as exc:
+        fail("rejected", str(exc))
         return None
 
-    parsed_url = urlparse(url)
-    if not allow_private and _blocked(parsed_url.hostname, allowed_hosts):
+    pinned_mode = opener is urllib.request.urlopen and not allow_private
+    if not allow_private and not pinned_mode and _blocked(parsed_init.hostname, allowed_hosts):
         fail("rejected", "the URL points to a private or local address; a link taken from a response is fetched only if it is public")
         return None
 
-    pinned_host: str | None = None
-    pinned_ip: str | None = None
-    if opener is urllib.request.urlopen and not allow_private and parsed_url.hostname and parsed_url.hostname.lower() not in {h.lower() for h in allowed_hosts}:
-        ips = _resolve_public_ips(parsed_url.hostname)
-        if not ips:
-            fail("rejected", "the URL host could not be resolved to a stable public address")
-            return None
-        pinned_host = parsed_url.hostname
-        pinned_ip = ips[0]
-
-    import urllib.request as _rq
-
-    if opener is urllib.request.urlopen:
-        handlers: list[Any] = [_GuardedRedirects(block_private=not allow_private, allowed_hosts=allowed_hosts, pinned_host=pinned_host)]
-        if pinned_ip is not None:
-            handlers.insert(0, _PinnedHTTPSHandler(pinned_ip) if parsed_url.scheme == "https" else _PinnedHTTPHandler(pinned_ip))
-        opener = urllib.request.build_opener(*handlers).open
+    if opener is urllib.request.urlopen and allow_private:
+        opener = urllib.request.build_opener(_GuardedRedirects(block_private=False, allowed_hosts=allowed_hosts)).open
 
     ua = user_agent or os.environ.get("HEURISMA_UA") or DEFAULT_USER_AGENT
+    req_headers = {"User-Agent": ua, **(headers or {})}
     last_outcome, last_reason = "error", "no attempt made"
     for n in range(retries + 1):
         try:
-            with opener(_rq.Request(url, headers={"User-Agent": ua, **(headers or {})}), timeout=timeout) as resp:
-                payload = resp.read(max_bytes + 1)
+            if pinned_mode:
+                payload = _fetch_pinned(url, req_headers, timeout, max_bytes, allowed_hosts)
+            else:
+                with opener(urllib.request.Request(url, headers=req_headers), timeout=timeout) as resp:
+                    payload = resp.read(max_bytes + 1)
             break
         except Refused as exc:
             fail("rejected", str(exc))
             return None
+        except http.client.InvalidURL as exc:
+            fail("rejected", str(exc))
+            return None
         except urllib.error.HTTPError as exc:
+            with contextlib.suppress(Exception):
+                exc.close()
             last_outcome, last_reason = f"HTTP {exc.code}", str(exc)
             if exc.code not in RETRY_STATUS:
                 fail(last_outcome, last_reason)
                 return None
-        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as exc:
+        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, ConnectionError, OSError) as exc:
             last_outcome, last_reason = type(exc).__name__, str(getattr(exc, "reason", exc))
         if n < retries:
             sleep(backoff * (2 ** n))

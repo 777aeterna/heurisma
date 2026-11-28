@@ -99,15 +99,23 @@ def check_papers(
         return errors, warnings
     errors.extend(_validate_withheld_manifest(appendix))
     sink = errors if level == 3 else warnings
-    records = {r.get("doi", ""): r for r in _read(papers_csv)}
+    unique_rows = _read(papers_csv)
+    records_by_key: dict[str, dict[str, str]] = {}
+    for r in unique_rows:
+        for k in base.all_record_keys(r):
+            records_by_key.setdefault(k, r)
+    for r in unique_rows:
+        doi = (r.get("doi") or "").strip()
+        if doi:
+            records_by_key[base.record_key(doi) or doi.lower()] = r
 
     for row in sources_rows:
-        key = base.key_from_url(row.get("url") or "")
+        key = base.key_from_row(row)
         if not key:
             continue
         cid = (row.get("claim_id") or "?").strip()
         tier = (row.get("tier") or "").strip()
-        rec = records.get(key)
+        rec = records_by_key.get(key)
         if rec is None:
             # the rule is about literature the agent says it retrieved; a dataset DOI or a user's own file is not a paper to look up
             if (row.get("kind") or "").strip().lower() == "literature" and (row.get("selection") or "").strip().lower() != "user-curated":
@@ -157,7 +165,7 @@ def check_papers(
             )
         elif on_disk.is_file() and _file_sha256(on_disk) != sha_w:
             errors.append(f"appendix/{WITHHELD_MANIFEST}: '{name}' is present but its SHA-256 differs from the one declared withheld.")
-    for rec in records.values():
+    for rec in unique_rows:
         rel = (rec.get("fulltext_file") or "").strip()
         if not rel:
             continue
@@ -198,11 +206,11 @@ def check_papers(
     # fulltext_file path papers.csv records and the SHA-256 a sources.csv row declares.
     source_hashes = {h for row in sources_rows if (h := _declared_sha(row))}
     paper_fulltext_paths = {
-        (rec.get("fulltext_file") or "").strip() for rec in records.values() if (rec.get("fulltext_file") or "").strip()
+        (rec.get("fulltext_file") or "").strip() for rec in unique_rows if (rec.get("fulltext_file") or "").strip()
     }
     paper_hashes = {
         (rec.get("fulltext_sha256") or "").strip().lower()
-        for rec in records.values()
+        for rec in unique_rows
         if (rec.get("fulltext_sha256") or "").strip()
     }
     for fp in sorted(papers_dir.iterdir()) if papers_dir.is_dir() else []:

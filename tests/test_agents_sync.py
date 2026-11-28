@@ -98,6 +98,8 @@ class TestGateHeaderInPrompts(unittest.TestCase):
             text = persona(portable)
             for field in ("MODE: subagent", "REVIEWED-SHA256:", "REVIEWED-UTC:", "QUOTE:", f"--gate-hash {gate}", "{SKILL_DIR}"):
                 self.assertIn(field, text, msg=f"{portable} must ask for {field!r}")
+        # QA gets its header from qa_checks.py, in its single shell command
+        self.assertIn("scripts/qa_checks.py --report {REPORT_DIR}/report.md --level {LEVEL} --json", persona("qa.md"))
 
 
 class TestGateMarkersMatchPrompts(unittest.TestCase):

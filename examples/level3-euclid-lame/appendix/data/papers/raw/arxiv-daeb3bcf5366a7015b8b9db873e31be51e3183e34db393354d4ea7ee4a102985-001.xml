@@ -1,0 +1,204 @@
+<?xml version='1.0' encoding='UTF-8'?>
+<feed xmlns:opensearch="http://a9.com/-/spec/opensearch/1.1/" xmlns:arxiv="http://arxiv.org/schemas/atom" xmlns="http://www.w3.org/2005/Atom">
+  <id>https://arxiv.org/api/7xDf0PR+r4quQbO2DF6xjM7weHY</id>
+  <title>arXiv Query: search_query=all:Euclidean AND all:algorithm AND all:average AND all:number AND all:steps&amp;id_list=&amp;start=0&amp;max_results=8</title>
+  <updated>2026-11-28T14:35:26Z</updated>
+  <link href="https://arxiv.org/api/query?search_query=all:Euclidean+AND+(all:algorithm+AND+(all:average+AND+(all:number+AND+all:steps)))&amp;start=0&amp;max_results=8&amp;id_list=" type="application/atom+xml"/>
+  <opensearch:itemsPerPage>8</opensearch:itemsPerPage>
+  <opensearch:totalResults>11</opensearch:totalResults>
+  <opensearch:startIndex>0</opensearch:startIndex>
+  <entry>
+    <id>http://arxiv.org/abs/2206.03214v3</id>
+    <title>Bias in the number of steps in the Euclidean algorithm and a conjecture of Ito on Dedekind sums</title>
+    <updated>2022-09-06T13:25:55Z</updated>
+    <link href="https://arxiv.org/abs/2206.03214v3" rel="alternate" type="text/html"/>
+    <link href="https://arxiv.org/pdf/2206.03214v3" rel="related" type="application/pdf" title="pdf"/>
+    <summary>We investigate the number of steps taken by three variants of the Euclidean algorithm on average over Farey fractions. We show asymptotic formulae for these averages restricted to the interval $(0,1/2)$, establishing that they behave differently on $(0,1/2)$ than they do on $(1/2,1)$. These results are tightly linked with the distribution of lengths of certain continued fraction expansions as well as the distribution of the involved partial quotients.
+  As an application, we prove a conjecture of Ito on the distribution of values of Dedekind sums.
+  The main argument is based on earlier work of Zhabitskaya, Ustinov, Bykovskiĭ and others, ultimately dating back to Heilbronn, relating the quantities in question to counting solutions to a certain system of Diophantine inequalities. The above restriction to only half of the Farey fractions introduces additional complications.</summary>
+    <category term="math.NT" scheme="http://arxiv.org/schemas/atom"/>
+    <published>2022-06-07T12:11:25Z</published>
+    <arxiv:comment>28 pages, 4 figures</arxiv:comment>
+    <arxiv:primary_category term="math.NT"/>
+    <arxiv:journal_ref>Math. Ann. 387, 291--320 (2023)</arxiv:journal_ref>
+    <author>
+      <name>Paolo Minelli</name>
+    </author>
+    <author>
+      <name>Athanasios Sourmelidis</name>
+    </author>
+    <author>
+      <name>Marc Technau</name>
+    </author>
+    <arxiv:doi>10.1007/s00208-022-02452-2</arxiv:doi>
+    <link rel="related" href="https://doi.org/10.1007/s00208-022-02452-2" title="doi"/>
+  </entry>
+  <entry>
+    <id>http://arxiv.org/abs/1409.0729v1</id>
+    <title>A rigorous version of R. P. Brent's model for the binary Euclidean algorithm</title>
+    <updated>2014-09-02T14:38:22Z</updated>
+    <link href="https://arxiv.org/abs/1409.0729v1" rel="alternate" type="text/html"/>
+    <link href="https://arxiv.org/pdf/1409.0729v1" rel="related" type="application/pdf" title="pdf"/>
+    <summary>The binary Euclidean algorithm is a modification of the classical Euclidean algorithm for computation of greatest common divisors which avoids ordinary integer division in favour of division by powers of two only. The expectation of the number of steps taken by the binary Euclidean algorithm when applied to pairs of integers of bounded size was first investigated by R. P. Brent in 1976 via a heuristic model of the algorithm as a random dynamical system. Based on numerical investigations of the expectation of the associated Ruelle transfer operator, Brent obtained a conjectural asymptotic expression for the mean number of steps performed by the algorithm when processing pairs of odd integers whose size is bounded by a large integer. In 1998 B. Vallée modified Brent's model via an induction scheme to rigorously prove an asymptotic formula for the average number of steps performed by the algorithm; however, the relationship of this result with Brent's heuristics remains conjectural. In this article we establish previously conjectural properties of Brent's transfer operator, showing directly that it possesses a spectral gap and preserves a unique continuous density. This density is shown to extend holomorphically to the complex right half-plane and to have a logarithmic singularity at zero. By combining these results with methods from classical analytic number theory we prove the correctness of three conjectured formulae for the expected number of steps, resolving several open questions promoted by D. E. Knuth in The Art of Computer Programming.</summary>
+    <category term="math.DS" scheme="http://arxiv.org/schemas/atom"/>
+    <category term="math.NT" scheme="http://arxiv.org/schemas/atom"/>
+    <published>2014-09-02T14:38:22Z</published>
+    <arxiv:primary_category term="math.DS"/>
+    <author>
+      <name>Ian D. Morris</name>
+    </author>
+  </entry>
+  <entry>
+    <id>http://arxiv.org/abs/2301.00441v1</id>
+    <title>On restricted averages of Dedekind sums</title>
+    <updated>2023-01-01T16:52:14Z</updated>
+    <link href="https://arxiv.org/abs/2301.00441v1" rel="alternate" type="text/html"/>
+    <link href="https://arxiv.org/pdf/2301.00441v1" rel="related" type="application/pdf" title="pdf"/>
+    <summary>We investigate the averages of Dedekind sums over rational numbers in the set
+  $$\mathscr{F}_α(Q):=\{\, {v}/{w}\in \mathbb{Q}: 0&lt;w\leq Q\,\}\cap [0, α)$$
+  for fixed $α\leq 1/2$.
+  In previous work, we obtained asymptotics for $α=1/2$, confirming a conjecture of Ito in a quantitative form.
+  In the present article we extend our former results, first to all fixed rational $α$ and then to almost all irrational $α$.
+  As an intermediate step we obtain a result quantifying the bias occurring in the second term of the asymptotic for the average running time of the \textit{by-excess} Euclidean algorithm, which is of independent interest.</summary>
+    <category term="math.NT" scheme="http://arxiv.org/schemas/atom"/>
+    <published>2023-01-01T16:52:14Z</published>
+    <arxiv:comment>21 pages. arXiv admin note: text overlap with arXiv:2206.03214</arxiv:comment>
+    <arxiv:primary_category term="math.NT"/>
+    <author>
+      <name>Paolo Minelli</name>
+    </author>
+    <author>
+      <name>Athanasios Sourmelidis</name>
+    </author>
+    <author>
+      <name>Marc Technau</name>
+    </author>
+    <arxiv:doi>10.1093/imrn/rnad283</arxiv:doi>
+    <link rel="related" href="https://doi.org/10.1093/imrn/rnad283" title="doi"/>
+  </entry>
+  <entry>
+    <id>http://arxiv.org/abs/1702.05594v3</id>
+    <title>Riemannian stochastic variance reduced gradient algorithm with retraction and vector transport</title>
+    <updated>2019-05-31T10:03:25Z</updated>
+    <link href="https://arxiv.org/abs/1702.05594v3" rel="alternate" type="text/html"/>
+    <link href="https://arxiv.org/pdf/1702.05594v3" rel="related" type="application/pdf" title="pdf"/>
+    <summary>In recent years, stochastic variance reduction algorithms have attracted considerable attention for minimizing the average of a large but finite number of loss functions. This paper proposes a novel Riemannian extension of the Euclidean stochastic variance reduced gradient (R-SVRG) algorithm to a manifold search space. The key challenges of averaging, adding, and subtracting multiple gradients are addressed with retraction and vector transport. For the proposed algorithm, we present a global convergence analysis with a decaying step size as well as a local convergence rate analysis with a fixed step size under some natural assumptions. In addition, the proposed algorithm is applied to the computation problem of the Riemannian centroid on the symmetric positive definite (SPD) manifold as well as the principal component analysis and low-rank matrix completion problems on the Grassmann manifold. The results show that the proposed algorithm outperforms the standard Riemannian stochastic gradient descent algorithm in each case.</summary>
+    <category term="cs.LG" scheme="http://arxiv.org/schemas/atom"/>
+    <category term="math.OC" scheme="http://arxiv.org/schemas/atom"/>
+    <category term="stat.ML" scheme="http://arxiv.org/schemas/atom"/>
+    <published>2017-02-18T10:39:23Z</published>
+    <arxiv:comment>Published in SIAM Journal on Optimization. Extended and revised version of arXiv:1605.07367</arxiv:comment>
+    <arxiv:primary_category term="cs.LG"/>
+    <arxiv:journal_ref>SIAM Journal on Optimization 29 (2019) 1444-1472</arxiv:journal_ref>
+    <author>
+      <name>Hiroyuki Sato</name>
+    </author>
+    <author>
+      <name>Hiroyuki Kasai</name>
+    </author>
+    <author>
+      <name>Bamdev Mishra</name>
+    </author>
+    <arxiv:doi>10.1137/17M1116787</arxiv:doi>
+    <link rel="related" href="https://doi.org/10.1137/17M1116787" title="doi"/>
+  </entry>
+  <entry>
+    <id>http://arxiv.org/abs/2412.20471v3</id>
+    <title>On the Convergence of Min-Max Langevin Dynamics and Algorithm</title>
+    <updated>2025-06-28T00:02:09Z</updated>
+    <link href="https://arxiv.org/abs/2412.20471v3" rel="alternate" type="text/html"/>
+    <link href="https://arxiv.org/pdf/2412.20471v3" rel="related" type="application/pdf" title="pdf"/>
+    <summary>We study zero-sum games in the space of probability distributions over the Euclidean space $\mathbb{R}^d$ with entropy regularization, in the setting when the interaction function between the players is smooth and strongly convex-strongly concave. We prove an exponential convergence guarantee for the mean-field min-max Langevin dynamics to compute the equilibrium distribution of the zero-sum game. We also study the finite-particle approximation of the mean-field min-max Langevin dynamics, both in continuous and discrete times. We prove biased convergence guarantees for the continuous-time finite-particle min-max Langevin dynamics to the stationary mean-field equilibrium distribution with an explicit bias term which does not scale with the number of particles. We also prove biased convergence guarantees for the discrete-time finite-particle min-max Langevin algorithm to the stationary mean-field equilibrium distribution with an additional bias term which scales with the step size and the number of particles. This provides an explicit iteration complexity for the average particle along the finite-particle algorithm to approximately compute the equilibrium distribution of the zero-sum game.</summary>
+    <category term="cs.GT" scheme="http://arxiv.org/schemas/atom"/>
+    <category term="cs.LG" scheme="http://arxiv.org/schemas/atom"/>
+    <category term="math.OC" scheme="http://arxiv.org/schemas/atom"/>
+    <category term="stat.ML" scheme="http://arxiv.org/schemas/atom"/>
+    <published>2024-12-29T14:20:23Z</published>
+    <arxiv:comment>v3: Accepted for presentation at the Conference on Learning Theory (COLT) 2025. v2: Revised introduction and presentation of results</arxiv:comment>
+    <arxiv:primary_category term="cs.GT"/>
+    <author>
+      <name>Yang Cai</name>
+    </author>
+    <author>
+      <name>Siddharth Mitra</name>
+    </author>
+    <author>
+      <name>Xiuyuan Wang</name>
+    </author>
+    <author>
+      <name>Andre Wibisono</name>
+    </author>
+  </entry>
+  <entry>
+    <id>http://arxiv.org/abs/2605.13107v1</id>
+    <title>Discrepancy and Fisher information</title>
+    <updated>2026-05-13T07:16:45Z</updated>
+    <link href="https://arxiv.org/abs/2605.13107v1" rel="alternate" type="text/html"/>
+    <link href="https://arxiv.org/pdf/2605.13107v1" rel="related" type="application/pdf" title="pdf"/>
+    <summary>We give an online algorithm that keeps a symmetric random walk inside a convex body by discarding some of its steps. The expected number of discarded steps is controlled by a Fisher-information-type quantity associated with the body. For the cube, this gives a dimension-free bound: a walk with unit Euclidean steps can be kept bounded in all coordinates while discarding only a small constant fraction of the steps on average.</summary>
+    <category term="math.PR" scheme="http://arxiv.org/schemas/atom"/>
+    <published>2026-05-13T07:16:45Z</published>
+    <arxiv:primary_category term="math.PR"/>
+    <author>
+      <name>Gleb Smirnov</name>
+    </author>
+    <author>
+      <name>Roman Vershynin</name>
+    </author>
+  </entry>
+  <entry>
+    <id>http://arxiv.org/abs/1605.07367v3</id>
+    <title>Riemannian stochastic variance reduced gradient on Grassmann manifold</title>
+    <updated>2017-04-09T06:17:52Z</updated>
+    <link href="https://arxiv.org/abs/1605.07367v3" rel="alternate" type="text/html"/>
+    <link href="https://arxiv.org/pdf/1605.07367v3" rel="related" type="application/pdf" title="pdf"/>
+    <summary>Stochastic variance reduction algorithms have recently become popular for minimizing the average of a large, but finite, number of loss functions. In this paper, we propose a novel Riemannian extension of the Euclidean stochastic variance reduced gradient algorithm (R-SVRG) to a compact manifold search space. To this end, we show the developments on the Grassmann manifold. The key challenges of averaging, addition, and subtraction of multiple gradients are addressed with notions like logarithm mapping and parallel translation of vectors on the Grassmann manifold. We present a global convergence analysis of the proposed algorithm with decay step-sizes and a local convergence rate analysis under fixed step-size with some natural assumptions. The proposed algorithm is applied on a number of problems on the Grassmann manifold like principal components analysis, low-rank matrix completion, and the Karcher mean computation. In all these cases, the proposed algorithm outperforms the standard Riemannian stochastic gradient descent algorithm.</summary>
+    <category term="cs.LG" scheme="http://arxiv.org/schemas/atom"/>
+    <category term="math.NA" scheme="http://arxiv.org/schemas/atom"/>
+    <category term="math.OC" scheme="http://arxiv.org/schemas/atom"/>
+    <category term="stat.ML" scheme="http://arxiv.org/schemas/atom"/>
+    <published>2016-05-24T10:36:32Z</published>
+    <arxiv:primary_category term="cs.LG"/>
+    <author>
+      <name>Hiroyuki Kasai</name>
+    </author>
+    <author>
+      <name>Hiroyuki Sato</name>
+    </author>
+    <author>
+      <name>Bamdev Mishra</name>
+    </author>
+  </entry>
+  <entry>
+    <id>http://arxiv.org/abs/1507.01471v2</id>
+    <title>The fine structure of the entanglement entropy in the classical XY model</title>
+    <updated>2015-07-13T03:11:18Z</updated>
+    <link href="https://arxiv.org/abs/1507.01471v2" rel="alternate" type="text/html"/>
+    <link href="https://arxiv.org/pdf/1507.01471v2" rel="related" type="application/pdf" title="pdf"/>
+    <summary>We compare two calculations of the particle density in the superfluid phase of the classical XY model with a chemical potential $μ$ in 1+1 dimensions.The first relies on exact blocking formulas from the Tensor Renormalization Group (TRG) formulation of the transfer matrix. The second is a worm algorithm. We show that the particle number distributions obtained with the two methods agree well. We use the TRG method to calculate the thermal entropy and the entanglement entropy. We describe the particle density, the two entropies and the topology of the world lines as we increase $μ$ to go across the superfluid phase between the first two Mott insulating phases. For a sufficiently large temporal size, this process reveals an interesting fine structure: the average particle number and the winding number of most of the world lines in the Euclidean time direction increase by one unit at a time. At each step, the thermal entropy develops a peak and the entanglement entropy increases until we reach half-filling and then decreases in a way that approximately mirror the ascent. This suggests an approximate fermionic picture.</summary>
+    <category term="cond-mat.stat-mech" scheme="http://arxiv.org/schemas/atom"/>
+    <category term="hep-lat" scheme="http://arxiv.org/schemas/atom"/>
+    <category term="quant-ph" scheme="http://arxiv.org/schemas/atom"/>
+    <published>2015-07-06T14:12:59Z</published>
+    <arxiv:comment>12 pages, 12 figures</arxiv:comment>
+    <arxiv:primary_category term="cond-mat.stat-mech"/>
+    <arxiv:journal_ref>Phys. Rev. E 93, 012138 (2016)</arxiv:journal_ref>
+    <author>
+      <name>Li-Ping Yang</name>
+    </author>
+    <author>
+      <name>Yuzhi Liu</name>
+    </author>
+    <author>
+      <name>Haiyuan Zou</name>
+    </author>
+    <author>
+      <name>Z. Y. Xie</name>
+    </author>
+    <author>
+      <name>Y. Meurice</name>
+    </author>
+    <arxiv:doi>10.1103/PhysRevE.93.012138</arxiv:doi>
+    <link rel="related" href="https://doi.org/10.1103/PhysRevE.93.012138" title="doi"/>
+  </entry>
+</feed>

@@ -51,7 +51,10 @@ def rerender(ws: Path) -> None:
 
 
 def detect(ws: Path, level: int = 2) -> list[str]:
-    """All validator errors and warnings for the workspace (markdown, HTML and HTML freshness)."""
+    """All validator errors and blocking warnings for the workspace (markdown, HTML and HTML freshness).
+
+    Recorded acceptances (``[accepted] …`` notices) are not detection signals: they never fail ``--strict``.
+    """
     report = ws / "report.md"
     errors, warnings = validate_report.validate_report_full(
         report.read_text(encoding="utf-8"), level=level, report_dir=ws
@@ -61,7 +64,7 @@ def detect(ws: Path, level: int = 2) -> list[str]:
         h_err, h_warn = validate_report.validate_html_full(html)
         errors += h_err
         warnings += h_warn + validate_report.check_html_freshness(html, report)
-    return errors + warnings
+    return errors + validate_report._blocking(warnings)
 
 
 def _edit(ws: Path, rel: str, old: str, new: str) -> None:

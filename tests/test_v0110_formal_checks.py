@@ -35,7 +35,7 @@ class TestV0110FormalChecks(unittest.TestCase):
                 (ws / "report.md").read_text(encoding="utf-8"), level=2, report_dir=ws
             )
             self.assertEqual(errs, [], errs)
-            self.assertEqual(warns, [], warns)
+            self.assertEqual([w for w in warns if not w.startswith(validate_report.NOTICE_PREFIX)], [], warns)
         finally:
             tmp.cleanup()
 
@@ -278,7 +278,8 @@ class TestV0110FormalChecks(unittest.TestCase):
                 "    sys.stderr.write('STALE_OLEAN_NOT_CLEARED\\n')\n"
                 "    sys.exit(2)\n"
                 "if 'env' in sys.argv:\n"
-                "    print(\"'Solution.main_claim' depends on axioms: [propext]\")\n"
+                "    print('HEURISMA_THM_AXIOMS Solution.main_claim propext')\n"
+                "    print('HEURISMA_REPLAY_OK')\n"
                 "sys.exit(0)\n",
                 encoding="utf-8",
             )

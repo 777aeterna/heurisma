@@ -61,6 +61,7 @@ skills/heurisma/
     ├── local_data.py                  # Inventory, preview, per-column CSV/XLSX/JSON reader, register, import, intake, prereg, run-start
     ├── fetch_lib.py                   # Retry/backoff HTTP fetcher with checksums, size caps, download_log, offline guard, URL redaction & private-host/redirect guard
     ├── svg_charts.py                  # Zero-dependency SVG chart engine & charts.json schema validator
+    ├── qa_checks.py                   # Deterministic Stage 6 QA checks 1-8 as one command (JSON output)
     ├── render_report.py               # Working-paper HTML/SVG renderer with URL allowlist, {{num:}} & freshness hash
     └── validate_report.py             # Epistemic & structural linter: orchestrator + CLI (--strict, --json, --reproduce, --diff, --gate-hash)
 ```

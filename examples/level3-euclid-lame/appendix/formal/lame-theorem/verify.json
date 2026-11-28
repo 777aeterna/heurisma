@@ -1,0 +1,57 @@
+{
+ "slug": "lame-theorem",
+ "theorem_name": "fib_euclid_steps",
+ "theorems": [
+  {
+   "name": "fib_euclid_steps",
+   "challenge_name": "Challenge.fib_euclid_steps",
+   "qualified_name": "Solution.fib_euclid_steps",
+   "kind": "theorem",
+   "axioms": [
+    "propext",
+    "Quot.sound"
+   ],
+   "paired": true,
+   "signature_sha256": "56186bdb46d0b87846513e9a7b920f936868a8878b8b865e351daab6951b1c2e"
+  },
+  {
+   "name": "lame_lower_bound",
+   "challenge_name": "Challenge.lame_lower_bound",
+   "qualified_name": "Solution.lame_lower_bound",
+   "kind": "theorem",
+   "axioms": [
+    "propext",
+    "Quot.sound",
+    "Classical.choice"
+   ],
+   "paired": true,
+   "signature_sha256": "ffba1bd02d6c9b5a8ea5d39adc299c82f97f053ce057f11ed782501792190ddd"
+  }
+ ],
+ "challenge_sha256": "c28782e6269396335f02ede42e3bc0cecdaf23437d9e9c9848dcd6c22da3e70d",
+ "solution_sha256": "353e6d158349092dcd06d98d59c27af1b73de2f951f5eac73f69b76a8ae3d177",
+ "toolchain": "leanprover/lean4:v4.16.0",
+ "lean_version": "Lean (version 4.16.0, x86_64-unknown-linux-gnu, commit 128a1e6b0a82, Release)",
+ "verification_mode": "kernel-defeq",
+ "status": "kernel-verified",
+ "sorries": 0,
+ "challenge_sorries": 2,
+ "axioms": [
+  "propext",
+  "Quot.sound",
+  "Classical.choice"
+ ],
+ "statement_paired": true,
+ "signature_warnings": [],
+ "hazards": {
+  "solution_hazards": [],
+  "challenge_hazards": [],
+  "aux_hazards": [],
+  "lakefile_hazards": [],
+  "vacuous_or_trivial": [],
+  "trivial_proof_warnings": []
+ },
+ "verified_utc": "2026-11-28T14:38:48Z",
+ "challenge_sorry_decls": 2,
+ "unproved_challenge_decls": []
+}

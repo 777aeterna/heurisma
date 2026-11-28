@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -86,6 +87,34 @@ def _match_registry_row(
         if url and sol_f and (url == sol_f or url.endswith("/" + sol_f) or sol_f.endswith("/" + url)):
             return r
     return None
+
+
+def verify_pairing_errors(vdata: dict[str, Any], slug: str) -> list[str]:
+    """verify.json must name each proved Challenge declaration once and leave none unproved (D1/D2/D3)."""
+    errs: list[str] = []
+    prefix = f"appendix/formal/{slug}/verify.json"
+    theorems = vdata.get("theorems")
+    entries = [t for t in theorems if isinstance(t, dict)] if isinstance(theorems, list) else []
+    seen: set[str] = set()
+    for entry in entries:
+        qual = str(entry.get("qualified_name") or "").strip()
+        if not qual:
+            continue
+        if qual in seen:
+            errs.append(f"{prefix}: duplicate qualified_name {qual!r}; every theorem entry must be unique.")
+        seen.add(qual)
+    unproved = vdata.get("unproved_challenge_decls")
+    if isinstance(unproved, list) and unproved:
+        names = ", ".join(str(n) for n in unproved)
+        errs.append(f"{prefix}: unproved Challenge declaration(s) {names}; prove them in Solution.lean or remove them.")
+    sorry_decls = vdata.get("challenge_sorry_decls")
+    paired = sum(1 for e in entries if e.get("paired") is True)
+    if isinstance(sorry_decls, int) and not isinstance(sorry_decls, bool) and sorry_decls > paired:
+        errs.append(
+            f"{prefix}: {sorry_decls} Challenge declaration(s) are stated with sorry but only {paired} are paired "
+            f"with a proof: unproved Challenge declaration left in Challenge.lean."
+        )
+    return errs
 
 
 def _audit_formal_project_row(
@@ -181,6 +210,11 @@ def _audit_formal_project_row(
             f"in appendix/{FORMAL_PROOFS_CSV} (missing, malformed, or file changed after verification)."
         )
 
+    ch_src = ch_path.read_text(encoding="utf-8", errors="replace")
+    sol_src = sol_path.read_text(encoding="utf-8", errors="replace")
+    ch_clean = formal_math.strip_lean_comments_and_strings(ch_src)
+    sol_clean = formal_math.strip_lean_comments_and_strings(sol_src)
+
     if not verify_path.is_file():
         errors.append(
             f"appendix/formal/{slug}/verify.json: missing verification certificate for proof '{pid}'."
@@ -229,10 +263,43 @@ def _audit_formal_project_row(
                         errors.append(
                             f"appendix/formal/{slug}/verify.json: records non-standard axiom(s) {', '.join(v_bad)}."
                         )
+            errors.extend(verify_pairing_errors(vdata, slug))
+            v_theorems = vdata.get("theorems")
+            if isinstance(v_theorems, list):
+                ch_sigs: dict[str, str] | None = None
+                for t_entry in v_theorems:
+                    if not isinstance(t_entry, dict):
+                        continue
+                    if status in _VERIFIED_STATUSES:
+                        t_ax = t_entry.get("axioms")
+                        if isinstance(t_ax, list):
+                            t_bad = [str(a) for a in t_ax if str(a) not in STANDARD_LEAN_AXIOMS]
+                            if t_bad:
+                                t_name = str(t_entry.get("name") or "?")
+                                errors.append(
+                                    f"appendix/formal/{slug}/verify.json: theorem '{t_name}' records non-standard axiom(s) {', '.join(t_bad)}."
+                                )
+                    if "signature_sha256" in t_entry:
+                        if ch_sigs is None:
+                            ch_sigs = formal_math.extract_theorem_signatures(ch_clean)
+                            ch_sigs.update(formal_math._qualified_signatures(ch_clean))
+                        t_name = str(t_entry.get("challenge_name") or t_entry.get("name") or "").strip()
+                        decl_sig_sha = str(t_entry.get("signature_sha256") or "").strip().lower()
+                        if t_name not in ch_sigs:
+                            errors.append(
+                                f"appendix/formal/{slug}/verify.json: theorem '{t_name}' declares signature_sha256 but is missing from Challenge.lean."
+                            )
+                        else:
+                            expected_sig_sha = hashlib.sha256(
+                                formal_math._normalize_sig_for_hash(ch_sigs[t_name]).encode("utf-8")
+                            ).hexdigest()
+                            if not _SHA256_RE.fullmatch(decl_sig_sha) or decl_sig_sha != expected_sig_sha:
+                                errors.append(
+                                    f"appendix/formal/{slug}/verify.json: theorem '{t_name}' signature_sha256 mismatch "
+                                    f"({decl_sig_sha[:12]} != {expected_sig_sha[:12]})."
+                                )
 
-    ch_src = ch_path.read_text(encoding="utf-8", errors="replace")
-    sol_src = sol_path.read_text(encoding="utf-8", errors="replace")
-    hazards = formal_math.scan_lean_hazards(ch_src, sol_src)
+    hazards = formal_math.scan_project_hazards(proj)
     if hazards["solution_hazards"]:
         errors.append(
             f"appendix/formal/{slug}/Solution.lean: contains forbidden Lean escape hazard(s): "
@@ -243,6 +310,16 @@ def _audit_formal_project_row(
             f"appendix/formal/{slug}/Challenge.lean: contains forbidden Lean escape hazard(s): "
             f"{', '.join(hazards['challenge_hazards'])}."
         )
+    if hazards.get("aux_hazards"):
+        errors.append(
+            f"appendix/formal/{slug}/: auxiliary Lean file(s) contain forbidden escape hazard(s): "
+            f"{', '.join(hazards['aux_hazards'])}."
+        )
+    if hazards.get("lakefile_hazards"):
+        errors.append(
+            f"appendix/formal/{slug}/: lakefile contains forbidden Lean build/option hazard(s): "
+            f"{', '.join(hazards['lakefile_hazards'])}."
+        )
     if hazards["vacuous_or_trivial"]:
         errors.append(
             f"appendix/formal/{slug}/Challenge.lean: contains vacuous or trivial theorem statement "
@@ -250,14 +327,12 @@ def _audit_formal_project_row(
         )
     if hazards.get("trivial_proof_warnings"):
         warnings.append(
-            f"appendix/formal/{slug}/Solution.lean: proof exhibits triviality or unused-hypothesis signal(s) "
+            f"appendix/formal/{slug}/Solution.lean: proof exhibits triviality signal(s) "
             f"({', '.join(hazards['trivial_proof_warnings'])}); verify that Challenge.lean formalizes a non-trivial "
-            f"domain theorem rather than an algebraic substitution with unused hypotheses."
+            f"domain theorem rather than a trivial algebraic substitution."
         )
 
-    ch_clean = formal_math.strip_lean_comments_and_strings(ch_src)
-    sol_clean = formal_math.strip_lean_comments_and_strings(sol_src)
-    paired_ok, pair_errs, sig_warns, pairs = formal_math.resolve_theorem_pairs(ch_clean, sol_clean)
+    paired_ok, pair_errs, sig_warns, _pairs = formal_math.resolve_theorem_pairs(ch_clean, sol_clean)
     if not hazards["challenge_theorems"]:
         errors.append(
             f"appendix/formal/{slug}/Challenge.lean: declares no theorem or lemma to verify."

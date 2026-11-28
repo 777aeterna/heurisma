@@ -1,0 +1,511 @@
+{
+ "target": "mean_all_pairs",
+ "predictors": [
+  "N"
+ ],
+ "units": null,
+ "source_ids": [
+  "D2"
+ ],
+ "likelihood_scale": "additive_gaussian_y",
+ "n_candidates_evaluated": 13,
+ "sort_by": "N",
+ "holdout_mode": "tail",
+ "train_count": 27,
+ "holdout_count": 9,
+ "null_train_bic": 51.61013313715162,
+ "null_val_rmse": 3.0454034607188296,
+ "null_holdout_rmse": 5.870224515516414,
+ "beats_null": true,
+ "windowed_drift": {
+  "predictor": "N",
+  "family": "log_affine",
+  "first_half_slope": 0.7736284642126562,
+  "second_half_slope": 0.8406103537180217,
+  "relative_drift_pct": 8.658146979317124
+ },
+ "windowed_drift_log": {
+  "predictor": "N",
+  "family": "log_affine",
+  "first_half_slope": 0.7736284642126562,
+  "second_half_slope": 0.8406103537180217,
+  "relative_drift_pct": 8.658146979317124
+ },
+ "second_best_family": "power_affine",
+ "delta_bic_vs_second": 46.11807824895678,
+ "monotone_tail_baseline_note": "Note: beats_null against a constant mean is a weak baseline on a monotone tail; compare runner-up power_affine (delta_bic=46.12).",
+ "warnings": [
+  "Winning log_affine slope drifts by +8.7% between first half (0.7736) and second half (0.8406) of training data; asymptotic constant may not have converged.",
+  "Note: beats_null against a constant mean is a weak baseline on a monotone tail; compare runner-up power_affine (delta_bic=46.12)."
+ ],
+ "candidates": [
+  {
+   "family": "log_affine",
+   "expr": "mean_all_pairs = -0.198116 + 0.817826 * ln(N)",
+   "exponents": {},
+   "parameters": {
+    "c0": -0.1981160319921509,
+    "c1": 0.8178258968983853
+   },
+   "complexity_k": 2,
+   "dimensionally_consistent": null,
+   "train_bic": -145.88558137886238,
+   "val_rmse": 0.10720600015242394,
+   "holdout_valid": true,
+   "holdout_rmse": 0.11986799170809204,
+   "holdout_r2": 0.981754955342602,
+   "holdout_r2_clipped": false,
+   "holdout_r2_raw": 0.981754955342602,
+   "id": "C_LAW_1"
+  },
+  {
+   "family": "power_affine",
+   "expr": "mean_all_pairs = -10.6073 + 11.2419 * N^(0.05003)",
+   "exponents": {
+    "N": "0.050028"
+   },
+   "parameters": {
+    "c0": -10.607253669948452,
+    "c1": 11.241892390548847,
+    "p": 0.050028003358207264
+   },
+   "complexity_k": 3,
+   "dimensionally_consistent": null,
+   "train_bic": -104.98355104420584,
+   "val_rmse": 0.23334036571200467,
+   "holdout_valid": true,
+   "holdout_rmse": 0.8528581021107146,
+   "holdout_r2": 0.07638275816822315,
+   "holdout_r2_clipped": false,
+   "holdout_r2_raw": 0.07638275816822315,
+   "id": "C_LAW_2",
+   "boundary_exponent": true
+  },
+  {
+   "family": "power_law_rational",
+   "expr": "mean_all_pairs = 1.47304 * N^(1/6)",
+   "exponents": {
+    "N": "1/6"
+   },
+   "parameters": {
+    "c0": 1.473035463078973
+   },
+   "complexity_k": 2,
+   "dimensionally_consistent": null,
+   "train_bic": -20.947921090259108,
+   "val_rmse": 0.952152006368525,
+   "holdout_valid": true,
+   "holdout_rmse": 4.938487439223357,
+   "holdout_r2": -10.0,
+   "holdout_r2_clipped": true,
+   "holdout_r2_raw": -29.968942765880623,
+   "id": "C_LAW_3"
+  },
+  {
+   "family": "iterated_log",
+   "expr": "mean_all_pairs = -3.65831 + 4.99838 * ln(ln(N))",
+   "exponents": {},
+   "parameters": {
+    "c0": -3.6583067200085146,
+    "c1": 4.998380353387746
+   },
+   "complexity_k": 2,
+   "dimensionally_consistent": null,
+   "train_bic": -21.855062991830295,
+   "val_rmse": 1.2074570412566414,
+   "holdout_valid": true,
+   "holdout_rmse": 2.033335616019574,
+   "holdout_r2": -4.249967417950918,
+   "holdout_r2_clipped": false,
+   "holdout_r2_raw": -4.249967417950918,
+   "id": "C_LAW_4"
+  },
+  {
+   "family": "power_law",
+   "expr": "mean_all_pairs = 1.5748 * N^0.159937",
+   "exponents": {
+    "N": "0.159937"
+   },
+   "parameters": {
+    "c0": 1.574804327776388
+   },
+   "complexity_k": 2,
+   "dimensionally_consistent": null,
+   "train_bic": -27.79348346311061,
+   "val_rmse": 1.2589928284048233,
+   "holdout_valid": true,
+   "holdout_rmse": 4.417349237830224,
+   "holdout_r2": -10.0,
+   "holdout_r2_clipped": true,
+   "holdout_r2_raw": -23.77775445062821,
+   "id": "C_LAW_5"
+  },
+  {
+   "family": "rational_ratio",
+   "expr": "mean_all_pairs = (4.06654 + 0.000709725 * N) / (1 + 6.97143e-05 * N)",
+   "exponents": {},
+   "parameters": {
+    "c0": 4.0665422396678546,
+    "c1": 0.0007097246095144414,
+    "c2": 6.971432040326661e-05
+   },
+   "complexity_k": 3,
+   "dimensionally_consistent": null,
+   "train_bic": 7.823583850096373,
+   "val_rmse": 1.4310516526987223,
+   "holdout_valid": true,
+   "holdout_rmse": 1.6921957476761895,
+   "holdout_r2": -2.6361322549788255,
+   "holdout_r2_clipped": false,
+   "holdout_r2_raw": -2.6361322549788255,
+   "id": "C_LAW_6"
+  },
+  {
+   "family": "inverse_log",
+   "expr": "mean_all_pairs = 9.81672 + -23.6234 / ln(N)",
+   "exponents": {},
+   "parameters": {
+    "c0": 9.816724728157137,
+    "c1": -23.623426491874493
+   },
+   "complexity_k": 2,
+   "dimensionally_consistent": null,
+   "train_bic": 12.58316239951595,
+   "val_rmse": 2.7124673076263823,
+   "holdout_valid": true,
+   "holdout_rmse": 3.508525044158087,
+   "holdout_r2": -10.0,
+   "holdout_r2_clipped": true,
+   "holdout_r2_raw": -14.631031354662754,
+   "id": "C_LAW_7"
+  },
+  {
+   "family": "power_law_rational",
+   "expr": "mean_all_pairs = 0.612129 * N^(1/4)",
+   "exponents": {
+    "N": "1/4"
+   },
+   "parameters": {
+    "c0": 0.612129375834723
+   },
+   "complexity_k": 2,
+   "dimensionally_consistent": null,
+   "train_bic": 31.730244742395424,
+   "val_rmse": 2.826306138512823,
+   "holdout_valid": true,
+   "holdout_rmse": 11.963179964482135,
+   "holdout_r2": -10.0,
+   "holdout_r2_clipped": true,
+   "holdout_r2_raw": -180.73214153705305,
+   "id": "C_LAW_8"
+  }
+ ],
+ "all_candidates": [
+  {
+   "family": "log_affine",
+   "expr": "mean_all_pairs = -0.198116 + 0.817826 * ln(N)",
+   "exponents": {},
+   "parameters": {
+    "c0": -0.1981160319921509,
+    "c1": 0.8178258968983853
+   },
+   "complexity_k": 2,
+   "dimensionally_consistent": null,
+   "train_bic": -145.88558137886238,
+   "val_rmse": 0.10720600015242394,
+   "holdout_valid": true,
+   "holdout_rmse": 0.11986799170809204,
+   "holdout_r2": 0.981754955342602,
+   "holdout_r2_clipped": false,
+   "holdout_r2_raw": 0.981754955342602,
+   "id": "C_LAW_1"
+  },
+  {
+   "family": "power_affine",
+   "expr": "mean_all_pairs = -10.6073 + 11.2419 * N^(0.05003)",
+   "exponents": {
+    "N": "0.050028"
+   },
+   "parameters": {
+    "c0": -10.607253669948452,
+    "c1": 11.241892390548847,
+    "p": 0.050028003358207264
+   },
+   "complexity_k": 3,
+   "dimensionally_consistent": null,
+   "train_bic": -104.98355104420584,
+   "val_rmse": 0.23334036571200467,
+   "holdout_valid": true,
+   "holdout_rmse": 0.8528581021107146,
+   "holdout_r2": 0.07638275816822315,
+   "holdout_r2_clipped": false,
+   "holdout_r2_raw": 0.07638275816822315,
+   "id": "C_LAW_2",
+   "boundary_exponent": true
+  },
+  {
+   "family": "power_law_rational",
+   "expr": "mean_all_pairs = 1.47304 * N^(1/6)",
+   "exponents": {
+    "N": "1/6"
+   },
+   "parameters": {
+    "c0": 1.473035463078973
+   },
+   "complexity_k": 2,
+   "dimensionally_consistent": null,
+   "train_bic": -20.947921090259108,
+   "val_rmse": 0.952152006368525,
+   "holdout_valid": true,
+   "holdout_rmse": 4.938487439223357,
+   "holdout_r2": -10.0,
+   "holdout_r2_clipped": true,
+   "holdout_r2_raw": -29.968942765880623,
+   "id": "C_LAW_3"
+  },
+  {
+   "family": "iterated_log",
+   "expr": "mean_all_pairs = -3.65831 + 4.99838 * ln(ln(N))",
+   "exponents": {},
+   "parameters": {
+    "c0": -3.6583067200085146,
+    "c1": 4.998380353387746
+   },
+   "complexity_k": 2,
+   "dimensionally_consistent": null,
+   "train_bic": -21.855062991830295,
+   "val_rmse": 1.2074570412566414,
+   "holdout_valid": true,
+   "holdout_rmse": 2.033335616019574,
+   "holdout_r2": -4.249967417950918,
+   "holdout_r2_clipped": false,
+   "holdout_r2_raw": -4.249967417950918,
+   "id": "C_LAW_4"
+  },
+  {
+   "family": "power_law",
+   "expr": "mean_all_pairs = 1.5748 * N^0.159937",
+   "exponents": {
+    "N": "0.159937"
+   },
+   "parameters": {
+    "c0": 1.574804327776388
+   },
+   "complexity_k": 2,
+   "dimensionally_consistent": null,
+   "train_bic": -27.79348346311061,
+   "val_rmse": 1.2589928284048233,
+   "holdout_valid": true,
+   "holdout_rmse": 4.417349237830224,
+   "holdout_r2": -10.0,
+   "holdout_r2_clipped": true,
+   "holdout_r2_raw": -23.77775445062821,
+   "id": "C_LAW_5"
+  },
+  {
+   "family": "rational_ratio",
+   "expr": "mean_all_pairs = (4.06654 + 0.000709725 * N) / (1 + 6.97143e-05 * N)",
+   "exponents": {},
+   "parameters": {
+    "c0": 4.0665422396678546,
+    "c1": 0.0007097246095144414,
+    "c2": 6.971432040326661e-05
+   },
+   "complexity_k": 3,
+   "dimensionally_consistent": null,
+   "train_bic": 7.823583850096373,
+   "val_rmse": 1.4310516526987223,
+   "holdout_valid": true,
+   "holdout_rmse": 1.6921957476761895,
+   "holdout_r2": -2.6361322549788255,
+   "holdout_r2_clipped": false,
+   "holdout_r2_raw": -2.6361322549788255,
+   "id": "C_LAW_6"
+  },
+  {
+   "family": "inverse_log",
+   "expr": "mean_all_pairs = 9.81672 + -23.6234 / ln(N)",
+   "exponents": {},
+   "parameters": {
+    "c0": 9.816724728157137,
+    "c1": -23.623426491874493
+   },
+   "complexity_k": 2,
+   "dimensionally_consistent": null,
+   "train_bic": 12.58316239951595,
+   "val_rmse": 2.7124673076263823,
+   "holdout_valid": true,
+   "holdout_rmse": 3.508525044158087,
+   "holdout_r2": -10.0,
+   "holdout_r2_clipped": true,
+   "holdout_r2_raw": -14.631031354662754,
+   "id": "C_LAW_7"
+  },
+  {
+   "family": "power_law_rational",
+   "expr": "mean_all_pairs = 0.612129 * N^(1/4)",
+   "exponents": {
+    "N": "1/4"
+   },
+   "parameters": {
+    "c0": 0.612129375834723
+   },
+   "complexity_k": 2,
+   "dimensionally_consistent": null,
+   "train_bic": 31.730244742395424,
+   "val_rmse": 2.826306138512823,
+   "holdout_valid": true,
+   "holdout_rmse": 11.963179964482135,
+   "holdout_r2": -10.0,
+   "holdout_r2_clipped": true,
+   "holdout_r2_raw": -180.73214153705305,
+   "id": "C_LAW_8"
+  },
+  {
+   "family": "null_constant",
+   "expr": "mean_all_pairs = 5.77137",
+   "exponents": {},
+   "parameters": {
+    "c0": 5.771369547037038
+   },
+   "complexity_k": 1,
+   "dimensionally_consistent": null,
+   "train_bic": 51.61013313715162,
+   "val_rmse": 3.0454034607188296,
+   "holdout_valid": true,
+   "holdout_rmse": 5.870224515516414,
+   "holdout_r2": -10.0,
+   "holdout_r2_clipped": true,
+   "holdout_r2_raw": -42.757035982386554,
+   "id": "C_LAW_9"
+  },
+  {
+   "family": "shifted_power",
+   "expr": "mean_all_pairs = 7.38218 + -24.1663 * N^-(1/2)",
+   "exponents": {
+    "N": "-1/2"
+   },
+   "parameters": {
+    "c0": 7.38218144940548,
+    "c1": -24.16628675179075
+   },
+   "complexity_k": 3,
+   "dimensionally_consistent": null,
+   "train_bic": 23.67829496854266,
+   "val_rmse": 3.4902578039463727,
+   "holdout_valid": true,
+   "holdout_rmse": 4.304362106535549,
+   "holdout_r2": -10.0,
+   "holdout_r2_clipped": true,
+   "holdout_r2_raw": -22.526432209880774,
+   "id": "C_LAW_10"
+  },
+  {
+   "family": "shifted_power",
+   "expr": "mean_all_pairs = 6.58063 + -69.4079 * N^-1",
+   "exponents": {
+    "N": "-1"
+   },
+   "parameters": {
+    "c0": 6.580627604017952,
+    "c1": -69.40794319103057
+   },
+   "complexity_k": 3,
+   "dimensionally_consistent": null,
+   "train_bic": 40.333106269839675,
+   "val_rmse": 9.50600987576864,
+   "holdout_valid": true,
+   "holdout_rmse": 5.071804009686122,
+   "holdout_r2": -10.0,
+   "holdout_r2_clipped": true,
+   "holdout_r2_raw": -31.66355105946746,
+   "id": "C_LAW_11"
+  },
+  {
+   "family": "linear",
+   "expr": "mean_all_pairs = 4.89732 + 3.51077e-05 * N",
+   "exponents": {
+    "N": "1"
+   },
+   "parameters": {
+    "c0": 4.897318347548257,
+    "c1": 3.510767981698054e-05
+   },
+   "complexity_k": 2,
+   "dimensionally_consistent": null,
+   "train_bic": 36.170642393393706,
+   "val_rmse": 12.832869748204702,
+   "holdout_valid": true,
+   "holdout_rmse": 134.5228129668013,
+   "holdout_r2": -10.0,
+   "holdout_r2_clipped": true,
+   "holdout_r2_raw": -22977.959130255804,
+   "id": "C_LAW_12"
+  },
+  {
+   "family": "shifted_power",
+   "expr": "mean_all_pairs = 6.19501 + -607.717 * N^-2",
+   "exponents": {
+    "N": "-2"
+   },
+   "parameters": {
+    "c0": 6.195005905557936,
+    "c1": -607.7173465715356
+   },
+   "complexity_k": 3,
+   "dimensionally_consistent": null,
+   "train_bic": 48.37889330181687,
+   "val_rmse": 60.549846853455506,
+   "holdout_valid": true,
+   "holdout_rmse": 5.451833082899357,
+   "holdout_r2": -10.0,
+   "holdout_r2_clipped": true,
+   "holdout_r2_raw": -36.741883856956036,
+   "id": "C_LAW_13"
+  },
+  {
+   "family": "exponential",
+   "expr": "mean_all_pairs = 4.51444 * exp(5.82467e-06 * N)",
+   "exponents": {},
+   "parameters": {
+    "c0": 4.514436031910468,
+    "c1": 5.824673859456012e-06
+   },
+   "complexity_k": 2,
+   "dimensionally_consistent": null,
+   "train_bic": 45.301500663166514,
+   "val_rmse": 36281.20902361272,
+   "holdout_valid": true,
+   "holdout_rmse": 2.9765926795945173e+25,
+   "holdout_r2": -10.0,
+   "holdout_r2_clipped": true,
+   "holdout_r2_raw": -1.125064162837712e+51,
+   "id": "C_LAW_14"
+  }
+ ],
+ "pareto_frontier": [
+  {
+   "id": "C_LAW_1",
+   "complexity_k": 2,
+   "val_rmse": 0.10720600015242394,
+   "holdout_rmse": 0.11986799170809204,
+   "expr": "mean_all_pairs = -0.198116 + 0.817826 * ln(N)"
+  }
+ ],
+ "falsifier_point": {
+  "N": 100000000.0
+ },
+ "falsifier_prediction": "At (N=1e+08) (beyond observed N max 1e+07), candidate C_LAW_1 ('mean_all_pairs = -0.198116 + 0.817826 * ln(N)') must predict mean_all_pairs ≈ 14.8668 with max_abs_error <= 0.3596.",
+ "falsifier_struct": {
+  "at": {
+   "N": 100000000.0
+  },
+  "predicted": 14.86679371890951,
+  "tolerance": 0.3596039751242761,
+  "relative": false
+ },
+ "data_file": "appendix/data/average_case.csv",
+ "data_sha256": "2c9ab64dbfb7f94ff624e9a00877f9f378af2af3376049e19b4ccb69d67240bf",
+ "sealed_utc": "2026-11-28T14:32:53Z",
+ "sha256": "b68ff460774ae08ae866027b57eebff63b73aea0c4176701beec19fb582285b1"
+}

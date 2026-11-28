@@ -1,5 +1,5 @@
 MODE: self-review
-REVIEWED-SHA256: bc8060313f2a6669b93659a285d8b16e7f0d46ce067732c47861626d46d64226
+REVIEWED-SHA256: 9f197c2a688adb0691e8f92fe1d4f78178440d4932976ec0c9a424a04ad81073
 REVIEWED-UTC: 2026-11-21T12:27:08Z
 QUOTE: report.md:6: "- **Calibrated Verdict:** The supplied"
 QUOTE: appendix/output.txt:1: "Integrity: n=12, missing=0"

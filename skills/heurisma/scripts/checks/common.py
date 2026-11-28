@@ -16,6 +16,11 @@ LOW_TIER_SOURCE_RE = re.compile(
     re.IGNORECASE,
 )
 
+# A warning with this prefix records a deliberate, visible acceptance: it is shown but never fails --strict.
+NOTICE_PREFIX = "[accepted] "
+# A check the run could not perform (no Lean toolchain): shown, never failing --strict, never silent.
+NOT_RUN_PREFIX = "[not-run] "
+FORMAL_NOT_REPLAYED = "FORMAL-NOT-REPLAYED"
 FENCED_CODE_RE = re.compile(r"^```.*?^```[ \t]*$", flags=re.MULTILINE | re.DOTALL)
 FIG_MARKER_RE = re.compile(r"\{\{fig:([A-Za-z0-9_-]+)\}\}")
 NUM_MARKER_RE = re.compile(r"\{\{num:([A-Za-z0-9_.-]+)\}\}")
@@ -146,7 +151,20 @@ MIN_TYPED_SUMMARY = 3  # C5: verdict + Section 1 must not retype 3+ output figur
 SUMMARY_NUM_RE = re.compile(r"(?<![\w.@#{:-])(\d+[.,]\d+|\d{2,})(?![\w{])")
 SECTION_REF_RE = re.compile(r"(?:§\s*|\b(?:Secci[oó]n|Section|Sec\.)\s+)\d+(?:\.\d+)*", re.IGNORECASE)
 LIMITATION_FALLBACKS: tuple[str, ...] = ("limitation", "limitación", "limitacion", "none", "ninguno", "n/a")
-HOME_PATH_RE = re.compile(r"/home/[^/\s]+/?|/Users/[^/\s]+/?|[A-Za-z]:\\Users\\", re.IGNORECASE)
+HOME_PATH_RE = re.compile(r"[A-Za-z]:/Users/[^/\s]+/?|/home/[^/\s]+/?|/Users/[^/\s]+/?|[A-Za-z]:\\Users\\", re.IGNORECASE)
+_HOME_PREFIX_RE = re.compile(
+    r"[A-Za-z]:/Users/[^/\s\"']+|(?:/home|/Users)/[^/\s\"']+|[A-Za-z]:\\Users\\[^\\\s\"']+", re.IGNORECASE
+)
+
+
+def redact_home(text: str) -> str:
+    """Replace the running user's home directory, and any home-directory prefix, with ``~``."""
+    home = str(Path.home())
+    if len(home) > 1:
+        text = text.replace(home, "~")
+    return _HOME_PREFIX_RE.sub("~", text)
+
+
 GATE_MIN_CHARS = 400
 SELECTION_LABEL_RE = re.compile(
     r"Selection bias: user-curated corpus|Sesgo de selecci[oó]n: corpus elegido por el usuario", re.IGNORECASE

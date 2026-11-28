@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
+import io
 import csv
 import json
 import re
@@ -30,10 +32,15 @@ from contracts import (  # noqa: E402
     WEB_SUMMARY_LABELS as WEB_SUMMARY_LABELS,
     WITHHELD_MANIFEST as WITHHELD_MANIFEST,
     __version__ as __version__,
+    read_withheld as read_withheld,
 )
 
 # Rule families live in checks/; they are re-exported here so validate_report stays the single public API.
 from checks.common import (  # noqa: E402
+    FORMAL_NOT_REPLAYED as FORMAL_NOT_REPLAYED,
+    NOT_RUN_PREFIX as NOT_RUN_PREFIX,
+    NOTICE_PREFIX as NOTICE_PREFIX,
+    redact_home as redact_home,
     LOW_TIER_SOURCE_RE as LOW_TIER_SOURCE_RE,
     FENCED_CODE_RE as FENCED_CODE_RE,
     FIG_MARKER_RE as FIG_MARKER_RE,
@@ -92,18 +99,28 @@ from checks.gates import (  # noqa: E402
     GATE_HASH_FILES as GATE_HASH_FILES,
     GATE_HEADER_FIELDS as GATE_HEADER_FIELDS,
     GATE_MIN_QUOTES as GATE_MIN_QUOTES,
+    QA_FAIL_REASON_CODES as QA_FAIL_REASON_CODES,
     _QUOTE_RE as _QUOTE_RE,
     _SELF_REVIEW_DECLARED_RE as _SELF_REVIEW_DECLARED_RE,
     _gate_files as _gate_files,
     gate_hash as gate_hash,
+    disposition_entries as disposition_entries,
     disposition_rows as disposition_rows,
+    qa_gate_consistency_errors as qa_gate_consistency_errors,
+    reviewer_item_numbers as reviewer_item_numbers,
     reviewer_items as reviewer_items,
+    sv_gate_consistency_errors as sv_gate_consistency_errors,
+    _sv_target_justified as _sv_target_justified,
+    executable_anchor as executable_anchor,
+    qa_disclosure_errors as qa_disclosure_errors,
+    sv_unjustified_targets as sv_unjustified_targets,
     _POST_REVIEW_RE as _POST_REVIEW_RE,
     _analysis_anchor as _analysis_anchor,
     _formal_anchor as _formal_anchor,
     _check_analysis_anchor as _check_analysis_anchor,
     _check_formal_anchor as _check_formal_anchor,
     _check_gate_binding as _check_gate_binding,
+    check_gate_draft as check_gate_draft,
 )
 from checks.numeric import (  # noqa: E402
     _TABLE_SKIP_RE as _TABLE_SKIP_RE,
@@ -602,25 +619,40 @@ def validate_report_full(
                 errors.extend(formal_err)
                 warnings.extend(formal_warn)
 
-            # P0-1: hashes logged by fetch_data.py are recomputed as well
+            # P0-1 & R3: hashes logged by fetch_data.py are recomputed; missing logged files are flagged
             dl_csv = appendix_dir / "download_log.csv"
             if dl_csv.is_file():
                 try:
                     with dl_csv.open(encoding="utf-8-sig", errors="replace", newline="") as fh:
                         dl_rows = list(csv.DictReader(fh))
-                except (OSError, UnicodeDecodeError):
+                except (OSError, csv.Error, UnicodeDecodeError):
                     dl_rows = []
+                latest_dl: dict[str, str] = {}
                 for dl in dl_rows:
                     fname = (dl.get("file") or "").strip()
                     declared_dl = SHA_HEX_RE.search((dl.get("sha256") or "").strip())
-                    target = appendix_dir / "data" / fname
-                    if fname and declared_dl and target.is_file():
+                    if fname and declared_dl:
+                        norm_fname = fname.replace("\\", "/")
+                        latest_dl[norm_fname] = declared_dl.group(0).lower()
+                withheld = read_withheld(appendix_dir)
+                for norm_fname, declared_sha in latest_dl.items():
+                    target = appendix_dir / "data" / norm_fname
+                    if target.is_file():
                         actual = _file_sha256(target)
-                        if not actual.startswith(declared_dl.group(0).lower()):
+                        if not actual.startswith(declared_sha):
                             errors.append(
-                                f"appendix/download_log.csv: '{fname}' changed since it was logged: "
-                                f"SHA-256 {actual[:12]} != declared {declared_dl.group(0).lower()[:12]}."
+                                f"appendix/download_log.csv: '{norm_fname}' changed since it was logged: "
+                                f"SHA-256 {actual[:12]} != declared {declared_sha[:12]}."
                             )
+                    elif (
+                        not norm_fname.startswith("papers/raw/")
+                        and withheld.get(f"data/{norm_fname}") != declared_sha
+                    ):
+                        warnings.append(
+                            f"appendix/download_log.csv: '{norm_fname}' was logged as downloaded "
+                            f"(SHA-256 {declared_sha[:12]}) but the file is missing from appendix/data/ "
+                            f"(re-fetch it or declare withheld publisher PDFs in appendix/data/papers/EXCLUDED.csv)."
+                        )
 
             # V5b (P1-2): every file in appendix/data/ must be registered by exact relative path or declared hash
             data_dir = appendix_dir / "data"
@@ -695,7 +727,7 @@ def validate_report_full(
             rv_path = gates_dir / "reviewer.md"
             if rv_path.is_file():  # a reviewer gate that exists is bound to analysis.py and Challenge.lean at any level
                 rv_text = rv_path.read_text(encoding="utf-8", errors="replace")
-                _check_analysis_anchor(rv_text, report_dir, clean_text, section_positions, gate_sink)
+                _check_analysis_anchor(rv_text, report_dir, clean_text, section_positions, gate_sink, warnings)
                 _check_formal_anchor(rv_text, report_dir, clean_text, section_positions, gate_sink)
             for gate in GATE_FILES:
                 if gate == "reviewer" and level != 3:  # Reviewer #2 is dispatched at Level 3 only
@@ -721,27 +753,42 @@ def validate_report_full(
                     )
                 _check_gate_binding(gate, gtext, report_dir, clean_text, section_positions, gate_sink, warnings, errors=errors)
                 sec7_text = _extract_section_slice(clean_text, section_positions, "Limitations & Open Questions")
-                if gate == "qa" and not re.search(r"^QA:\s*PASS\b", gtext, re.MULTILINE):
-                    # Each `<#> FAIL` check line must be named in Section 7; a FAIL with no extractable check number is an error.
-                    qa_failed = [
-                        m.group(1)
-                        for m in re.finditer(r"^\s*(\d+)[.)]?\s+FAIL\b", gtext, re.MULTILINE)
-                    ]
-                    all_qa_failed_named = bool(qa_failed) and all(
-                        re.search(rf"(?<!\d){re.escape(n)}(?!\d)", sec7_text) for n in qa_failed
-                    )
-                    if not ("gates/qa.md" in sec7_text and all_qa_failed_named):
-                        gate_sink.append(
-                            "appendix/gates/qa.md has no 'QA: PASS' line; fix the failed checks, or name each accepted "
-                            "FAIL check number with its justification in the report (cite appendix/gates/qa.md in Section 7)."
-                        )
+                if gate == "qa":
+                    consistency_errs = qa_gate_consistency_errors(gtext)
+                    gate_sink.extend(consistency_errs)
+                    has_qa_pass = bool(re.search(r"^\s*QA:\s*PASS\b", gtext, re.MULTILINE | re.IGNORECASE))
+                    if has_qa_pass and not consistency_errs:
+                        if "qa-disclosure" in sec7_text:
+                            gate_sink.append(
+                                "Section 7 has a qa-disclosure block although appendix/gates/qa.md says QA: PASS; remove it."
+                            )
+                    else:
+                        # Failed checks are accepted only through the Section 7 qa-disclosure block, which the QA
+                        # hash ignores, so accepting them does not make the gate stale.
+                        qa_failed = {
+                            m.group(1)
+                            for m in re.finditer(r"^\s*(\d+)[.)]?\s+FAIL\b", gtext, re.MULTILINE | re.IGNORECASE)
+                        }
+                        problems = qa_disclosure_errors(sec7_text, qa_failed)
+                        if problems:
+                            gate_sink.append(
+                                "appendix/gates/qa.md has no 'QA: PASS' line; fix the failed checks and re-run QA, or "
+                                "accept them in a Section 7 <!-- qa-disclosure --> block: " + " ".join(problems)
+                            )
+                        elif not consistency_errs:
+                            warnings.append(
+                                NOTICE_PREFIX + f"QA accepted with {len(qa_failed)} failed checks "
+                                f"({', '.join(sorted(qa_failed))}); see appendix/gates/qa.md and Section 7."
+                            )
+                if gate == "source_verifier":
+                    gate_sink.extend(sv_gate_consistency_errors(gtext))
                 if (
                     gate == "source_verifier"
-                    and re.search(r"^\s*SOURCE-VERIFIER:\s*FAIL\b", gtext, re.MULTILINE)
+                    and re.search(r"^\s*SOURCE-VERIFIER:\s*FAIL\b", gtext, re.MULTILINE | re.IGNORECASE)
                 ):
                     has_sv_cite_in_sec7 = "gates/source_verifier.md" in sec7_text
                     # Each problem line `<check #> · <target_id> · ...` (with or without its own list number) must have
-                    # its target_id named in Section 7; a FAIL with no extractable problem line is an error.
+                    # its target_id named with substantive justification in Section 7.
                     sv_targets = [
                         m.group(2).strip()
                         for m in re.finditer(
@@ -749,18 +796,18 @@ def validate_report_full(
                         )
                         if m.group(2).strip()
                     ]
-                    all_sv_targets_named = bool(sv_targets) and all(
-                        any(
-                            tok in sec7_text
-                            for tok in re.findall(r"[A-Za-z0-9_-]+", tgt)
-                            if len(tok) >= 2
-                        )
-                        for tgt in sv_targets
-                    )
-                    if not (has_sv_cite_in_sec7 and all_sv_targets_named):
+                    unjustified = sv_unjustified_targets(sec7_text, sv_targets)
+                    if not (has_sv_cite_in_sec7 and sv_targets and not unjustified):
+                        pending = f" Missing a line for: {'; '.join(unjustified)}." if unjustified else ""
                         gate_sink.append(
                             "appendix/gates/source_verifier.md ends in SOURCE-VERIFIER: FAIL; fix the problems and re-run the gate, or "
-                            "name each accepted problem with its justification in the report (cite appendix/gates/source_verifier.md in Section 7)."
+                            "cite appendix/gates/source_verifier.md in Section 7 and give each accepted problem its own line naming it, "
+                            f"with a [reason-code] ({', '.join(QA_FAIL_REASON_CODES)}) and a justification.{pending}"
+                        )
+                    else:
+                        warnings.append(
+                            NOTICE_PREFIX + f"source-verifier FAIL accepted for {len(sv_targets)} problem(s) in Section 7; "
+                            f"see appendix/gates/source_verifier.md."
                         )
 
             # C8: gate files are embedded in report.html, so they must not quote home paths or literal markers
@@ -838,19 +885,25 @@ def validate_report_full(
                             f"({stamp} < run start {since}); re-run the rung in this session before relying on the limitation."
                         )
 
-            # V6: Hygiene warnings (__pycache__, .pyc, 0-byte files)
+            # V6: Hygiene warnings (__pycache__, .pyc, .lake, 0-byte files)
             pycache_found = False
+            lake_found = False
             for fp in sorted(appendix_dir.rglob("*"), key=lambda p: p.relative_to(appendix_dir).parts):
                 if "__pycache__" in fp.parts or fp.suffix == ".pyc":
                     pycache_found = True
                     continue
                 if ".lake" in fp.parts:
+                    lake_found = True
                     continue
                 if fp.is_file() and fp.stat().st_size == 0:
                     warnings.append(f"0-byte file detected in appendix: 'appendix/{fp.relative_to(appendix_dir).as_posix()}'.")
             if pycache_found:
                 warnings.append(
                     "Python bytecode artifacts (__pycache__ / .pyc) found in appendix/; run scripts with 'python3 -B'."
+                )
+            if lake_found:
+                warnings.append(
+                    "Lean build cache (.lake/) found in appendix/; remove it or re-run formal_math.py check."
                 )
 
             # P11: Optional verdict-number cross-check against appendix/output.txt
@@ -948,14 +1001,46 @@ def validate_report_full(
             )
         reviewer_gate = report_dir / "appendix" / "gates" / "reviewer.md" if report_dir is not None else None
         if reviewer_gate is not None and reviewer_gate.is_file():
-            n_items = reviewer_items(reviewer_gate.read_text(encoding="utf-8", errors="replace"))
+            rv_text = reviewer_gate.read_text(encoding="utf-8", errors="replace")
+            expected_nums = reviewer_item_numbers(rv_text)
             sec5_text = _extract_section_slice(clean_text, section_positions, "Counter-Evidence & Alternative Explanations")
-            n_rows = disposition_rows(sec5_text)  # count action rows only in Section 5, where the table belongs
-            if n_items and n_rows != n_items:
-                errors.append(
-                    f"Reviewer #2 raised {n_items} item(s) in appendix/gates/reviewer.md but the Disposition Table has "
-                    f"{n_rows} row(s) with an action; give every critique its own row (Fixed / Refuted / Deferred)."
-                )
+            entries = disposition_entries(sec5_text)  # count action rows only in Section 5, where the table belongs
+            if expected_nums:
+                if len(entries) != len(expected_nums):
+                    errors.append(
+                        f"Reviewer #2 raised {len(expected_nums)} item(s) in appendix/gates/reviewer.md but the Disposition Table has "
+                        f"{len(entries)} row(s) with an action; give every critique its own row (Fixed / Refuted / Deferred)."
+                    )
+                if entries:
+                    unnumbered = sum(1 for n, _ in entries if n is None)
+                    got_nums = [n for n, _ in entries if n is not None]
+                    dups = sorted({n for n in got_nums if got_nums.count(n) > 1})
+                    missing_nums = sorted(set(expected_nums) - set(got_nums))
+                    extra_nums = sorted(set(got_nums) - set(expected_nums))
+                    if unnumbered or dups or sorted(got_nums) != sorted(expected_nums):
+                        parts: list[str] = []
+                        if unnumbered:
+                            parts.append(f"unnumbered row(s): {unnumbered}")
+                        if dups:
+                            parts.append(f"duplicate critique(s): {', '.join(str(x) for x in dups)}")
+                        if missing_nums:
+                            parts.append(f"missing critique(s): {', '.join(str(x) for x in missing_nums)}")
+                        if extra_nums:
+                            parts.append(f"unexpected critique(s): {', '.join(str(x) for x in extra_nums)}")
+                        errors.append(
+                            f"Reviewer #2 Disposition Table does not match critique numbers 1-to-1 ({'; '.join(parts)}); "
+                            f"give every critique in appendix/gates/reviewer.md its own numbered row."
+                        )
+                    empty_ev = [
+                        f"#{n}" if n is not None else f"row {idx}"
+                        for idx, (n, ev) in enumerate(entries, start=1)
+                        if sum(ch.isalnum() for ch in ev) < 3
+                    ]
+                    if empty_ev:
+                        errors.append(
+                            f"Reviewer #2 Disposition Table has empty evidence/resolution for critique(s): "
+                            f"{', '.join(empty_ev)}; explain what changed or why each critique was refuted/deferred."
+                        )
 
         has_deferred = bool(
             re.search(
@@ -1114,57 +1199,137 @@ def _reproduce_worker(
     raise SystemExit(code)
 
 
-def reproduce(report_dir: Path, command: str | None = None, timeout: int = 300) -> list[str]:
-    """Re-run appendix/analysis.py in a temporary copy and compare the reproduced and sealed artifacts.
-
-    The command comes from ``appendix/README.md`` (first ``python* … analysis.py`` line) or ``command``.
-    ``appendix/output.txt``, ``appendix/numbers.json`` and ``charts.json`` are deleted from the copy first, so a file
-    the command does not regenerate is reported, never passed. Sealed artifacts (``conjectures.json``,
-    ``preregistration.json``, ``formal_proofs.csv`` and ``formal/*/verify.json``) are compared unchanged so a re-seal
-    on every run is detected. The redirect target must stay inside the temporary copy.
-    NOTE: this executes the report's own analysis.py; use it on reports you trust.
-    """
-    import hashlib
-    import multiprocessing
+def _parse_reproduce_command(
+    cmd: str, *, allow_any_appendix_script: bool
+) -> tuple[str, list[str], str | None] | str:
+    """Parse and statically validate one reproduction step command; return ``(script_rel, args, redirect)`` or error."""
     import shlex
-    import shutil
-    import tempfile
 
-    cmd = command or _readme_analysis_command(report_dir)
-    if not cmd:
-        return ["reproduce: no analysis.py command found in appendix/README.md (pass --reproduce-cmd '…')."]
     try:
         tokens = shlex.split(cmd)
     except ValueError as exc:
-        return [f"reproduce: cannot parse the command ({exc})."]
-    redirect = None
+        return f"reproduce: cannot parse the command ({exc})."
+    redirect: str | None = None
     if ">" in tokens:
+        if tokens.count(">") > 1:
+            return "reproduce: at most one '>' redirect is allowed per command."
         i = tokens.index(">")
-        redirect = tokens[i + 1] if i + 1 < len(tokens) else None
+        after = tokens[i + 1 :]
+        if not after or len(after) > 1:
+            return "reproduce: redirect '>' must be followed by a single relative output path."
+        redirect = after[0]
         tokens = tokens[:i]
-        if redirect:
-            redir = Path(redirect)
-            if redir.is_absolute() or redirect.startswith(("/", "\\")) or ".." in redir.parts:
-                return ["reproduce: the redirect target must stay inside the report folder (relative path, no '..')."]
+        redir = Path(redirect)
+        if redir.is_absolute() or redirect.startswith(("/", "\\")) or ".." in redir.parts:
+            return "reproduce: the redirect target must stay inside the report folder (relative path, no '..')."
     if not tokens or not tokens[0].startswith("python"):
-        return ["reproduce: unsupported command; use 'python3 -B appendix/analysis.py [args] [> appendix/output.txt]'."]
+        return "reproduce: unsupported command; use 'python3 -B appendix/analysis.py [args] [> appendix/output.txt]'."
     idx = 1
     while idx < len(tokens) and tokens[idx] == "-B":
         idx += 1
     if idx >= len(tokens) or tokens[idx].startswith("-"):
-        return ["reproduce: unsupported command; use 'python3 -B appendix/analysis.py [args] [> appendix/output.txt]'."]
+        return "reproduce: unsupported command; use 'python3 -B appendix/analysis.py [args] [> appendix/output.txt]'."
     script_rel = tokens[idx].replace("\\", "/")
-    script_args = tokens[idx + 1:]
-    if not script_rel.endswith("analysis.py"):
-        return ["reproduce: the command does not run an analysis.py script."]
+    script_args = tokens[idx + 1 :]
+    script_p = Path(script_rel)
+    if script_p.is_absolute() or script_rel.startswith(("/", "\\")) or ".." in script_p.parts:
+        return f"reproduce: script path '{script_rel}' must stay inside appendix/."
+    if allow_any_appendix_script:
+        if not script_rel.endswith(".py"):
+            return f"reproduce: pipeline step '{script_rel}' must run a Python (.py) script inside appendix/."
+    elif not script_rel.endswith("analysis.py"):
+        return "reproduce: the command does not run an analysis.py script."
+    return script_rel, script_args, redirect
+
+
+def _load_reproduce_pipeline(report_dir: Path) -> tuple[list[str], list[str]] | str:
+    """Parse and validate opt-in ``appendix/reproduce.json``; return ``(steps, outputs)`` or an error string."""
+    orig_appendix_root = (report_dir / "appendix").resolve()
+    repro_path = report_dir / "appendix" / "reproduce.json"
+    if repro_path.is_symlink():
+        return "reproduce: appendix/reproduce.json cannot be a symlink."
+    try:
+        repro_path.resolve().relative_to(orig_appendix_root)
+    except ValueError:
+        return "reproduce: appendix/reproduce.json must stay inside appendix/."
+    try:
+        data = json.loads(repro_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+        return f"reproduce: cannot parse appendix/reproduce.json ({exc})."
+    if not isinstance(data, dict):
+        return "reproduce: appendix/reproduce.json must be a JSON object with a 'steps' list."
+    raw_steps = data.get("steps")
+    if not isinstance(raw_steps, list) or not raw_steps or not all(isinstance(s, str) and s.strip() for s in raw_steps):
+        return "reproduce: appendix/reproduce.json 'steps' must be a non-empty list of command strings."
+    raw_outputs = data.get("outputs", [])
+    if raw_outputs is None:
+        raw_outputs = []
+    if not isinstance(raw_outputs, list) or not all(isinstance(o, str) and o.strip() for o in raw_outputs):
+        return "reproduce: appendix/reproduce.json 'outputs' must be a list of relative paths under appendix/."
+    outputs: list[str] = []
+    for item in raw_outputs:
+        raw = item.strip().replace("\\", "/")
+        p = Path(raw)
+        if p.is_absolute() or raw.startswith(("/", "\\")) or ".." in p.parts:
+            return f"reproduce: appendix/reproduce.json output '{item}' must be a relative path under appendix/ (no '..')."
+        norm = p.as_posix()
+        if not norm.startswith("appendix/") or len(p.parts) < 2:
+            return f"reproduce: appendix/reproduce.json output '{item}' must stay inside appendix/."
+        if norm not in outputs:
+            outputs.append(norm)
+    return [s.strip() for s in raw_steps], outputs
+
+
+def reproduce(report_dir: Path, command: str | None = None, timeout: int = 300) -> list[str]:
+    """Re-run appendix/analysis.py (or opt-in appendix/reproduce.json pipeline) in a temporary copy and compare artifacts.
+
+    When ``command`` is None and ``appendix/reproduce.json`` exists, every step in ``steps`` is executed in order
+    through the confined ``_reproduce_worker`` (``multiprocessing.Process`` + ``importlib``, no subprocess), and any
+    declared ``outputs`` are compared alongside ``appendix/output.txt``, ``appendix/numbers.json``, ``charts.json``,
+    and all sealed artifacts (``conjectures*.json``, ``preregistration.json``, ``formal_proofs.csv``, and
+    ``formal/*/verify.json``). Otherwise the single command from ``appendix/README.md`` or ``command`` is run.
+    NOTE: this executes the report's own scripts; use it on reports you trust.
+    """
+    import hashlib
+    import multiprocessing
+    import shutil
+    import tempfile
+
+    repro_json = report_dir / "appendix" / "reproduce.json"
+    use_pipeline = command is None and (repro_json.is_file() or repro_json.is_symlink())
+    declared_outputs: list[str] = []
+    parsed_steps: list[tuple[str, list[str], str | None]] = []
+
+    if use_pipeline:
+        loaded = _load_reproduce_pipeline(report_dir)
+        if isinstance(loaded, str):
+            return [loaded]
+        step_cmds, declared_outputs = loaded
+        for step_cmd in step_cmds:
+            parsed = _parse_reproduce_command(step_cmd, allow_any_appendix_script=True)
+            if isinstance(parsed, str):
+                return [parsed]
+            parsed_steps.append(parsed)
+    else:
+        cmd = command or _readme_analysis_command(report_dir)
+        if not cmd:
+            return ["reproduce: no analysis.py command found in appendix/README.md (pass --reproduce-cmd '…')."]
+        parsed = _parse_reproduce_command(cmd, allow_any_appendix_script=False)
+        if isinstance(parsed, str):
+            return [parsed]
+        parsed_steps.append(parsed)
 
     report_root = report_dir.resolve()
-    orig_script = report_dir / script_rel
-    if orig_script.is_symlink():
-        try:
-            orig_script.resolve().relative_to(report_root)
-        except ValueError:
-            return [f"reproduce: {script_rel} is a symlink escaping the report directory."]
+    orig_appendix_root = (report_dir / "appendix").resolve()
+    for script_rel, _, _ in parsed_steps:
+        orig_script = report_dir / script_rel
+        if orig_script.is_symlink():
+            try:
+                resolved_orig = orig_script.resolve()
+                resolved_orig.relative_to(report_root)
+                resolved_orig.relative_to(orig_appendix_root)
+            except ValueError:
+                return [f"reproduce: {script_rel} is a symlink escaping the report directory."]
 
     errors: list[str] = []
     with tempfile.TemporaryDirectory() as tmp:
@@ -1173,25 +1338,46 @@ def reproduce(report_dir: Path, command: str | None = None, timeout: int = 300) 
         shutil.copytree(report_dir, work, symlinks=True, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
         work_root = work.resolve()
         appendix_root = (work / "appendix").resolve()
-        script_path = work / script_rel
-        try:
-            resolved_script = script_path.resolve()
-            resolved_script.relative_to(appendix_root)
-        except ValueError:
-            return [f"reproduce: script path '{script_rel}' must stay inside appendix/."]
-        if not resolved_script.is_file() or resolved_script.name != "analysis.py":
-            return [f"reproduce: script '{script_rel}' not found inside appendix/."]
 
-        redirect_target: Path | None = None
-        if redirect:
-            candidate = work / redirect
-            if candidate.is_symlink():
-                return [f"reproduce: redirect path '{redirect}' cannot be a symlink."]
+        validated_steps: list[tuple[str, list[str], Path | None]] = []
+        for script_rel, script_args, redirect in parsed_steps:
+            script_path = work / script_rel
             try:
-                candidate.resolve().relative_to(work_root)
+                resolved_script = script_path.resolve()
+                resolved_script.relative_to(appendix_root)
             except ValueError:
-                return [f"reproduce: redirect path '{redirect}' escapes the temporary workspace."]
-            redirect_target = candidate
+                return [f"reproduce: script path '{script_rel}' must stay inside appendix/."]
+            if not resolved_script.is_file():
+                return [f"reproduce: script '{script_rel}' not found inside appendix/."]
+            if use_pipeline:
+                if resolved_script.suffix != ".py":
+                    return [f"reproduce: script '{script_rel}' must be a .py file inside appendix/."]
+            elif resolved_script.name != "analysis.py":
+                return [f"reproduce: script '{script_rel}' not found inside appendix/."]
+
+            redirect_target: Path | None = None
+            if redirect:
+                candidate = work / redirect
+                if candidate.is_symlink():
+                    return [f"reproduce: redirect path '{redirect}' cannot be a symlink."]
+                try:
+                    candidate.resolve().relative_to(work_root)
+                except ValueError:
+                    return [f"reproduce: redirect path '{redirect}' escapes the temporary workspace."]
+                redirect_target = candidate
+            validated_steps.append((script_rel, script_args, redirect_target))
+
+        for out_rel in declared_outputs:
+            orig_out = report_dir / out_rel
+            work_out = work / out_rel
+            if orig_out.is_symlink() or work_out.is_symlink():
+                return [f"reproduce: declared output '{out_rel}' cannot be a symlink."]
+            if orig_out.is_dir() or work_out.is_dir():
+                return [f"reproduce: declared output '{out_rel}' must be a file, not a directory."]
+            try:
+                work_out.resolve().relative_to(appendix_root)
+            except ValueError:
+                return [f"reproduce: declared output '{out_rel}' must stay inside appendix/."]
 
         reproduced = list(REPRODUCED_FILES)
         charts_json = _find_charts_json(report_dir, report_dir / "appendix")
@@ -1199,39 +1385,55 @@ def reproduce(report_dir: Path, command: str | None = None, timeout: int = 300) 
             charts_rel = charts_json.relative_to(report_dir).as_posix()
             if charts_rel not in reproduced:
                 reproduced.append(charts_rel)
-        for rel in reproduced:
-            (work / rel).unlink(missing_ok=True)
+        for rel in reproduced + [o for o in declared_outputs if o not in reproduced]:
+            target = work / rel
+            if target.is_file() or target.is_symlink():
+                target.unlink(missing_ok=True)
 
-        out_file = tmp_path / "repro_stdout.bin"
-        err_file = tmp_path / "repro_stderr.bin"
         scripts_dir = str(Path(__file__).resolve().parent)
-        proc = multiprocessing.Process(
-            target=_reproduce_worker,
-            args=(str(work), script_rel, script_args, str(out_file), str(err_file), scripts_dir),
-        )
-        proc.start()
-        proc.join(timeout)
-        if proc.is_alive():
-            proc.terminate()
-            proc.join(5)
-            if proc.is_alive() and hasattr(proc, "kill"):
-                proc.kill()
+        for step_idx, (script_rel, script_args, redirect_target) in enumerate(validated_steps):
+            out_file = tmp_path / f"repro_stdout_{step_idx}.bin"
+            err_file = tmp_path / f"repro_stderr_{step_idx}.bin"
+            proc = multiprocessing.Process(
+                target=_reproduce_worker,
+                args=(str(work), script_rel, script_args, str(out_file), str(err_file), scripts_dir),
+            )
+            proc.start()
+            proc.join(timeout)
+            if proc.is_alive():
+                proc.terminate()
                 proc.join(5)
-            return [f"reproduce: appendix/analysis.py failed (timed out after {timeout}s)."]
+                if proc.is_alive() and hasattr(proc, "kill"):
+                    proc.kill()
+                    proc.join(5)
+                return [f"reproduce: {script_rel} failed (timed out after {timeout}s)."]
 
-        stdout_bytes = out_file.read_bytes() if out_file.is_file() else b""
-        stderr_bytes = err_file.read_bytes() if err_file.is_file() else b""
-        if proc.exitcode != 0:
-            err_text = (stderr_bytes or stdout_bytes).decode("utf-8", errors="replace").strip()
-            tail = err_text.splitlines()[-1:] or [""]
-            return [f"reproduce: appendix/analysis.py failed (exit {proc.exitcode}): {tail[0][:200]}"]
-        if redirect_target is not None:
-            redirect_target.parent.mkdir(parents=True, exist_ok=True)
-            redirect_target.write_bytes(stdout_bytes.replace(b"\r\n", b"\n"))
+            stdout_bytes = out_file.read_bytes() if out_file.is_file() else b""
+            stderr_bytes = err_file.read_bytes() if err_file.is_file() else b""
+            if proc.exitcode != 0:
+                err_text = (stderr_bytes or stdout_bytes).decode("utf-8", errors="replace").strip()
+                tail = err_text.splitlines()[-1:] or [""]
+                return [f"reproduce: {script_rel} failed (exit {proc.exitcode}): {tail[0][:200]}"]
+            if redirect_target is not None:
+                if redirect_target.is_symlink():
+                    return [
+                        f"reproduce: redirect path '{redirect_target.relative_to(work).as_posix()}' "
+                        f"cannot be a symlink."
+                    ]
+                try:
+                    redirect_target.resolve().relative_to(work_root)
+                except ValueError:
+                    return [
+                        f"reproduce: redirect path '{redirect_target.relative_to(work).as_posix()}' "
+                        f"escapes the temporary workspace."
+                    ]
+                redirect_target.parent.mkdir(parents=True, exist_ok=True)
+                redirect_target.write_bytes(stdout_bytes.replace(b"\r\n", b"\n"))
 
         def _norm_sha(p: Path) -> str:
             return hashlib.sha256(p.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
 
+        repro_label = "appendix/reproduce.json" if use_pipeline else "appendix/analysis.py"
         for rel in reproduced:
             original = report_dir / rel
             if not original.is_file():
@@ -1242,12 +1444,37 @@ def reproduce(report_dir: Path, command: str | None = None, timeout: int = 300) 
                 continue
             a, b = _norm_sha(original), _norm_sha(regenerated)
             if a != b:
-                errors.append(f"reproduce: {rel} differs after re-running appendix/analysis.py (sha256 {a[:12]} != {b[:12]}).")
+                errors.append(f"reproduce: {rel} differs after re-running {repro_label} (sha256 {a[:12]} != {b[:12]}).")
+
+        for rel in declared_outputs:
+            if rel in reproduced:
+                continue
+            original = report_dir / rel
+            if not original.is_file():
+                errors.append(f"reproduce: declared output {rel} does not exist in the report directory.")
+                continue
+            regenerated = work / rel
+            if not regenerated.is_file():
+                errors.append(f"reproduce: {rel} was not regenerated by appendix/reproduce.json.")
+                continue
+            a, b = _norm_sha(original), _norm_sha(regenerated)
+            if a != b:
+                errors.append(f"reproduce: {rel} differs after re-running appendix/reproduce.json (sha256 {a[:12]} != {b[:12]}).")
 
         sealed = list(SEALED_ARTIFACTS)
-        formal_dir = report_dir / "appendix" / "formal"
+        app_dir = report_dir / "appendix"
+        if app_dir.is_dir():
+            for conj_fp in sorted(app_dir.glob("*conjecture*.json")):
+                if conj_fp.is_file():
+                    conj_rel = conj_fp.relative_to(report_dir).as_posix()
+                    if conj_rel not in sealed:
+                        sealed.append(conj_rel)
+        formal_dir = app_dir / "formal"
         if formal_dir.is_dir():
-            sealed.extend(sorted(fp.relative_to(report_dir).as_posix() for fp in formal_dir.rglob("verify.json")))
+            for fp in sorted(formal_dir.rglob("verify.json")):
+                f_rel = fp.relative_to(report_dir).as_posix()
+                if f_rel not in sealed:
+                    sealed.append(f_rel)
         for rel in sealed:
             original = report_dir / rel
             if not original.is_file():
@@ -1264,7 +1491,7 @@ def reproduce_lean(
     timeout: int = 300,
     env: dict[str, str] | None = None,
 ) -> tuple[list[str], list[str]]:
-    """Explicit opt-in replay of kernel-verified Lean 4 proofs in a temporary copy (never run by default --reproduce).
+    """Replay kernel-verified Lean 4 proofs in a temporary copy (--reproduce-lean, or --reproduce at --level 3).
 
     NOTE: Executes local `lake build` (including Lean macros/lakefile); invoke only on trusted reports.
     """
@@ -1296,15 +1523,15 @@ def reproduce_lean(
     lake_bin, _ = formal_math.find_lake(eff_env)
     if lake_bin is None:
         return [], [
-            "reproduce: formal_math kernel replay skipped because local `lake`/`lean` is not installed "
-            "(SHA-256 and Lean AST hazard checks still ran)."
+            f"{FORMAL_NOT_REPLAYED}: reproduce: formal_math kernel replay skipped because local `lake`/`lean` "
+            "is not installed (SHA-256 and Lean AST hazard checks still ran)."
         ]
 
     errors: list[str] = []
     warnings: list[str] = []
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp) / "run"
-        shutil.copytree(report_dir, work, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+        shutil.copytree(report_dir, work, symlinks=True, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
         for slug, expected_status in verified_by_slug.items():
             # Never trust pre-built .lake/build/*.olean shipped with the report; force fresh kernel compilation.
             prebuilt = work / "appendix" / "formal" / slug / ".lake" / "build"
@@ -1378,6 +1605,11 @@ def _json_items(messages: list[str], severity: str) -> list[dict[str, object]]:
     return items
 
 
+def _blocking(warnings: list[str]) -> list[str]:
+    """Warnings that fail --strict: all but a recorded acceptance or a check the run could not perform."""
+    return [w for w in warnings if not w.startswith((NOTICE_PREFIX, NOT_RUN_PREFIX))]
+
+
 def main(argv: list[str] | None = None) -> int:
     for _stream in (sys.stdout, sys.stderr):
         if hasattr(_stream, "reconfigure"):
@@ -1419,6 +1651,18 @@ def main(argv: list[str] | None = None) -> int:
         help="Print the gate binding header (MODE, REVIEWED-SHA256, real REVIEWED-UTC; plus ANALYSIS-SHA256 for reviewer) and exit.",
     )
     parser.add_argument(
+        "--check-gate",
+        choices=GATE_FILES,
+        default=None,
+        help="Verify format, binding hash, quotes, markers, and privacy of a single gate draft file and exit.",
+    )
+    parser.add_argument(
+        "--gate-file",
+        type=Path,
+        default=None,
+        help="Optional gate draft path used with --check-gate (default: appendix/gates/<gate>.md).",
+    )
+    parser.add_argument(
         "--mode",
         choices=("subagent", "self-review"),
         default="subagent",
@@ -1441,14 +1685,21 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Re-run appendix/analysis.py in a temporary copy (command from appendix/README.md) and compare output.txt, "
         "numbers.json, charts.json, and the sealed artifacts (conjectures.json, preregistration.json, formal_proofs.csv, "
-        "verify.json). Executes the report's own code: use on reports you trust.",
+        "verify.json). At --level 3 it also replays registered Lean proofs (`lake build` runs the project's Lean "
+        "code); see --no-reproduce-lean. Executes the report's own code: use on reports you trust.",
     )
     parser.add_argument("--reproduce-cmd", default=None, help="Override the command used by --reproduce.")
-    parser.add_argument(
+    lean_group = parser.add_mutually_exclusive_group()
+    lean_group.add_argument(
         "--reproduce-lean",
         action="store_true",
-        help="Explicitly replay kernel-verified Lean 4 projects via local `lake`/`lean` in a temporary copy "
-        "(runs Lean build/macros; never enabled by --reproduce alone).",
+        help="Replay kernel-verified Lean 4 projects via local `lake`/`lean` in a temporary copy "
+        "(runs Lean build/macros). Implied by --reproduce at --level 3.",
+    )
+    lean_group.add_argument(
+        "--no-reproduce-lean",
+        action="store_true",
+        help="Do not replay Lean proofs when --reproduce --level 3 would.",
     )
     parser.add_argument(
         "--diff",
@@ -1458,12 +1709,29 @@ def main(argv: list[str] | None = None) -> int:
         help="Compare this report folder with another run (folder or its report.md): data files, numbers.json, verdict.",
     )
     parser.add_argument(
+        "--redact-home",
+        action="store_true",
+        help="Replace home-directory paths with ~ in everything printed (no shell filtering needed).",
+    )
+    parser.add_argument(
         "--json",
         action="store_true",
         help="Print one JSON object {version, passed, errors, warnings} (items: severity, code, file, line, message).",
     )
     args = parser.parse_args(argv)
 
+    if args.redact_home:  # run on the parsed arguments: re-parsing raw argv would recurse on an abbreviation
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = _run(args)
+        sys.stdout.write(redact_home(out.getvalue()))
+        sys.stderr.write(redact_home(err.getvalue()))
+        return code
+    return _run(args)
+
+
+def _run(args: argparse.Namespace) -> int:
+    """Execute the command line parsed by ``main``."""
     if not args.report_path.is_file():
         print(f"Error: File not found: {args.report_path}", file=sys.stderr)
         return 1
@@ -1480,12 +1748,32 @@ def main(argv: list[str] | None = None) -> int:
         print(f"REVIEWED-SHA256: {gate_hash(args.report_path.parent, args.gate_header)}")
         print(f"REVIEWED-UTC: {now_utc}")
         if args.gate_header == "reviewer":
-            anchor = _analysis_anchor(args.report_path.parent)
+            anchor = executable_anchor(args.report_path.parent / "appendix")
             if anchor:
                 print(f"ANALYSIS-SHA256: {anchor}")
+                print("ANCHOR-SCOPE: code")
             f_anchor = _formal_anchor(args.report_path.parent)
             if f_anchor:
                 print(f"FORMAL-SHA256: {f_anchor}")
+        return 0
+
+    if args.check_gate:
+        gate_path = (
+            args.gate_file
+            if args.gate_file is not None
+            else args.report_path.parent / "appendix" / "gates" / f"{args.check_gate}.md"
+        )
+        if not gate_path.is_file():
+            print(f"Error: Gate file not found: {gate_path}", file=sys.stderr)
+            return 1
+        draft_text = gate_path.read_text(encoding="utf-8", errors="replace")
+        issues = check_gate_draft(args.report_path.parent, args.check_gate, draft_text)
+        if issues:
+            print(f"Gate format FAILED ({len(issues)} issue(s)) for {args.check_gate}:", file=sys.stderr)
+            for idx, msg in enumerate(issues, start=1):
+                print(f"  {idx}. {msg}", file=sys.stderr)
+            return 1
+        print(f"Gate format OK: {args.check_gate}")
         return 0
 
     if args.diff is not None:
@@ -1503,8 +1791,14 @@ def main(argv: list[str] | None = None) -> int:
     )
     if args.reproduce or args.reproduce_cmd:
         errors.extend(reproduce(args.report_path.parent, args.reproduce_cmd))
-    if args.reproduce_lean:
+    implied_lean = bool(
+        (args.reproduce or args.reproduce_cmd) and args.level == 3
+        and not args.reproduce_lean and not args.no_reproduce_lean
+    )
+    if args.reproduce_lean or implied_lean:
         rl_err, rl_warn = reproduce_lean(args.report_path.parent)
+        if implied_lean:  # nobody asked for Lean: a missing toolchain is shown, but does not fail --strict
+            rl_warn = [NOT_RUN_PREFIX + w if w.startswith(FORMAL_NOT_REPLAYED) else w for w in rl_warn]
         errors.extend(rl_err)
         warnings.extend(rl_warn)
     if args.html is not None:
@@ -1514,7 +1808,7 @@ def main(argv: list[str] | None = None) -> int:
         warnings.extend(check_html_freshness(args.html, args.report_path, args.charts))
 
     if args.json:
-        failed = bool(errors) or (args.strict and bool(warnings))
+        failed = bool(errors) or (args.strict and bool(_blocking(warnings)))
         print(
             json.dumps(
                 {
@@ -1535,8 +1829,8 @@ def main(argv: list[str] | None = None) -> int:
         for idx, warn in enumerate(warnings, start=1):
             print(f"  [WARN {idx}] {warn}", file=sys.stderr)
 
-    if errors or (args.strict and warnings):
-        violations = list(errors) + ([f"[strict warning] {w}" for w in warnings] if args.strict else [])
+    if errors or (args.strict and _blocking(warnings)):
+        violations = list(errors) + ([f"[strict warning] {w}" for w in _blocking(warnings)] if args.strict else [])
         print(f"Heurisma report validation FAILED ({len(violations)} violation(s)):", file=sys.stderr)
         for idx, err in enumerate(violations, start=1):
             print(f"  {idx}. {err}", file=sys.stderr)

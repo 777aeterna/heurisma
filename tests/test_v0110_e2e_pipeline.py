@@ -174,7 +174,8 @@ class TestV0110E2EPipeline(unittest.TestCase):
             h_errs, h_warns = validate_report.validate_html_full(html_path)
             f_warns = validate_report.check_html_freshness(html_path, md_path)
             self.assertEqual(errs + h_errs, [], f"Errors: {errs + h_errs}")
-            self.assertEqual(warns + h_warns + f_warns, [], f"Warnings: {warns + h_warns + f_warns}")
+            blocking = [w for w in warns + h_warns + f_warns if not w.startswith(validate_report.NOTICE_PREFIX)]
+            self.assertEqual(blocking, [], f"Warnings: {blocking}")
 
             # 8. Replay Lean proof via opt-in reproduce_lean()
             r_errs, r_warns = validate_report.reproduce_lean(ws, env=fake_env)

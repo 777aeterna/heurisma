@@ -920,9 +920,13 @@ One two three four five six
             self._write_gates(root, qa=_qa_text("FAIL", failed=(4,)))
             errs3, _ = validate_report.validate_report_full(self._l3_text(), level=3, report_dir=root)
             self.assertTrue(any("QA: PASS" in e for e in errs3), msg=errs3)
-            accepted = self._l3_text() + "\nAccepted QA FAIL check 4 (see appendix/gates/qa.md): drift is cosmetic.\n"
+            accepted = self._l3_text() + (
+                "\n<!-- qa-disclosure -->\ncheck 4 [known-limitation]: the reproduced drift is only cosmetic."
+                "\n<!-- /qa-disclosure -->\n"
+            )
             errs3b, warns3b = validate_report.validate_report_full(accepted, level=3, report_dir=root)
-            self.assertFalse(any("QA: PASS" in x for x in errs3b + warns3b), msg=errs3b + warns3b)
+            self.assertFalse(any("QA: PASS" in x for x in errs3b), msg=errs3b)
+            self.assertFalse(any("has no 'QA: PASS' line" in x for x in warns3b), msg=warns3b)
 
     def test_empty_gate_file_counts_as_missing(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:

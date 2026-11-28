@@ -9,8 +9,11 @@ from typing import Any
 
 from contracts import WITHHELD_MANIFEST
 from checks.common import (
+    _declared_sha,
     _extract_section_slice,
     _file_sha256,
+    _load_sources_rows,
+    _local_source_path,
     _norm_text,
     _parse_utc,
 )
@@ -167,16 +170,60 @@ def check_preregistration(
             f"appendix/preregistration.json sealed_utc ({rec['sealed_utc']}) precedes run_started_utc "
             f"({run_start.strftime('%Y-%m-%dT%H:%M:%SZ')})."
         )
+    if sealed_dt is not None:
+        app_dir = report_dir / "appendix"
+        for conj_path in sorted(app_dir.glob("*conjecture*.json")):
+            if not conj_path.is_file():
+                continue
+            try:
+                conj_rec = json.loads(conj_path.read_text(encoding="utf-8", errors="replace"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            if not isinstance(conj_rec, dict):
+                continue
+            conj_sealed = str(conj_rec.get("sealed_utc") or "").strip()
+            conj_dt = _parse_utc(conj_sealed)
+            if conj_dt is not None and conj_dt < sealed_dt:
+                sink.append(
+                    f"appendix/preregistration.json sealed_utc ({rec['sealed_utc']}) is later than "
+                    f"appendix/{conj_path.name} sealed_utc ({conj_sealed}); preregistration must be sealed before discovery."
+                )
     sec3 = _extract_section_slice(clean_text, section_positions, "Methodology & Evidence Standards")
     _, dl_names, dl_shas = _download_proof(report_dir, include_attempts=False)
     has_downloads = bool(dl_names or dl_shas)
+    sources_rows, _ = _load_sources_rows(report_dir)
+
+    def _registered_post_prereg(rel_path: str) -> bool:
+        if not sources_rows:
+            return False
+        target_rel = f"appendix/{rel_path}"
+        fp = report_dir / "appendix" / rel_path
+        fp_resolved = fp.resolve()
+        actual_sha = _file_sha256(fp) if fp.is_file() else ""
+        for srow in sources_rows:
+            sel = (srow.get("selection") or "").strip().lower()
+            kind = (srow.get("kind") or "").strip().lower()
+            if sel != "agent-fetched" and kind != "own-computation":
+                continue
+            url = (srow.get("url") or "").strip()
+            if url and not url.startswith(("http://", "https://")):
+                url_norm = re.sub(r"^(?:\./)+", "", url.replace("\\", "/"))
+                if url_norm == target_rel or _local_source_path(url, report_dir) == fp_resolved:
+                    return True
+            declared = _declared_sha(srow)
+            if declared and actual_sha and actual_sha.startswith(declared):
+                return True
+        return False
+
     for rel in _files_added_after_prereg(report_dir, rec):
-        if has_downloads and (rel in sec3 or f"appendix/{rel}" in sec3 or Path(rel).name in sec3):
+        documented = rel in sec3 or f"appendix/{rel}" in sec3 or Path(rel).name in sec3
+        if documented and (has_downloads or _registered_post_prereg(rel)):
             continue
         warnings.append(
-            f"appendix/{rel} was added after preregistration sealing (appendix/preregistration.json) without a "
-            f"download_log.csv or intake.md entry; document its provenance in Section 3, or run `local_data.py intake` "
-            f"before `prereg`."
+            f"appendix/{rel} was added after preregistration sealing (appendix/preregistration.json) without accepted "
+            f"provenance (an entry in appendix/download_log.csv or appendix/intake.md, or registered in "
+            f"appendix/sources.csv as agent-fetched/own-computation AND documented in Section 3); document its "
+            f"provenance in Section 3 and register it, or run `local_data.py intake` before `prereg`."
         )
     sec2 = _norm_hypothesis(_extract_section_slice(clean_text, section_positions, "Framing & Hypotheses"))
     for key, text in (body["hypotheses"] or {}).items():

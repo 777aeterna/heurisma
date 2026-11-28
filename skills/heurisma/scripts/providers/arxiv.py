@@ -27,8 +27,9 @@ def _text(node: Any, tag: str) -> str:
 def normalize(entry: Any) -> Record:
     rec = base.empty_record()
     raw_id = _text(entry, _ATOM + "id")
-    arxiv_id = re.sub(r"v\d+$", "", raw_id.rsplit("/abs/", 1)[-1])
-    rec["doi"] = base.normalize_doi(_text(entry, _ARXIV + "doi")) or (f"arxiv:{arxiv_id.lower()}" if arxiv_id else "")
+    arxiv_id = re.sub(r"v\d+$", "", raw_id.rsplit("/abs/", 1)[-1]).strip().lower()
+    rec["doi"] = base.normalize_doi(_text(entry, _ARXIV + "doi")) or (f"arxiv:{arxiv_id}" if arxiv_id else "")
+    rec["alt_ids"] = f"arxiv:{arxiv_id}" if arxiv_id else ""
     rec["title"] = base.clean_text(_text(entry, _ATOM + "title"))
     names = [_text(a, _ATOM + "name") for a in entry.findall(_ATOM + "author")]
     rec["first_author"] = base.clean_text(names[0], 200) if names else ""
@@ -44,6 +45,8 @@ def normalize(entry: Any) -> Record:
     for link in entry.findall(_ATOM + "link"):
         if link.get("title") == "pdf" and link.get("href"):
             rec["oa_url"] = str(link.get("href")).replace("http://", "https://", 1)
+    if rec["oa_url"]:
+        rec["oa_urls"] = rec["oa_url"]
     rec["providers"] = NAME
     rec["via"] = "api"
     rec["retrieved_utc"] = base.local_data.utc_now()
@@ -67,10 +70,17 @@ def lookup(ctx: Context, arxiv_id: str) -> Record | None:
     return None
 
 
+_ARXIV_STOPWORDS = frozenset({
+    "the", "a", "an", "of", "in", "on", "for", "to", "are", "is", "was", "were",
+    "by", "with", "and", "or", "from", "as", "at", "be", "that", "this", "it",
+})
+
+
 def _query(text: str) -> str:
-    """Every word must match (``AND``); a quoted phrase stays a phrase. A whole query as one phrase almost never matches."""
+    """Every content word must match (``AND``); quoted phrases stay intact and all-stopword queries fall back."""
     parts = re.findall(r'"[^"]+"|\S+', text)
-    return " AND ".join(f"all:{p}" for p in parts) or 'all:""'
+    kept = [p for p in parts if p.startswith('"') or p.lower() not in _ARXIV_STOPWORDS] or parts
+    return " AND ".join(f"all:{p}" for p in kept) or 'all:""'
 
 
 def search(ctx: Context, query: str, *, limit: int = 25, filters: dict[str, Any] | None = None) -> list[Record]:

@@ -343,6 +343,40 @@ def _last_data_position(
     return last_pt[0], (opt if isinstance(opt, str) else last_pt[2])
 
 
+def _layout_legend_rows(
+    items: list[tuple[str, str, str, str, float]],
+    pad_l: int,
+    right_edge: int,
+) -> list[list[tuple[float, tuple[str, str, str, str, float]]]]:
+    """Pack legend items into rows within [pad_l, right_edge], guaranteeing every item has lx >= pad_l."""
+    avail_w = max(float(right_edge - pad_l), 120.0)
+    rows: list[list[tuple[tuple[str, str, str, str, float], float]]] = []
+    cur_row: list[tuple[tuple[str, str, str, str, float], float]] = []
+    cur_w = 0.0
+    for item in items:
+        kind, s_name = item[0], item[1]
+        w_est = max(65.0, len(s_name) * 6.5 + 22.0) if kind == "bar" else max(58.0, len(s_name) * 6.2 + 24.0)
+        if cur_row and cur_w + w_est > avail_w:
+            rows.append(cur_row)
+            cur_row = [(item, w_est)]
+            cur_w = w_est
+        else:
+            cur_row.append((item, w_est))
+            cur_w += w_est
+    if cur_row:
+        rows.append(cur_row)
+    positioned: list[list[tuple[float, tuple[str, str, str, str, float]]]] = []
+    for row in rows:
+        row_w = sum(w for _, w in row)
+        x = max(float(pad_l), float(right_edge) - row_w)
+        pos_row: list[tuple[float, tuple[str, str, str, str, float]]] = []
+        for item, w in row:
+            pos_row.append((x, item))
+            x += w
+        positioned.append(pos_row)
+    return positioned
+
+
 def _render_line_or_scatter(chart: dict[str, Any], is_scatter: bool = False, lang: str = "en") -> str:
     x_cfg = chart.get("x") or {}
     y_cfg = chart.get("y") or {}
@@ -405,13 +439,26 @@ def _render_line_or_scatter(chart: dict[str, Any], is_scatter: bool = False, lan
     if not all_x or not all_y:
         return _empty_svg(chart, lang=lang)
 
+    # Pre-layout legend rows before computing axes so multi-row legends expand pad_t/height and never overlap y_label
+    legend_items: list[tuple[str, str, str, str, float]] = []
+    for idx, (s_name, _, _) in enumerate(parsed_series):
+        legend_items.append(("line", s_name, OKABE_ITO[idx % len(OKABE_ITO)], DASH_STYLES[idx % len(DASH_STYLES)], 1.0))
+    for b_name, _, _, opacity in parsed_bands:
+        legend_items.append(("band", b_name, "#0072B2", "", opacity))
+    legend_rows: list[list[tuple[float, tuple[str, str, str, str, float]]]] = []
+    if len(legend_items) > 1 or parsed_bands:
+        legend_rows = _layout_legend_rows(legend_items, pad_l, width - pad_r)
+        extra_legend_h = 16 * max(0, len(legend_rows) - 1)
+        pad_t += extra_legend_h
+        height += extra_legend_h
+
     min_x, max_x = min(all_x), max(all_x)
     if lim_lo is not None:
         min_x = lim_lo
     if lim_hi is not None:
         max_x = lim_hi
 
-    # X-axis ticks: snap multi-year dates to calendar years; use Heckbert nice_ticks for numeric axes
+    # X-axis ticks: snap multi-year dates to calendar years; use compact padded domain + nice ticks for numeric axes
     if is_date:
         span_x = (max_x - min_x) or 1.0
         if span_x > 730:
@@ -430,10 +477,22 @@ def _render_line_or_scatter(chart: dict[str, Any], is_scatter: bool = False, lan
             n_x_ticks = min(6, max(2, len(set(all_x))))
             x_ticks = [min_x + i * (max_x - min_x) / max(1, n_x_ticks - 1) for i in range(n_x_ticks)]
     else:
-        x_ticks = nice_ticks(min_x, max_x, max_ticks=5)
-        min_x = lim_lo if lim_lo is not None else x_ticks[0]
-        max_x = lim_hi if lim_hi is not None else x_ticks[-1]
-        x_ticks = [t for t in x_ticks if min_x <= t <= max_x] or [min_x, max_x]
+        raw_span_x = max_x - min_x
+        if raw_span_x == 0:
+            x_pad = abs(min_x) * 0.05 or 1.0
+            dom_lo, dom_hi = min_x - x_pad, max_x + x_pad
+        else:
+            x_pad = raw_span_x * 0.04
+            dom_lo = min_x - x_pad
+            if min_x >= 0.0 and dom_lo < 0.0:
+                dom_lo = 0.0
+            dom_hi = max_x + x_pad
+        min_x = lim_lo if lim_lo is not None else dom_lo
+        max_x = lim_hi if lim_hi is not None else dom_hi
+        raw_x_ticks = nice_ticks(min_x, max_x, max_ticks=5)
+        x_ticks = [t for t in raw_x_ticks if min_x - 1e-12 <= t <= max_x + 1e-12]
+        if len(x_ticks) < 2:
+            x_ticks = [min_x, max_x]
         span_x = (max_x - min_x) or 1.0
 
     pos_ys = [v for v in all_y if v > 0]
@@ -556,12 +615,10 @@ def _render_line_or_scatter(chart: dict[str, Any], is_scatter: bool = False, lan
         )
 
     # Plot series (hide circles when dense >30 pts or hide_markers=True)
-    legend_items: list[tuple[str, str, str, str, float]] = []
     for idx, (s_name, pts, hide_markers) in enumerate(parsed_series):
         color = OKABE_ITO[idx % len(OKABE_ITO)]
         dash = DASH_STYLES[idx % len(DASH_STYLES)]
         dash_attr = f' stroke-dasharray="{dash}"' if dash else ""
-        legend_items.append(("line", s_name, color, dash, 1.0))
 
         if not is_scatter and len(pts) > 1:
             poly = " ".join(f"{x_px(p[0]):.1f},{y_px(p[1]):.1f}" for p in pts)
@@ -618,18 +675,11 @@ def _render_line_or_scatter(chart: dict[str, Any], is_scatter: bool = False, lan
                 f'font-weight="600" fill="#D55E00" style="{HALO_STYLE}">{html.escape(hlbl)}</text>'
             )
 
-    # Add bands to legend (e.g. fan chart 3-layer legend: Median, P25-P75, P10-P90)
-    for b_name, _, _, opacity in parsed_bands:
-        legend_items.append(("band", b_name, "#0072B2", "", opacity))
-
-    # Legend (top-right when multiple series or bands)
-    if len(legend_items) > 1 or parsed_bands:
-        lx = width - pad_r
-        ly = 16
-        for kind, s_name, color, dash, opacity in reversed(legend_items):
+    # Legend (wrapped into rows within [pad_l, width - pad_r] when multiple series or bands)
+    for row_idx, row in enumerate(legend_rows):
+        ly = 16 + row_idx * 16
+        for lx, (kind, s_name, color, dash, opacity) in row:
             lbl = html.escape(s_name)
-            w_est = max(58, len(s_name) * 6.2 + 24)
-            lx -= w_est
             if kind == "band":
                 els.append(
                     f'<rect x="{lx:.1f}" y="{ly - 8}" width="14" height="9" rx="1.5" '
@@ -802,20 +852,29 @@ def chart_warnings(chart: dict[str, Any], lang: str = "en") -> list[str]:
     return []
 
 
-def _bar_legend(series_list: list[tuple[str, list[float]]], width: int, pad_r: int) -> list[str]:
+def _bar_legend_layout(
+    series_list: list[tuple[str, list[float]]], pad_l: int, width: int, pad_r: int
+) -> list[list[tuple[float, tuple[str, str, str, str, float]]]]:
+    if len(series_list) <= 1:
+        return []
+    items = [("bar", s_name, OKABE_ITO[idx % len(OKABE_ITO)], "", 1.0) for idx, (s_name, _) in enumerate(series_list)]
+    return _layout_legend_rows(items, pad_l, width - pad_r)
+
+
+def _bar_legend_elements(rows: list[list[tuple[float, tuple[str, str, str, str, float]]]]) -> list[str]:
     els: list[str] = []
-    lx: float = float(width - pad_r)
-    ly = 16
-    for s_idx in range(len(series_list) - 1, -1, -1):
-        s_name = html.escape(series_list[s_idx][0])
-        color = OKABE_ITO[s_idx % len(OKABE_ITO)]
-        w_est = max(65, len(series_list[s_idx][0]) * 6.5 + 22)
-        lx -= w_est
-        els.append(
-            f'<rect x="{lx:.1f}" y="{ly - 9}" width="11" height="11" rx="2" fill="{color}"/>'
-            f'<text x="{lx + 15:.1f}" y="{ly}" font-size="10.5" fill="#1e293b">{s_name}</text>'
-        )
+    for row_idx, row in enumerate(rows):
+        ly = 16 + row_idx * 16
+        for lx, (_, s_name, color, _, _) in row:
+            els.append(
+                f'<rect x="{lx:.1f}" y="{ly - 9}" width="11" height="11" rx="2" fill="{color}"/>'
+                f'<text x="{lx + 15:.1f}" y="{ly}" font-size="10.5" fill="#1e293b">{html.escape(s_name)}</text>'
+            )
     return els
+
+
+def _bar_legend(series_list: list[tuple[str, list[float]]], width: int, pad_r: int, pad_l: int = 68) -> list[str]:
+    return _bar_legend_elements(_bar_legend_layout(series_list, pad_l, width, pad_r))
 
 
 def _bar_color(n_series: int, s_idx: int, v: float) -> str:
@@ -856,6 +915,8 @@ def _render_bar_horizontal(
         wrapped.append([_truncate_label(ln, 30) if len(ln) > 30 else ln for ln in lines])
     longest = max(len(ln) for w in wrapped for ln in w)
     pad_l = int(max(90, min(250, longest * 6.2 + 16)))
+    legend_rows = _bar_legend_layout(series_list, pad_l, width, pad_r)
+    pad_t += 16 * max(0, len(legend_rows) - 1)
     plot_w = width - pad_l - pad_r
     n_series = len(series_list)
     bar_h, gap = 14.0, 3.0
@@ -916,8 +977,8 @@ def _render_bar_horizontal(
                 f'<text x="{text_x:.1f}" y="{by + bar_h - 3:.1f}" text-anchor="{anchor}" font-size="10" fill="#1e293b">'
                 f'{html.escape(_format_num(v, y_fmt, lang))}</text>'
             )
-    if n_series > 1:
-        els.extend(_bar_legend(series_list, width, pad_r))
+    if legend_rows:
+        els.extend(_bar_legend_elements(legend_rows))
     return _wrap_svg(chart, width, height, els)
 
 
@@ -962,8 +1023,11 @@ def _render_bar(chart: dict[str, Any], lang: str = "en") -> str:
 
     extra_lines = max(len(w) for w in wrapped) - 1
     warn_row = _WARN_ROW if truncated else 0
+    legend_rows = _bar_legend_layout(series_list, pad_l, width, pad_r)
+    extra_legend_h = 16 * max(0, len(legend_rows) - 1)
+    pad_t += extra_legend_h
     pad_b = 36 + 13 * extra_lines + warn_row
-    height = 304 + 13 * extra_lines + warn_row
+    height = 304 + 13 * extra_lines + warn_row + extra_legend_h
 
     min_v = min(base_val, min(all_vals))
     max_v = max(base_val, max(all_vals))
@@ -1012,8 +1076,8 @@ def _render_bar(chart: dict[str, Any], lang: str = "en") -> str:
                 f'{html.escape(ln)}</text>'
             )
 
-    if n_series > 1:
-        els.extend(_bar_legend(series_list, width, pad_r))
+    if legend_rows:
+        els.extend(_bar_legend_elements(legend_rows))
 
     return _wrap_svg(chart, width, height, els)
 
