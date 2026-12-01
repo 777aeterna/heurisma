@@ -184,6 +184,185 @@ from checks.codes import (  # noqa: E402
     CODE_RULES as CODE_RULES,
     classify_message as classify_message,
 )
+from providers import base as provider_base  # noqa: E402
+from render_report import _is_inside  # noqa: E402
+from textsafe import plain_cell  # noqa: E402
+
+
+APPENDIX_LINK_MESSAGE = "appendix is a symlink and is ignored"
+
+_ABSTRACT_ONLY_RE = re.compile(r"\((?:abstract[\s-]+only|solo\s+resumen)\)", re.IGNORECASE)
+_FULLTEXT_ATTEMPT_TAG_RE = re.compile(r"full[\s_-]?text|texto[\s_-]?completo|\bpdf\b|\bxml\b", re.IGNORECASE)
+_OK_ATTEMPT_OUTCOMES = frozenset({"used", "ok", "success", "succeeded", "retrieved", "http 200"})
+
+
+def _read_csv_dict(path: Path) -> list[dict[str, str]]:
+    if not path.is_file():
+        return []
+    try:
+        with path.open(encoding="utf-8-sig", errors="replace", newline="") as fh:
+            return list(csv.DictReader(fh))
+    except (OSError, csv.Error, UnicodeDecodeError):
+        return []
+
+
+def _has_failed_fulltext_attempt(
+    cid: str,
+    work_keys: set[str],
+    pmcids: list[str],
+    arxiv_ids: list[str],
+    oa_urls: set[str],
+    failed_attempts: list[dict[str, str]],
+) -> bool:
+    cid_low = cid.lower()
+    for arow in failed_attempts:
+        t_cell = plain_cell((arow.get("target_series") or "").strip()).lower()
+        q_cell = (arow.get("query_or_endpoint") or "").strip().lower()
+        s_cell = (arow.get("source_tried") or "").strip().lower()
+        if any(re.search(rf"(?<![a-z0-9./_-]){re.escape(k)}(?![a-z0-9./_-])", t_cell) for k in work_keys):
+            return True
+        if _FULLTEXT_ATTEMPT_TAG_RE.search(t_cell) and (
+            (cid_low and cid_low != "?" and re.search(rf"(?<![a-z0-9]){re.escape(cid_low)}(?![a-z0-9])", t_cell))
+            or any(re.search(rf"(?<![a-z0-9./_-]){re.escape(k)}(?![a-z0-9./_-])", q_cell) for k in work_keys)
+        ):
+            return True
+        if q_cell:
+            q_stripped = _strip_url(q_cell)
+            if any(needle in q_stripped for needle in oa_urls):
+                return True
+            if any(re.search(rf"(?<![a-z0-9]){re.escape(p.lower())}(?![0-9])", q_cell) for p in pmcids):
+                return True
+            if any(
+                ("arxiv" in q_cell or "arxiv" in s_cell)
+                and re.search(rf"/(?:pdf|abs|html)/{re.escape(a.lower())}(?:v\d+)?(?:\.pdf)?(?:$|[?#\s])", q_cell)
+                for a in arxiv_ids
+            ):
+                return True
+    return False
+
+
+def _warn_unattempted_oa_fulltext(
+    appendix_dir: Path, sources_rows: list[dict[str, str]], warnings: list[str]
+) -> None:
+    """Warn (P3-PAPER) when an (abstract only) literature row has unattempted OA arXiv/PMC full text."""
+    papers_csv = appendix_dir / "papers.csv"
+    if not sources_rows or not papers_csv.is_file():
+        return
+    paper_rows = _read_csv_dict(papers_csv)
+    if not paper_rows:
+        return
+    papers_by_key: dict[str, dict[str, str]] = {}
+    for prow in paper_rows:
+        for k in provider_base.all_record_keys(prow):
+            papers_by_key.setdefault(k, prow)
+        p_doi = (prow.get("doi") or "").strip()
+        if p_doi:
+            norm = provider_base.normalize_doi(p_doi) or provider_base.record_key(p_doi) or p_doi.lower()
+            papers_by_key[norm] = prow
+
+    failed_attempts = [
+        arow
+        for arow in _read_csv_dict(appendix_dir / "data_attempts.csv")
+        if (out := (arow.get("outcome") or "").strip().lower())
+        and out not in _OK_ATTEMPT_OUTCOMES
+        and not out.startswith("http 2")
+    ]
+
+    for srow in sources_rows:
+        if (srow.get("kind") or "").strip().lower() != "literature":
+            continue
+        if not _ABSTRACT_ONLY_RE.search(srow.get("source_title") or ""):
+            continue
+        doi_key = provider_base.key_from_row(srow) or provider_base.normalize_doi(srow.get("url") or "")
+        if not doi_key:
+            continue
+        matched_paper = papers_by_key.get(doi_key)
+        if matched_paper is None or (matched_paper.get("is_oa") or "").strip().lower() != "true":
+            continue
+        pmc_direct = (matched_paper.get("pmcid") or "").strip()
+        tokens = [
+            tok.strip()
+            for field in (
+                matched_paper.get("doi") or "",
+                matched_paper.get("oa_url") or "",
+                matched_paper.get("oa_urls") or "",
+                matched_paper.get("alt_ids") or "",
+            )
+            for tok in field.split(";")
+            if tok.strip()
+        ]
+        pmcids = [p for p in (provider_base.normalize_pmcid(t) for t in [pmc_direct, *tokens]) if p]
+        arxiv_ids = [a for a in (provider_base.arxiv_id_from_doi(t) for t in tokens) if a]
+        if not (pmc_direct or pmcids or arxiv_ids):
+            continue
+        oa_urls = {
+            _strip_url(u)
+            for u in tokens
+            if u.startswith(("http://", "https://"))
+            and (provider_base.normalize_pmcid(u) or provider_base.arxiv_id_from_doi(u))
+        }
+        work_keys = provider_base.all_record_keys(matched_paper) | {doi_key.lower()}
+        cid = (srow.get("claim_id") or "?").strip()
+        if _has_failed_fulltext_attempt(cid, work_keys, pmcids, arxiv_ids, oa_urls, failed_attempts):
+            continue
+        doi_label = provider_base.normalize_doi(matched_paper.get("doi")) or doi_key
+        warnings.append(
+            f"Source '{cid}' ({doi_label}) is marked '(abstract only)' despite open-access arXiv/PMC availability "
+            f"with no failed full-text attempt logged in appendix/data_attempts.csv."
+        )
+
+
+def _warn_post_output_limitation_attempts(
+    report_dir: Path, appendix_dir: Path, sources_rows: list[dict[str, str]], warnings: list[str]
+) -> None:
+    """Warn (P0-DATA) when a limitation-style attempt is logged after output.txt with no prior attempt."""
+    from datetime import timezone
+
+    attempts_csv = appendix_dir / "data_attempts.csv"
+    if not sources_rows or not attempts_csv.is_file():
+        return
+    output_resolved = (appendix_dir / "output.txt").resolve()
+    out_dt = None
+    for srow in sources_rows:
+        if (srow.get("kind") or "").strip().lower() != "own-computation":
+            continue
+        surl = (srow.get("url") or "").strip().replace("\\", "/")
+        if not surl or not (surl.startswith("file://") or "://" not in surl):
+            continue
+        if _local_source_path(surl, report_dir) != output_resolved:
+            continue
+        dt = _parse_utc((srow.get("retrieved_utc") or "").strip())
+        if dt is not None and (out_dt is None or dt > out_dt):
+            out_dt = dt
+    if out_dt is None:
+        return
+    out_utc = out_dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    groups: dict[str, dict[str, Any]] = {}
+    for arow in _read_csv_dict(attempts_csv):
+        target_display = plain_cell((arow.get("target_series") or "").strip())
+        norm_target = re.sub(r"\s+", " ", target_display).strip().lower()
+        if not norm_target:
+            continue
+        att_dt = _parse_utc((arow.get("attempted_utc") or "").strip())
+        if att_dt is None:
+            continue
+        grp = groups.setdefault(norm_target, {"has_prior": False, "post_lim": []})
+        if att_dt <= out_dt:
+            grp["has_prior"] = True
+        elif (arow.get("outcome") or "").strip().lower() in {"not found", "not used"}:
+            grp["post_lim"].append((att_dt, target_display))
+
+    for norm_target in sorted(groups):
+        grp = groups[norm_target]
+        if grp["has_prior"] or not grp["post_lim"]:
+            continue
+        first_dt, first_display = min(grp["post_lim"], key=lambda item: item[0])
+        att_utc = first_dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        warnings.append(
+            f"Data attempt for '{first_display}' in appendix/data_attempts.csv was logged after output.txt "
+            f"({att_utc} > {out_utc}) with no prior attempt."
+        )
 
 
 def validate_report_full(
@@ -200,6 +379,10 @@ def validate_report_full(
 
     if not markdown_text or not markdown_text.strip():
         return ["Report is empty. All 7 required Heurisma sections must be present."], warnings
+
+    if report_dir is not None and (report_dir / "appendix").is_symlink():
+        (errors if level is not None and level >= 2 else warnings).append(APPENDIX_LINK_MESSAGE)
+        report_dir = None  # nothing behind the link is read
 
     clean_text = _strip_fenced_code_blocks(markdown_text)
 
@@ -721,6 +904,10 @@ def validate_report_full(
                             )
                             break
 
+            # R6: opt-in provenance warnings for unattempted OA full text and post-output limitation attempts
+            _warn_unattempted_oa_fulltext(appendix_dir, sources_rows, warnings)
+            _warn_post_output_limitation_attempts(report_dir, appendix_dir, sources_rows, warnings)
+
             # P2: every subagent gate leaves a trace in appendix/gates/ (a manual record when no subagents exist)
             gates_dir = appendix_dir / "gates"
             gate_sink = errors if level == 3 else warnings
@@ -733,7 +920,8 @@ def validate_report_full(
                 if gate == "reviewer" and level != 3:  # Reviewer #2 is dispatched at Level 3 only
                     continue
                 gpath = gates_dir / f"{gate}.md"
-                gtext = gpath.read_text(encoding="utf-8", errors="replace") if gpath.is_file() else ""
+                readable = _is_inside(gpath, appendix_dir) and gpath.is_file()
+                gtext = gpath.read_text(encoding="utf-8", errors="replace") if readable else ""
                 if not gtext.strip():
                     gate_sink.append(
                         f"appendix/gates/{gate}.md is missing or empty; save the {gate.replace('_', '-')} gate output "
@@ -813,6 +1001,8 @@ def validate_report_full(
             # C8: gate files are embedded in report.html, so they must not quote home paths or literal markers
             if gates_dir.is_dir():
                 for gpath in sorted(gates_dir.glob("*.md")):
+                    if not _is_inside(gpath, appendix_dir):
+                        continue
                     gtext = gpath.read_text(encoding="utf-8", errors="replace")
                     if HOME_PATH_RE.search(gtext):
                         gate_sink_any = errors if level == 3 else warnings
@@ -865,7 +1055,7 @@ def validate_report_full(
                         outcome = (arow.get("outcome") or "").strip().lower()
                         if not outcome or outcome in ok_out:
                             continue
-                        att_target = (arow.get("target_series") or arow.get("source_tried") or "?").strip()
+                        att_target = plain_cell((arow.get("target_series") or arow.get("source_tried") or "?").strip())
                         stamp = (arow.get("attempted_utc") or "").strip()
                         stamp_dt = _parse_utc(stamp)
                         if stamp_dt is not None and stamp_dt >= start:
@@ -889,6 +1079,10 @@ def validate_report_full(
             pycache_found = False
             lake_found = False
             for fp in sorted(appendix_dir.rglob("*"), key=lambda p: p.relative_to(appendix_dir).parts):
+                if not _is_inside(fp, appendix_dir):
+                    if fp.is_symlink():
+                        warnings.append(f"appendix/{fp.relative_to(appendix_dir).as_posix()} is a symlink and is ignored")
+                    continue
                 if "__pycache__" in fp.parts or fp.suffix == ".pyc":
                     pycache_found = True
                     continue
@@ -1144,6 +1338,42 @@ def _readme_analysis_command(report_dir: Path) -> str:
     return ""
 
 
+# Host variables report code may see under --reproduce (plus HEURISMA_OFFLINE=1); everything else is dropped.
+# SYSTEMROOT/COMSPEC/WINDIR keep Windows interpreters (including nested multiprocessing children) able to start;
+# USERPROFILE and PATHEXT let Path.home() and shutil.which() work on Windows.
+REPRODUCE_ENV_ALLOW = (
+    "PATH",
+    "HOME",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TZ",
+    "SYSTEMROOT",
+    "COMSPEC",
+    "WINDIR",
+    "PYTHONUTF8",
+    "PYTHONHASHSEED",
+    "USERPROFILE",
+    "PATHEXT",
+)
+
+
+def _reproduce_env() -> dict[str, str]:
+    """The reduced environment for --reproduce: the allowlisted host variables that are set, plus offline mode."""
+    import os
+
+    env: dict[str, str] = {}
+    for key in REPRODUCE_ENV_ALLOW:
+        val = os.environ.get(key)
+        if val is not None:
+            env[key] = val
+    env["HEURISMA_OFFLINE"] = "1"
+    return env
+
+
 def _reproduce_worker(
     work_str: str,
     script_rel: str,
@@ -1151,12 +1381,22 @@ def _reproduce_worker(
     out_file: str,
     err_file: str,
     scripts_dir: str,
+    env: dict[str, str],
 ) -> None:
-    """Execute a verified appendix/analysis.py inside a child Python process (compatible with fork, spawn, and -I)."""
+    """Execute a verified appendix/analysis.py inside a child Python process (compatible with fork, spawn, and -I).
+
+    The child's environment is replaced by ``env`` before any report code runs. Popping keys also unsets them at
+    the OS level, so processes the script starts itself (e.g. a nested ``multiprocessing.Pool``) inherit only
+    ``env``. This is environment hygiene, not a sandbox: the script keeps the user's file and network access.
+    """
     import importlib.util
     import io
     import os
 
+    # Bounded exception to the bare os.environ rule (see tests/test_security_scanner_guard.py).
+    for key in list(os.environ.keys()):
+        os.environ.pop(key, None)
+    os.environ.update(env)
     os.chdir(work_str)
     sys.dont_write_bytecode = True
     script_path = Path(work_str) / script_rel
@@ -1295,6 +1535,8 @@ def reproduce(report_dir: Path, command: str | None = None, timeout: int = 300) 
     import shutil
     import tempfile
 
+    if (report_dir / "appendix").is_symlink():
+        return [f"reproduce: {APPENDIX_LINK_MESSAGE}"]
     repro_json = report_dir / "appendix" / "reproduce.json"
     use_pipeline = command is None and (repro_json.is_file() or repro_json.is_symlink())
     declared_outputs: list[str] = []
@@ -1330,6 +1572,13 @@ def reproduce(report_dir: Path, command: str | None = None, timeout: int = 300) 
                 resolved_orig.relative_to(orig_appendix_root)
             except ValueError:
                 return [f"reproduce: {script_rel} is a symlink escaping the report directory."]
+
+    # copytree(symlinks=True) would carry links into the workspace, where report code could follow them to
+    # host files. Refuse every symlink under appendix/ (file or directory; rglob does not descend linked dirs).
+    if orig_appendix_root.is_dir():
+        for fp in sorted(orig_appendix_root.rglob("*")):
+            if fp.is_symlink():
+                return [f"appendix/{fp.relative_to(orig_appendix_root).as_posix()} is a symlink; --reproduce refuses it."]
 
     errors: list[str] = []
     with tempfile.TemporaryDirectory() as tmp:
@@ -1391,12 +1640,13 @@ def reproduce(report_dir: Path, command: str | None = None, timeout: int = 300) 
                 target.unlink(missing_ok=True)
 
         scripts_dir = str(Path(__file__).resolve().parent)
+        child_env = _reproduce_env()
         for step_idx, (script_rel, script_args, redirect_target) in enumerate(validated_steps):
             out_file = tmp_path / f"repro_stdout_{step_idx}.bin"
             err_file = tmp_path / f"repro_stderr_{step_idx}.bin"
             proc = multiprocessing.Process(
                 target=_reproduce_worker,
-                args=(str(work), script_rel, script_args, str(out_file), str(err_file), scripts_dir),
+                args=(str(work), script_rel, script_args, str(out_file), str(err_file), scripts_dir, child_env),
             )
             proc.start()
             proc.join(timeout)
@@ -1501,6 +1751,8 @@ def reproduce_lean(
     from contracts import FORMAL_PROOFS_CSV
     import formal_math
 
+    if (report_dir / "appendix").is_symlink():
+        return [f"reproduce: {APPENDIX_LINK_MESSAGE}"], []
     reg_path = report_dir / "appendix" / FORMAL_PROOFS_CSV
     if not reg_path.is_file():
         return [], []
@@ -1735,6 +1987,14 @@ def _run(args: argparse.Namespace) -> int:
     if not args.report_path.is_file():
         print(f"Error: File not found: {args.report_path}", file=sys.stderr)
         return 1
+
+    if args.gate_hash or args.gate_header or args.check_gate or args.diff is not None:
+        run_dirs = [args.report_path.parent]
+        if args.diff is not None:
+            run_dirs.append(args.diff.parent if args.diff.is_file() else args.diff)
+        if any((d / "appendix").is_symlink() for d in run_dirs):
+            print(f"Error: {APPENDIX_LINK_MESSAGE}", file=sys.stderr)
+            return 1
 
     if args.gate_hash:
         print(gate_hash(args.report_path.parent, args.gate_hash))

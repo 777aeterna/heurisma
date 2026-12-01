@@ -60,6 +60,7 @@ skills/heurisma/
     ├── contracts.py                   # Single source of truth for version, tags, schemas, gates & section patterns
     ├── local_data.py                  # Inventory, preview, per-column CSV/XLSX/JSON reader, register, import, intake, prereg, run-start
     ├── fetch_lib.py                   # Retry/backoff HTTP fetcher with checksums, size caps, download_log, offline guard, URL redaction & private-host/redirect guard
+    ├── textsafe.py                    # CSV cell neutralizer for appended log rows (spreadsheet formulas, control & bidi characters)
     ├── svg_charts.py                  # Zero-dependency SVG chart engine & charts.json schema validator
     ├── qa_checks.py                   # Deterministic Stage 6 QA checks 1-8 as one command (JSON output)
     ├── render_report.py               # Working-paper HTML/SVG renderer with URL allowlist, {{num:}} & freshness hash

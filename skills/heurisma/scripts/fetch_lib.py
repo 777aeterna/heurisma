@@ -21,7 +21,9 @@ import ipaddress
 import os
 import re
 import socket
+import ssl
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -35,14 +37,25 @@ if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 from contracts import __version__ as __version__  # noqa: E402
 import local_data  # noqa: E402
+from textsafe import safe_cell, safe_path_cell  # noqa: E402
 
 DEFAULT_USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) research-script (+reproducible appendix)"
 DOWNLOAD_COLS = ("file", "url", "retrieved_utc", "bytes", "sha256")
 RETRY_STATUS = {408, 425, 429, 500, 502, 503, 504}
 MAX_BYTES_DEFAULT = 50 * 1024 * 1024
 # A credential in a query string (an API key, a contact address) must never reach a log: the connector passes its own
-# redacted ``log_url``; for any other caller the same pattern is the default.
-QUERY_SECRET = re.compile(r"(?i)\b(api_key|apikey|mailto|email)=([^&\s\"']+)")
+# redacted ``log_url``; for any other caller the same pattern is the default. ``providers.base.redact`` reuses it.
+# A name may carry a prefix (``client_secret``, ``refresh_token``, ``x-api-key``); so may a cursor (``next_page_token``), which
+# is redacted too, the safe side. ``pageToken`` is not. The lookbehind lets a match start only at the head of a name, which
+# keeps the scan linear.
+QUERY_SECRET = re.compile(
+    r"(?i)(?<![A-Za-z0-9_-])((?:[A-Za-z0-9]*[_-])*(?:api[_-]?key|access[_-]?token|auth[_-]?token|token|secret|password|passwd|mailto|email|sig|signature))"
+    r"=([^&\s\"']+)"
+)
+# ``scheme://user:pass@`` anywhere in free text (an exception message): allow ``?``/``#`` when a ``:`` user/pass separator is present before ``?``/``#``, else stop at ``?``/``#`` so query emails are untouched.
+_TEXT_USERINFO = re.compile(
+    r"(?i)(?<![a-z0-9+.-])([0-9+.-]*[a-z][a-z0-9+.-]*://)(?:[^/?#:\s]*:[^/\s]*@|[^/?#\s]*@)"
+)  # lookbehind and ':'-free username keep the scan linear
 
 
 def scrub_url(url: str) -> str:
@@ -56,6 +69,18 @@ def scrub_url(url: str) -> str:
     if host and "@" in parts.netloc:
         url = parts._replace(netloc=parts.netloc.rpartition("@")[2]).geturl()
     return url
+
+
+def scrub_text(text: str) -> str:
+    """Free text (a failure reason) with credential-like query values redacted and URL userinfo removed wherever it appears."""
+    return _TEXT_USERINFO.sub(r"\1", QUERY_SECRET.sub(lambda m: f"{m.group(1)}=REDACTED", text))
+
+
+def _tls_context() -> ssl.SSLContext:
+    """The system's verifying default context with TLS 1.2 as the floor, whatever the local OpenSSL would accept."""
+    ctx = ssl.create_default_context()
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    return ctx
 
 
 class Refused(urllib.error.URLError):
@@ -182,7 +207,7 @@ class _PinnedHTTPSConnection(_PinnedHTTPConnection, http.client.HTTPSConnection)
 
 class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
     def __init__(self, ip: str) -> None:
-        super().__init__()
+        super().__init__(context=_tls_context())
         self._ip = ip
         self._req_host: str | None = None
         self._req_port: int | None = None
@@ -216,11 +241,28 @@ class _PinnedHTTPHandler(urllib.request.HTTPHandler):
         return _PinnedHTTPConnection(target_host, self._ip, port=self._req_port, timeout=timeout)
 
 
-class _GuardedRedirects(urllib.request.HTTPRedirectHandler):
-    """Follow only http(s) redirects and, when asked, never to a private or local address (a public link can redirect inwards)."""
+_REDIRECT_CODES = frozenset({301, 302, 303, 307, 308})
+_SENSITIVE_REDIRECT_HEADERS = frozenset({"authorization", "proxy-authorization", "cookie", "host"})
+MAX_REDIRECTS_DEFAULT = 4
 
-    def __init__(self, *, block_private: bool, allowed_hosts: tuple[str, ...], pinned_host: str | None = None) -> None:
+
+class _GuardedRedirects(urllib.request.HTTPRedirectHandler):
+    """Follow only http(s) redirects and, when asked, never to a private or local address (a public link can redirect inwards).
+
+    At most ``max_redirects`` hops are followed, and a hop to another origin (scheme, host or port) drops the credential
+    headers (``Authorization``, ``Proxy-Authorization``, ``Cookie``, ``Host``) for the rest of the chain, as pinned mode does.
+    """
+
+    def __init__(
+        self,
+        *,
+        block_private: bool,
+        allowed_hosts: tuple[str, ...],
+        pinned_host: str | None = None,
+        max_redirects: int = MAX_REDIRECTS_DEFAULT,
+    ) -> None:
         self.block_private, self.allowed_hosts, self.pinned_host = block_private, allowed_hosts, pinned_host
+        self.max_redirects = max_redirects
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[no-untyped-def]
         try:
@@ -234,7 +276,24 @@ class _GuardedRedirects(urllib.request.HTTPRedirectHandler):
             raise Refused(f"redirect to a different host ({parts.hostname}) refused while the connection is pinned")
         if self.block_private and _blocked(parts.hostname, self.allowed_hosts):
             raise Refused(f"redirect to a private or local address ({parts.hostname}) refused")
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
+        hops = getattr(req, "_heurisma_redirect_hops", 0) + 1
+        if hops > self.max_redirects:
+            raise Refused(f"too many redirects (limit {self.max_redirects})")
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is None:
+            return None
+        new._heurisma_redirect_hops = hops
+        try:
+            old_parts = urlparse(req.full_url)
+            same_origin = _origin_key(old_parts, old_parts.port) == _origin_key(parts, parts.port)
+        except ValueError:
+            same_origin = False
+        if not same_origin:
+            # urllib copies ``req.headers`` (keys normalised by str.capitalize) into the new request; strip by lower-case name.
+            for table in (new.headers, new.unredirected_hdrs):
+                for name in [k for k in table if k.lower() in _SENSITIVE_REDIRECT_HEADERS]:
+                    del table[name]
+        return new
 
     def http_error_302(self, req, fp, code, msg, headers):  # type: ignore[no-untyped-def]
         try:
@@ -260,11 +319,6 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         return None
 
     http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
-
-
-_REDIRECT_CODES = frozenset({301, 302, 303, 307, 308})
-_SENSITIVE_REDIRECT_HEADERS = frozenset({"authorization", "proxy-authorization", "cookie", "host"})
-MAX_REDIRECTS_DEFAULT = 4
 
 
 def _resolve_public(host: str | None, allowed_hosts: tuple[str, ...], *, is_redirect: bool = False) -> str | None:
@@ -330,6 +384,8 @@ def _fetch_pinned(
         handlers: list[Any] = [_NoRedirectHandler()]
         if pinned_ip is not None:
             handlers.insert(0, _PinnedHTTPSHandler(pinned_ip) if parts.scheme == "https" else _PinnedHTTPHandler(pinned_ip))
+        else:  # an allowlisted host is not pinned, but its TLS still gets the floor
+            handlers.insert(0, urllib.request.HTTPSHandler(context=_tls_context()))
         hop_opener = urllib.request.build_opener(*handlers).open
         req = urllib.request.Request(current_url, headers=current_headers)
         try:
@@ -362,13 +418,31 @@ _LOG_LOCK = threading.Lock()
 
 def _log_download(path: Path, row: dict[str, object]) -> None:
     with _LOG_LOCK:
+        local_data.refuse_symlink(path)
         path.parent.mkdir(parents=True, exist_ok=True)
         new = not path.exists() or path.stat().st_size == 0
         with path.open("a", newline="", encoding="utf-8") as fh:
             writer = csv.DictWriter(fh, fieldnames=list(DOWNLOAD_COLS), lineterminator="\n")
             if new:
                 writer.writeheader()
-            writer.writerow(row)
+            safe = {k: safe_cell(v) for k, v in row.items()}
+            safe["file"] = safe_path_cell(str(row["file"]))  # the validator opens and matches this one
+            writer.writerow(safe)
+
+
+def write_atomic(dest: Path, payload: bytes) -> None:
+    """Write ``payload`` to ``dest`` through a new, unpredictably named ``.part`` file and ``os.replace``: a link planted
+    at a guessable name is never written through, and a failure leaves no temporary file."""
+    # the prefix is cut so that a long destination name does not push the temporary one past the filesystem limit
+    fd, tmp_name = tempfile.mkstemp(dir=dest.parent, prefix=dest.name[:60] + ".", suffix=".part")
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(payload)
+        os.chmod(tmp_name, 0o644)  # mkstemp creates 0600
+        os.replace(tmp_name, dest)
+    finally:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
 
 
 def fetch(
@@ -405,7 +479,9 @@ def fetch(
     hosts in ``allowed_hosts``: use it for a link that came out of a response, which an attacker can point at the user's network.
     The default keeps the old behaviour so that a user's own ``fetch_data.py`` can read an intranet source. The host is resolved
     before the request and again by the HTTP client, so this is a guard against careless links, not against a hostile DNS server.
-    Redirects to any scheme but http(s) are always refused. ``on_fail(outcome, reason)`` is called with what was logged when the
+    Redirects to any scheme but http(s) are always refused, at most ``MAX_REDIRECTS_DEFAULT`` hops are followed, and a hop to
+    another origin drops ``Authorization``, ``Proxy-Authorization`` and ``Cookie``. Failure reasons are scrubbed of credentials
+    before they are logged, and TLS below 1.2 is refused. ``on_fail(outcome, reason)`` is called with what was logged when the
     download fails (so a caller can tell a 404 from an outage without rereading ``data_attempts.csv``).
     """
     appendix = Path(appendix)
@@ -414,10 +490,13 @@ def fetch(
     if data_dir not in dest.parents:
         raise ValueError(f"filename {filename!r} escapes {data_dir}")
     attempts_csv = appendix / "data_attempts.csv"
+    for log in (attempts_csv, appendix / "download_log.csv"):
+        local_data.refuse_symlink(log)  # before any request: a planted link is never appended through
 
     shown = log_url or scrub_url(url)
 
     def fail(outcome: str, reason: str) -> None:
+        reason = scrub_text(reason)  # an exception message can quote a URL with its credentials
         with _LOG_LOCK:
             local_data.append_attempt(attempts_csv, target, source, f"GET {shown}", outcome, failure_reason=reason)
         if on_fail is not None:
@@ -438,7 +517,10 @@ def fetch(
         return None
 
     if opener is urllib.request.urlopen and allow_private:
-        opener = urllib.request.build_opener(_GuardedRedirects(block_private=False, allowed_hosts=allowed_hosts)).open
+        opener = urllib.request.build_opener(
+            urllib.request.HTTPSHandler(context=_tls_context()),
+            _GuardedRedirects(block_private=False, allowed_hosts=allowed_hosts),
+        ).open
 
     ua = user_agent or os.environ.get("HEURISMA_UA") or DEFAULT_USER_AGENT
     req_headers = {"User-Agent": ua, **(headers or {})}
@@ -480,9 +562,7 @@ def fetch(
         fail("rejected", f"checksum mismatch: got {digest[:16]}, expected {expected_sha256[:16]}")
         return None
     dest.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dest.with_suffix(dest.suffix + ".part")
-    tmp.write_bytes(payload)
-    tmp.replace(dest)
+    write_atomic(dest, payload)
     _log_download(
         appendix / "download_log.csv",
         {"file": filename, "url": shown, "retrieved_utc": local_data.utc_now(), "bytes": len(payload), "sha256": digest},

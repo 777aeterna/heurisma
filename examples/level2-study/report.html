@@ -3,6 +3,8 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; form-action 'none'" />
+  <meta name="referrer" content="no-referrer" />
   <title>Audit of Internal Pair-Programming Hours vs. Bug-Fix Throughput (12-Team Study)</title>
   <style>
     :root {
@@ -60,9 +62,10 @@
     figure.paper-fig { margin: 1.5rem 0; page-break-inside: avoid; }
     .fig-title { font-size: 0.95rem; margin-bottom: 0.35rem; color: var(--text); }
     figcaption { font-size: 0.84rem; color: var(--muted); margin-top: 0.35rem; line-height: 1.4; }
-    details.fig-data, details.appendix-item {
+    details.fig-data, details.appendix-item, details.appendix-group {
       margin-top: 0.5rem; font-size: 0.85rem; border-top: 1px solid var(--rule); padding-top: 0.35rem;
     }
+    details.appendix-group ul { margin: 0.35rem 0 0.25rem; }
     details summary { cursor: pointer; color: var(--muted); font-family: system-ui, -apple-system, sans-serif; }
     pre { background: var(--tint); padding: 0.75rem; overflow-x: auto; font-size: 0.8rem; border: 1px solid var(--rule); }
     code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.86em; }
@@ -77,14 +80,14 @@
     @media print {
       body { font-size: 11pt; }
       .paper { max-width: none; padding: 0; }
-      details.fig-data, details.appendix-item { display: none; }
+      details.fig-data, details.appendix-item, details.appendix-group { display: none; }
       a[href^="http"]::after { content: " (" attr(href) ")"; font-size: 0.8em; color: #4b5563; }
       figure.paper-fig, table.booktabs { break-inside: avoid; }
     }
   </style>
 </head>
 <body>
-  <!-- heurisma-sources: sha256:215d06a9833e -->
+  <!-- heurisma-sources: sha256:1dec816cb2ec -->
   <article class="paper">
     <header class="title-block">
       <h1>Audit of Internal Pair-Programming Hours vs. Bug-Fix Throughput (12-Team Study)</h1>
@@ -156,7 +159,7 @@
 </table></div>
 <figure class="paper-fig" id="fig-2">
 <div class="fig-title"><strong>Figure 2.</strong> Correlation Sensitivity: Full Sample vs. Outlier-Excluded</div>
-<svg viewBox="0 0 680 304" width="100%" role="img" style="font-family: inherit; display: block;"><title>Correlation Sensitivity: Full Sample vs. Outlier-Excluded</title><desc>Excluding T12 reverses Pearson r from +0.98 to -0.77, matching the negative rank correlation.</desc><g data-bar-layout="vertical"></g><line x1="68" y1="268.0" x2="656" y2="268.0" stroke="#e2e8f0" stroke-width="1"/><text x="60" y="271.5" text-anchor="end" font-size="11" fill="#475569">-1</text><line x1="68" y1="210.5" x2="656" y2="210.5" stroke="#e2e8f0" stroke-width="1"/><text x="60" y="214.0" text-anchor="end" font-size="11" fill="#475569">-0.5</text><line x1="68" y1="153.0" x2="656" y2="153.0" stroke="#e2e8f0" stroke-width="1"/><text x="60" y="156.5" text-anchor="end" font-size="11" fill="#475569">0</text><line x1="68" y1="95.5" x2="656" y2="95.5" stroke="#e2e8f0" stroke-width="1"/><text x="60" y="99.0" text-anchor="end" font-size="11" fill="#475569">0.5</text><line x1="68" y1="38.0" x2="656" y2="38.0" stroke="#e2e8f0" stroke-width="1"/><text x="60" y="41.5" text-anchor="end" font-size="11" fill="#475569">1</text><line x1="68" y1="268" x2="656" y2="268" stroke="#334155" stroke-width="1.2"/><text x="68" y="28" text-anchor="start" font-size="11" font-weight="600" fill="#334155">Correlation coefficient</text><line x1="68" y1="153.0" x2="656" y2="153.0" stroke="#334155" stroke-width="1.2"/><rect class="bar" data-value="0.9804" x="157.5" y="40.3" width="56.0" height="112.7" rx="2" fill="#0072B2"/><text x="185.5" y="35.3" text-anchor="middle" font-size="10" fill="#1e293b">0.98</text><rect class="bar" data-value="-0.7742" x="216.5" y="153.0" width="56.0" height="89.0" rx="2" fill="#D55E00"/><text x="244.5" y="254.0" text-anchor="middle" font-size="10" fill="#1e293b">-0.774</text><text class="cat-label" data-group="0" x="215.0" y="286" text-anchor="middle" font-size="11" fill="#334155">Pearson r</text><rect class="bar" data-value="-0.3612" x="451.5" y="153.0" width="56.0" height="41.5" rx="2" fill="#0072B2"/><text x="479.5" y="206.5" text-anchor="middle" font-size="10" fill="#1e293b">-0.361</text><rect class="bar" data-value="-0.7791" x="510.5" y="153.0" width="56.0" height="89.6" rx="2" fill="#D55E00"/><text x="538.5" y="254.6" text-anchor="middle" font-size="10" fill="#1e293b">-0.779</text><text class="cat-label" data-group="1" x="509.0" y="286" text-anchor="middle" font-size="11" fill="#334155">Spearman rho</text><rect x="462.5" y="7" width="11" height="11" rx="2" fill="#0072B2"/><text x="477.5" y="16" font-size="10.5" fill="#1e293b">Full (n=12)</text><rect x="556.0" y="7" width="11" height="11" rx="2" fill="#D55E00"/><text x="571.0" y="16" font-size="10.5" fill="#1e293b">Clean (n=11)</text></svg>
+<svg viewBox="0 0 680 304" width="100%" role="img" style="font-family: inherit; display: block;"><title>Correlation Sensitivity: Full Sample vs. Outlier-Excluded</title><desc>Excluding T12 reverses Pearson r from +0.98 to -0.77, matching the negative rank correlation.</desc><g data-bar-layout="vertical"></g><line x1="68" y1="268.0" x2="656" y2="268.0" stroke="#e2e8f0" stroke-width="1"/><text x="60" y="271.5" text-anchor="end" font-size="11" fill="#475569">-1</text><line x1="68" y1="210.5" x2="656" y2="210.5" stroke="#e2e8f0" stroke-width="1"/><text x="60" y="214.0" text-anchor="end" font-size="11" fill="#475569">-0.5</text><line x1="68" y1="153.0" x2="656" y2="153.0" stroke="#e2e8f0" stroke-width="1"/><text x="60" y="156.5" text-anchor="end" font-size="11" fill="#475569">0</text><line x1="68" y1="95.5" x2="656" y2="95.5" stroke="#e2e8f0" stroke-width="1"/><text x="60" y="99.0" text-anchor="end" font-size="11" fill="#475569">0.5</text><line x1="68" y1="38.0" x2="656" y2="38.0" stroke="#e2e8f0" stroke-width="1"/><text x="60" y="41.5" text-anchor="end" font-size="11" fill="#475569">1</text><line x1="68" y1="268" x2="656" y2="268" stroke="#334155" stroke-width="1.2"/><text x="68" y="28" text-anchor="start" font-size="11" font-weight="600" fill="#334155">Correlation coefficient</text><line x1="68" y1="153.0" x2="656" y2="153.0" stroke="#334155" stroke-width="1.2"/><rect class="bar" data-value="0.9804" x="157.5" y="40.3" width="56.0" height="112.7" rx="2" fill="#0072B2"/><text x="185.5" y="35.3" text-anchor="middle" font-size="10" fill="#1e293b">0.98</text><rect class="bar" data-value="-0.7742" x="216.5" y="153.0" width="56.0" height="89.0" rx="2" fill="#D55E00"/><text x="244.5" y="254.0" text-anchor="middle" font-size="10" fill="#1e293b">-0.774</text><text class="cat-label" data-group="0" x="215.0" y="286" text-anchor="middle" font-size="11" fill="#334155">Pearson r</text><rect class="bar" data-value="-0.3612" x="451.5" y="153.0" width="56.0" height="41.5" rx="2" fill="#0072B2"/><text x="479.5" y="206.5" text-anchor="middle" font-size="10" fill="#1e293b">-0.361</text><rect class="bar" data-value="-0.7791" x="510.5" y="153.0" width="56.0" height="89.6" rx="2" fill="#D55E00"/><text x="538.5" y="254.6" text-anchor="middle" font-size="10" fill="#1e293b">-0.779</text><text class="cat-label" data-group="1" x="509.0" y="286" text-anchor="middle" font-size="11" fill="#334155">Spearman ρ</text><rect x="462.5" y="7" width="11" height="11" rx="2" fill="#0072B2"/><text x="477.5" y="16" font-size="10.5" fill="#1e293b">Full (n=12)</text><rect x="556.0" y="7" width="11" height="11" rx="2" fill="#D55E00"/><text x="571.0" y="16" font-size="10.5" fill="#1e293b">Clean (n=11)</text></svg>
 <figcaption><em>Note:</em> Excluding T12 reverses Pearson r from +0.98 to -0.77, matching the negative rank correlation. <em>Source:</em> Internal 12-team CSV; computed in appendix/analysis.py.</figcaption>
 <details class="fig-data"><summary>Figure data preview</summary><table class="booktabs compact"><thead><tr><th>Group</th><th>Full (n=12)</th><th>Clean (n=11)</th></tr></thead><tbody><tr><td>Pearson r</td><td class="num">0.9804</td><td class="num">-0.7742</td></tr><tr><td>Spearman rho</td><td class="num">-0.3612</td><td class="num">-0.7791</td></tr></tbody></table></details>
 </figure>

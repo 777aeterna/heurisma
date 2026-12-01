@@ -67,6 +67,7 @@ I18N: dict[str, dict[str, str]] = {
         "label": "Label",
         "value": "Value",
         "local_file": "local file",
+        "files": "files",
     },
     "es": {
         "figure": "Figura",
@@ -91,6 +92,7 @@ I18N: dict[str, dict[str, str]] = {
         "label": "Etiqueta",
         "value": "Valor",
         "local_file": "archivo local",
+        "files": "archivos",
     },
 }
 
@@ -119,6 +121,8 @@ LATEX_SYMBOLS: tuple[tuple[str, str], ...] = (
 
 MAX_APPENDIX_FILE_BYTES = 200 * 1024
 ALLOWED_APPENDIX_FILES = {"output.txt", "sources.csv", "data_attempts.csv", "README.md", "numbers.json"}
+BUNDLED_HELPER_SCRIPTS: frozenset[str] = frozenset({"local_data.py", "fetch_lib.py", "contracts.py", "textsafe.py"})
+GROUP_EXTERNAL_THRESHOLD: int = 10
 FIG_MARKER_RE = re.compile(r"^\{\{fig:([A-Za-z0-9_-]+)\}\}$")
 NUM_MARKER_RE = re.compile(r"\{\{num:([A-Za-z0-9_.-]+)\}\}")
 NUMERIC_CELL_RE = re.compile(r"^[+\-−]?\s*[$€%]?\s*[\d.,]+(?:\s*[%x×])?$")
@@ -175,7 +179,7 @@ def _apply_scientific_notation(text: str) -> str:
 
 
 # The validator's HOME_PATH_RE (checks/common.py), widened to the whole path; duplicated so the renderer never imports checks/.
-_HOME_PATH_RE = re.compile(r"(?:/home/[^/\s]+|/Users/[^/\s]+|[A-Za-z]:\\Users\\[^\\\s]+)[^\s\"'`<>|)]*")
+_HOME_PATH_RE = re.compile(r"(?:/home/[^/\s]+|/Users/[^/\s]+|[A-Za-z]:[/\\]Users[/\\][^/\\\s]+)[^\s\"'`<>|)]*")
 _UNVERIFIED_RE = re.compile(r"^(?!\s*QUOTE:)(.*?UNVERIFIED:).*$", re.MULTILINE)
 
 
@@ -232,11 +236,50 @@ class _CitationTracker:
         return ", ".join(rendered)
 
 
+def _is_inside(path: Path, root: Path) -> bool:
+    """False for symlinks and for paths whose resolved location leaves ``root``."""
+    if path.is_symlink():
+        return False
+    try:
+        path.resolve().relative_to(root.resolve())
+    except (OSError, RuntimeError, ValueError):
+        return False
+    return True
+
+
+def _usable_appendix(appendix_dir: Path | None) -> Path | None:
+    """None when ``appendix_dir`` is itself a symlink: nothing behind it is read."""
+    return None if appendix_dir is None or appendix_dir.is_symlink() else appendix_dir
+
+
+def _follows_ignored_link(path: Path, appendix_dir: Path) -> bool:
+    """True when opening ``path`` would read through a symlinked appendix, or a link in it that the renderer ignores."""
+    current = path.absolute()
+    try:
+        for _ in range(40):  # bounded walk of a symlink chain
+            if any(p.exists() and p.samefile(appendix_dir) for p in current.parents):
+                if appendix_dir.is_symlink() or not _is_inside(current, appendix_dir):
+                    return True
+            if not current.is_symlink():
+                return False
+            current = current.parent / current.readlink()
+    except OSError:
+        return False  # no appendix to protect, or an unreadable path that the later open reports
+    return True
+
+
+def _read_withheld_inside(appendix_dir: Path) -> dict[str, str]:
+    """Withheld full texts, read only for a paper run whose manifest is a real file inside the appendix."""
+    if not (appendix_dir / "papers.csv").is_file() or not _is_inside(appendix_dir / WITHHELD_MANIFEST, appendix_dir):
+        return {}
+    return read_withheld(appendix_dir)
+
+
 def _load_sources(appendix_dir: Path | None) -> list[dict[str, str]]:
     if appendix_dir is None:
         return []
     src_csv = appendix_dir / "sources.csv"
-    if not src_csv.is_file():
+    if not _is_inside(src_csv, appendix_dir) or not src_csv.is_file():
         return []
     try:
         with src_csv.open(encoding="utf-8", newline="") as fh:
@@ -637,9 +680,11 @@ def _render_references(tracker: _CitationTracker, i18n: dict[str, str]) -> str:
         tier = html.escape((row.get("tier") or "").strip())
         accessed = html.escape((row.get("accessed_date") or "").strip())
         as_of = html.escape((row.get("data_as_of") or "").strip())
+        # A control or invisible character makes the address plain text: _is_safe_url alone only ignores it.
+        linkable = url.startswith(("http://", "https://")) and url.isprintable() and _is_safe_url(html.escape(url))
         url_html = (
-            f' <a href="{html.escape(url)}">{html.escape(url)}</a>'
-            if url.startswith(("http://", "https://"))
+            f' <a href="{html.escape(url)}" rel="noopener noreferrer">{html.escape(url)}</a>'
+            if linkable
             else (
                 f" <code>{html.escape(Path(unquote(url[len('file://'):] if url.startswith('file://') else url)).name)}</code> ({html.escape(local_note)})"
                 if is_local
@@ -667,7 +712,7 @@ def _render_qa_fail_banner(appendix_dir: Path | None, resolved_lang: str) -> str
     if appendix_dir is None:
         return ""
     qa_path = appendix_dir / "gates" / "qa.md"
-    if not qa_path.is_file():
+    if not _is_inside(qa_path, appendix_dir) or not qa_path.is_file():
         return ""
     qa_text = qa_path.read_text(encoding="utf-8", errors="replace")
     has_qa_pass = bool(re.search(r"^\s*QA:\s*PASS\b", qa_text, re.MULTILINE | re.IGNORECASE))
@@ -711,7 +756,7 @@ def _render_formal_not_replayed(appendix_dir: Path | None, resolved_lang: str) -
     if appendix_dir is None:
         return ""
     registry = appendix_dir / "formal_proofs.csv"
-    if not registry.is_file():
+    if not _is_inside(registry, appendix_dir) or not registry.is_file():
         return ""
     try:
         with registry.open(encoding="utf-8-sig", newline="") as fh:
@@ -738,9 +783,11 @@ def _render_appendices(appendix_dir: Path | None, i18n: dict[str, str]) -> str:
     if appendix_dir is None or not appendix_dir.is_dir():
         return ""
     embedded: list[str] = []
-    linked: list[str] = []
+    linked: list[tuple[Path, int, str]] = []
 
     for path in sorted(appendix_dir.rglob("*")):
+        if not _is_inside(path, appendix_dir):
+            continue
         if path.is_dir() or "__pycache__" in path.parts or ".lake" in path.parts or path.suffix == ".pyc":
             continue
         rel = path.relative_to(appendix_dir)
@@ -749,7 +796,8 @@ def _render_appendices(appendix_dir: Path | None, i18n: dict[str, str]) -> str:
 
         in_data_dir = "data" in rel.parts
         is_gate_trace = rel.parts[:1] == ("gates",) and path.suffix == ".md"
-        is_allowed_text = (not in_data_dir) and (
+        is_bundled_helper = path.name in BUNDLED_HELPER_SCRIPTS
+        is_allowed_text = (not in_data_dir) and (not is_bundled_helper) and (
             path.suffix == ".py" or path.name in ALLOWED_APPENDIX_FILES or is_gate_trace
         )
 
@@ -768,22 +816,42 @@ def _render_appendices(appendix_dir: Path | None, i18n: dict[str, str]) -> str:
                 f"<pre><code>{content}</code></pre></details>"
             )
         else:
-            linked.append(
+            linked.append((
+                rel.parent,
+                size,
                 f'<li><a href="appendix/{rel_str}"><code>appendix/{rel_str}</code></a> '
-                f'({size:,} bytes — {i18n["external_artifact"]})</li>'
-            )
+                f'({size:,} bytes — {i18n["external_artifact"]})</li>',
+            ))
 
-    withheld = (
-        [rel for rel in read_withheld(appendix_dir) if not (appendix_dir / rel).is_file()]
-        if (appendix_dir / "papers.csv").is_file()
-        else []
-    )
+    withheld = [rel for rel in _read_withheld_inside(appendix_dir) if not (appendix_dir / rel).is_file()]
     if not embedded and not linked and not withheld:
         return ""
     parts = [f'<section class="appendices"><h2>{i18n["appendices"]}</h2>']
     parts.extend(embedded)
     if linked:
-        parts.append(f'<h3>{i18n["external_files"]}</h3><ul>' + "".join(linked) + "</ul>")
+        by_parent: dict[Path, list[tuple[int, str]]] = {}
+        for parent, size, item_html in linked:
+            by_parent.setdefault(parent, []).append((size, item_html))
+        flat_items: list[str] = []
+        group_blocks: list[str] = []
+        files_word = i18n["files"]
+        for parent, entries in sorted(by_parent.items(), key=lambda kv: kv[0].as_posix()):
+            if parent != Path(".") and len(entries) >= GROUP_EXTERNAL_THRESHOLD:
+                dir_esc = html.escape(parent.as_posix())
+                total_bytes = sum(sz for sz, _ in entries)
+                items_html = "".join(item for _, item in entries)
+                group_blocks.append(
+                    f'<details class="appendix-group">'
+                    f'<summary><code>appendix/{dir_esc}/</code> ({len(entries)} {files_word}, {total_bytes:,} bytes)</summary>'
+                    f"<ul>{items_html}</ul></details>"
+                )
+            else:
+                flat_items.extend(item for _, item in entries)
+        ext_parts = [f'<h3>{i18n["external_files"]}</h3>']
+        if flat_items:
+            ext_parts.append(f'<ul>{"".join(flat_items)}</ul>')
+        ext_parts.extend(group_blocks)
+        parts.append("".join(ext_parts))
     if withheld:
         parts.append(
             f'<h3>{i18n["withheld_files"]}</h3><p>{i18n["withheld_note"]}</p><ul>'
@@ -809,6 +877,7 @@ def compute_source_hash(
     def _file_sha(path: Path) -> str:
         return hashlib.sha256(path.read_bytes()).hexdigest()
 
+    appendix_dir = _usable_appendix(appendix_dir)
     entries: list[tuple[str, str]] = [("renderer-version", __version__), ("report.md", _file_sha(report_md))]
     if charts is not None and charts.is_file():
         entries.append(("charts.json", _file_sha(charts)))
@@ -830,10 +899,9 @@ def compute_source_hash(
                 continue
             appendix_entries.append((rel.parts, f"appendix/{rel.as_posix()}", _file_sha(fp)))
         present = {label for _, label, _ in appendix_entries}
-        if (appendix_dir / "papers.csv").is_file():
-            for rel_str, sha in read_withheld(appendix_dir).items():  # a withheld full text counts with its recorded hash
-                if f"appendix/{rel_str}" not in present:
-                    appendix_entries.append((Path(rel_str).parts, f"appendix/{rel_str}", sha))
+        for rel_str, sha in _read_withheld_inside(appendix_dir).items():  # a withheld full text counts with its recorded hash
+            if f"appendix/{rel_str}" not in present:
+                appendix_entries.append((Path(rel_str).parts, f"appendix/{rel_str}", sha))
         entries.extend((label, sha) for _, label, sha in sorted(appendix_entries, key=lambda e: e[0]))
     digest = hashlib.sha256("".join(f"{label}\0{sha}\n" for label, sha in entries).encode("utf-8"))
     return digest.hexdigest()[:12]
@@ -856,12 +924,17 @@ def render_html(
     # The Section 7 qa-disclosure markers delimit an acceptance for the validator; only their lines are shown.
     report_md = _QA_DISCLOSURE_MARKER_RE.sub("", report_md)
     resolved_lang = detect_language(report_md, lang)
+    appendix_dir = _usable_appendix(appendix_dir)
     i18n = I18N[resolved_lang]
     hash_comment = f"<!-- heurisma-sources: sha256:{source_hash} -->\n  " if source_hash else ""
 
     # Substitute {{num:key}} placeholders from explicit numbers dict or appendix/numbers.json
     nums: dict[str, Any] = {}
-    if appendix_dir is not None and (appendix_dir / "numbers.json").is_file():
+    if (
+        appendix_dir is not None
+        and _is_inside(appendix_dir / "numbers.json", appendix_dir)
+        and (appendix_dir / "numbers.json").is_file()
+    ):
         try:
             loaded = json.loads((appendix_dir / "numbers.json").read_text(encoding="utf-8"))
             if isinstance(loaded, dict):
@@ -955,6 +1028,8 @@ def render_html(
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; form-action 'none'" />
+  <meta name="referrer" content="no-referrer" />
   <title>{html.escape(title)}</title>
   <style>
     :root {{
@@ -1012,9 +1087,10 @@ def render_html(
     figure.paper-fig {{ margin: 1.5rem 0; page-break-inside: avoid; }}
     .fig-title {{ font-size: 0.95rem; margin-bottom: 0.35rem; color: var(--text); }}
     figcaption {{ font-size: 0.84rem; color: var(--muted); margin-top: 0.35rem; line-height: 1.4; }}
-    details.fig-data, details.appendix-item {{
+    details.fig-data, details.appendix-item, details.appendix-group {{
       margin-top: 0.5rem; font-size: 0.85rem; border-top: 1px solid var(--rule); padding-top: 0.35rem;
     }}
+    details.appendix-group ul {{ margin: 0.35rem 0 0.25rem; }}
     details summary {{ cursor: pointer; color: var(--muted); font-family: system-ui, -apple-system, sans-serif; }}
     pre {{ background: var(--tint); padding: 0.75rem; overflow-x: auto; font-size: 0.8rem; border: 1px solid var(--rule); }}
     code {{ font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.86em; }}
@@ -1029,7 +1105,7 @@ def render_html(
     @media print {{
       body {{ font-size: 11pt; }}
       .paper {{ max-width: none; padding: 0; }}
-      details.fig-data, details.appendix-item {{ display: none; }}
+      details.fig-data, details.appendix-item, details.appendix-group {{ display: none; }}
       a[href^="http"]::after {{ content: " (" attr(href) ")"; font-size: 0.8em; color: #4b5563; }}
       figure.paper-fig, table.booktabs {{ break-inside: avoid; }}
     }}
@@ -1071,6 +1147,9 @@ def main(argv: list[str] | None = None) -> int:
     if not args.report_path.is_file():
         print(f"Error: Report not found: {args.report_path}", file=sys.stderr)
         return 1
+    if args.out.is_symlink():
+        print(f"Error: {args.out} is a symlink; refusing to write through it. Remove it and re-run.", file=sys.stderr)
+        return 1
 
     charts_data = None
     if args.charts is not None:
@@ -1078,6 +1157,13 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Error: Charts JSON not found: {args.charts}", file=sys.stderr)
             return 1
         charts_data = json.loads(args.charts.read_text(encoding="utf-8"))
+
+    if args.appendix is not None and args.appendix.is_symlink():
+        print(f"Warning: {args.appendix} is a symlink and is ignored.", file=sys.stderr)
+    implicit_appendix = args.appendix or args.report_path.parent / "appendix"
+    if args.numbers is not None and _follows_ignored_link(args.numbers, implicit_appendix):
+        print(f"Warning: {args.numbers} reads through an appendix symlink and is ignored.", file=sys.stderr)
+        args.numbers = None
 
     numbers_data = None
     if args.numbers is not None:

@@ -3,6 +3,8 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; form-action 'none'" />
+  <meta name="referrer" content="no-referrer" />
   <title>Hybrid Work (2 Days Remote) vs. Full-Time Office in Software Engineering: Retention, Output, and Seniority Heterogeneity</title>
   <style>
     :root {
@@ -67,9 +69,10 @@
     figure.paper-fig { margin: 1.5rem 0; page-break-inside: avoid; }
     .fig-title { font-size: 0.95rem; margin-bottom: 0.35rem; color: var(--text); }
     figcaption { font-size: 0.84rem; color: var(--muted); margin-top: 0.35rem; line-height: 1.4; }
-    details.fig-data, details.appendix-item {
+    details.fig-data, details.appendix-item, details.appendix-group {
       margin-top: 0.5rem; font-size: 0.85rem; border-top: 1px solid var(--rule); padding-top: 0.35rem;
     }
+    details.appendix-group ul { margin: 0.35rem 0 0.25rem; }
     details summary { cursor: pointer; color: var(--muted); font-family: system-ui, -apple-system, sans-serif; }
     pre { background: var(--tint); padding: 0.75rem; overflow-x: auto; font-size: 0.8rem; border: 1px solid var(--rule); }
     code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.86em; }
@@ -84,14 +87,14 @@
     @media print {
       body { font-size: 11pt; }
       .paper { max-width: none; padding: 0; }
-      details.fig-data, details.appendix-item { display: none; }
+      details.fig-data, details.appendix-item, details.appendix-group { display: none; }
       a[href^="http"]::after { content: " (" attr(href) ")"; font-size: 0.8em; color: #4b5563; }
       figure.paper-fig, table.booktabs { break-inside: avoid; }
     }
   </style>
 </head>
 <body>
-  <!-- heurisma-sources: sha256:d83e7e04e31a -->
+  <!-- heurisma-sources: sha256:7522e1c853e8 -->
   <article class="paper">
     <header class="title-block">
       <h1>Hybrid Work (2 Days Remote) vs. Full-Time Office in Software Engineering: Retention, Output, and Seniority Heterogeneity</h1>
@@ -239,7 +242,7 @@
 </li>
 </ul></main>
     
-    <section class="references"><h2>References</h2><ol class="ref-list"><li id="ref-1"><strong>[1]</strong> Bloom, N., Han, R., &amp; Liang, J. (2024). Hybrid working from home improves retention without damaging performance. Nature, 630, 920–925 (open-access full text read via Europe PMC PMC11208135). <a href="https://doi.org/10.1038/s41586-024-07500-2">https://doi.org/10.1038/s41586-024-07500-2</a> (Tier 1, data as of 2024-06, accessed 2026-11-20)</li><li id="ref-2"><strong>[2]</strong> Multi-site engineering CSV — copy supplied by the user; origin and allocation undocumented. <code>hybrid_rct_sites.csv</code> (local file, sha256 9a7419cd60560e66000022fb1d9f55afa4e207a447812d0bb4538b6e9f7f24b4) (Tier 3, data as of 2026-10, accessed 2026-11-20)</li><li id="ref-3"><strong>[3]</strong> Own computation: exact permutation audit (appendix/analysis.py). <code>analysis.py</code> (local file) (Tier 2, data as of 2026-11, accessed 2026-11-20)</li><li id="ref-4"><strong>[4]</strong> Emanuel, N., Harrington, E., &amp; Pallais, A. The Power of Proximity to Coworkers. NBER Working Paper 31880 (2023); published in Quarterly Journal of Economics 141(3), 2026 (NBER page and abstract read; full text not read). <a href="https://www.nber.org/papers/w31880">https://www.nber.org/papers/w31880</a> (Tier 1, data as of 2026-06, accessed 2026-11-20)</li></ol></section>
+    <section class="references"><h2>References</h2><ol class="ref-list"><li id="ref-1"><strong>[1]</strong> Bloom, N., Han, R., &amp; Liang, J. (2024). Hybrid working from home improves retention without damaging performance. Nature, 630, 920–925 (open-access full text read via Europe PMC PMC11208135). <a href="https://doi.org/10.1038/s41586-024-07500-2" rel="noopener noreferrer">https://doi.org/10.1038/s41586-024-07500-2</a> (Tier 1, data as of 2024-06, accessed 2026-11-20)</li><li id="ref-2"><strong>[2]</strong> Multi-site engineering CSV — copy supplied by the user; origin and allocation undocumented. <code>hybrid_rct_sites.csv</code> (local file, sha256 9a7419cd60560e66000022fb1d9f55afa4e207a447812d0bb4538b6e9f7f24b4) (Tier 3, data as of 2026-10, accessed 2026-11-20)</li><li id="ref-3"><strong>[3]</strong> Own computation: exact permutation audit (appendix/analysis.py). <code>analysis.py</code> (local file) (Tier 2, data as of 2026-11, accessed 2026-11-20)</li><li id="ref-4"><strong>[4]</strong> Emanuel, N., Harrington, E., &amp; Pallais, A. The Power of Proximity to Coworkers. NBER Working Paper 31880 (2023); published in Quarterly Journal of Economics 141(3), 2026 (NBER page and abstract read; full text not read). <a href="https://www.nber.org/papers/w31880" rel="noopener noreferrer">https://www.nber.org/papers/w31880</a> (Tier 1, data as of 2026-06, accessed 2026-11-20)</li></ol></section>
     <section class="appendices"><h2>Appendices &amp; Reproducible Artifacts</h2>
 <details class="appendix-item"><summary><code>appendix/README.md</code> (847 bytes)</summary><pre><code># Reproducibility Guide (`examples/showcase-hybrid-work/appendix/`)
 
@@ -609,7 +612,7 @@ C2,&quot;Bloom, N., Han, R., &amp; Liang, J. (2024). Hybrid working from home im
 C3,&quot;Emanuel, N., Harrington, E., &amp; Pallais, A. The Power of Proximity to Coworkers. NBER Working Paper 31880 (2023); published in Quarterly Journal of Economics 141(3), 2026 (NBER page and abstract read; full text not read)&quot;,https://www.nber.org/papers/w31880,Tier 1,2026-11-20,2026-06,literature
 C4,&quot;Own computation: exact permutation audit (appendix/analysis.py)&quot;,appendix/analysis.py,Tier 2,2026-11-20,2026-11,own-computation
 </code></pre></details>
-<h3>External Data &amp; Large Files (Linked, Not Embedded)</h3><ul><li><a href="appendix/data/hybrid_rct_sites.csv"><code>appendix/data/hybrid_rct_sites.csv</code></a> (744 bytes — external artifact)</li><li><a href="appendix/run.json"><code>appendix/run.json</code></a> (253 bytes — external artifact)</li></ul>
+<h3>External Data &amp; Large Files (Linked, Not Embedded)</h3><ul><li><a href="appendix/run.json"><code>appendix/run.json</code></a> (253 bytes — external artifact)</li><li><a href="appendix/data/hybrid_rct_sites.csv"><code>appendix/data/hybrid_rct_sites.csv</code></a> (744 bytes — external artifact)</li></ul>
 </section>
     <footer class="paper-footer">Prepared with Heurisma</footer>
   </article>

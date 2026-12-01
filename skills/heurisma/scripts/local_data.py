@@ -5,6 +5,7 @@ Usage:
   python3 -B local_data.py inventory [dir ...]
   python3 -B local_data.py preview <file> [--n 10] [--sheet NAME]
   python3 -B local_data.py register <file> --sources appendix/sources.csv --tier "Tier 3" --title "..." [--claim L1] [--as-of YYYY-MM-DD] [--lang en|es] [--from-download]
+  python3 -B local_data.py register-manifest --sources appendix/sources.csv --download-log appendix/download_log.csv --claim C1 --title "..." --url "https://..." --tier "Tier 1" --pattern "prefix_*.json"
   python3 -B local_data.py sources-update --sources appendix/sources.csv --claim C1 [--tier "Tier 2"] [--title "..."] [--kind ...] [--selection ...] [--as-of ...] [--retrieved-utc ...] [--url ...] [--refresh-sha]
   python3 -B local_data.py import <file> --into appendix/data --sources appendix/sources.csv --tier "Tier 3" --title "..." [--lang en|es]
   python3 -B local_data.py run-start --appendix appendix
@@ -22,18 +23,21 @@ from __future__ import annotations
 
 import argparse
 import csv
+import errno
 import hashlib
 import io
 import json
 import os
 import re
 import shutil
+import stat
 import sys
 import tempfile
+import unicodedata
 import xml.etree.ElementTree as ET
 import zipfile
 from datetime import date, datetime, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 _SCRIPTS_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPTS_DIR not in sys.path:
@@ -46,6 +50,7 @@ from contracts import (  # noqa: E402
     VALID_TIERS,
     __version__,
 )
+from textsafe import safe_cell, safe_path_cell  # noqa: E402
 from typing import Any
 from urllib.parse import quote, unquote, urlparse
 
@@ -283,7 +288,6 @@ def worst_tier(
 DEFAULT_MAX_BYTES = 100 * 1024 * 1024  # 100 MB default per-file cap (override with HEURISMA_MAX_BYTES)
 MAX_XLSX_COMPRESSION_RATIO = 100.0
 MIN_RATIO_CHECK_BYTES = 1024 * 1024  # apply ratio check once uncompressed size >= 1 MB
-_XML_FORBIDDEN_RE = re.compile(rb"<!(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
 
 
 def _max_bytes() -> int:
@@ -298,8 +302,12 @@ def _max_bytes() -> int:
     return DEFAULT_MAX_BYTES
 
 
-def _check_file_size(path: Path) -> None:
+def _check_file_size(path: Path, max_bytes: int | None = None) -> None:
     limit = _max_bytes()
+    if max_bytes is not None:
+        if max_bytes <= 0:
+            raise ValueError("max_bytes must be a positive integer.")
+        limit = min(limit, max_bytes)
     size = path.stat().st_size
     if size > limit:
         raise ValueError(
@@ -308,47 +316,105 @@ def _check_file_size(path: Path) -> None:
         )
 
 
-def _check_xlsx_zip(z: zipfile.ZipFile) -> int:
-    """Validate XLSX zip member sizes and compression ratios; returns max uncompressed budget."""
-    max_uncompressed = _max_bytes() * 2
+def _validate_zip_member_name(name: str, label: str = "ZIP") -> None:
+    """Reject empty, NUL-containing, absolute, drive-prefixed, or '..'-traversing zip member paths."""
+    if not name or chr(0) in name or name.startswith(("/", "\\")) or re.match(r"^[A-Za-z]:", name):
+        raise ValueError(f"{label} member {name!r} rejected: unsafe path.")
+    if ".." in PurePosixPath(name.replace("\\", "/")).parts:
+        raise ValueError(f"{label} member {name!r} rejected: path traversal ('..') is not allowed.")
+
+
+def check_zip_safe(
+    z: zipfile.ZipFile,
+    *,
+    max_bytes: int | None = None,
+    label: str = "ZIP",
+) -> int:
+    """Validate zip member paths, sizes, and compression ratios; returns max uncompressed budget."""
+    cap = max_bytes if max_bytes is not None else _max_bytes()
+    if cap <= 0:
+        raise ValueError("max_bytes must be a positive integer.")
+    max_uncompressed = cap * 2
     total_uncompressed = 0
     total_compressed = 0
     for info in z.infolist():
+        _validate_zip_member_name(info.filename, label=label)
+        if stat.S_ISLNK(info.external_attr >> 16):
+            raise ValueError(f"{label} member {info.filename!r} rejected: symbolic link in archive.")
         total_uncompressed += info.file_size
         total_compressed += info.compress_size
         if info.file_size >= MIN_RATIO_CHECK_BYTES:
             ratio = info.file_size / max(info.compress_size, 1)
             if ratio > MAX_XLSX_COMPRESSION_RATIO:
                 raise ValueError(
-                    f"XLSX member {info.filename!r} rejected: compression ratio {ratio:.1f}x exceeds "
+                    f"{label} member {info.filename!r} rejected: compression ratio {ratio:.1f}x exceeds "
                     f"{MAX_XLSX_COMPRESSION_RATIO:.0f}x (possible zip bomb)."
                 )
     if total_uncompressed > max_uncompressed:
         raise ValueError(
-            f"XLSX uncompressed size ({total_uncompressed:,} bytes) exceeds the {max_uncompressed:,}-byte "
+            f"{label} uncompressed size ({total_uncompressed:,} bytes) exceeds the {max_uncompressed:,}-byte "
             f"safety limit (set HEURISMA_MAX_BYTES to override)."
         )
     if total_uncompressed >= MIN_RATIO_CHECK_BYTES:
         total_ratio = total_uncompressed / max(total_compressed, 1)
         if total_ratio > MAX_XLSX_COMPRESSION_RATIO:
             raise ValueError(
-                f"XLSX archive rejected: overall compression ratio {total_ratio:.1f}x exceeds "
+                f"{label} archive rejected: overall compression ratio {total_ratio:.1f}x exceeds "
                 f"{MAX_XLSX_COMPRESSION_RATIO:.0f}x (possible zip bomb)."
             )
     return max_uncompressed
 
 
-def _read_xlsx_xml(z: zipfile.ZipFile, member: str, max_bytes: int) -> bytes:
-    """Read an XML member with a hard decompressed-byte cap and reject DOCTYPE/ENTITY declarations."""
+def _check_xlsx_zip(z: zipfile.ZipFile) -> int:
+    """Validate XLSX zip member sizes and compression ratios; returns max uncompressed budget."""
+    return check_zip_safe(z, label="XLSX")
+
+
+def _xml_has_forbidden_decl(raw: bytes, decls: tuple[str, ...] = ("DOCTYPE", "ENTITY")) -> bool:
+    """True when ``raw`` holds any of the ``<!`` declarations in ``decls``, in UTF-8, UTF-16 or UTF-32."""
+    pattern = re.compile(rf"<!(?:{'|'.join(decls)})\b", re.IGNORECASE)
+    # look in every encoding an XML parser would accept, not only the one the bytes happen to look like
+    encodings: tuple[str, ...] = ("utf-8", "utf-16", "utf-16-le", "utf-16-be", "utf-32")
+    if bytes(1) not in raw:  # without a NUL byte no UTF-16/32 decoding can yield "<" or "!": UTF-8 alone gives the same answer
+        encodings = ("utf-8",)
+    return any(pattern.search(raw.decode(encoding, errors="ignore")) for encoding in encodings)
+
+
+def _read_zip_member_bytes(z: zipfile.ZipFile, member: str, max_bytes: int, label: str = "ZIP") -> bytes:
+    """Read one zip member with path-traversal and decompressed-byte cap enforcement."""
+    _validate_zip_member_name(member, label=label)
     with z.open(member) as fh:
         data = fh.read(max_bytes + 1)
     if len(data) > max_bytes:
         raise ValueError(
-            f"XLSX member {member!r} decompressed size exceeds the {max_bytes:,}-byte safety limit."
+            f"{label} member {member!r} decompressed size exceeds the {max_bytes:,}-byte safety limit."
         )
-    if _XML_FORBIDDEN_RE.search(data):
+    return data
+
+
+def _read_xlsx_xml(z: zipfile.ZipFile, member: str, max_bytes: int) -> bytes:
+    """Read an XML member with a hard decompressed-byte cap and reject DOCTYPE/ENTITY declarations."""
+    data = _read_zip_member_bytes(z, member, max_bytes, label="XLSX")
+    if _xml_has_forbidden_decl(data):
         raise ValueError(f"XLSX member {member!r} contains forbidden DOCTYPE/ENTITY declaration.")
     return data
+
+
+def read_zip_member(
+    zip_path: str | Path,
+    member: str,
+    *,
+    max_bytes: int | None = None,
+) -> bytes:
+    """Read one member from ``zip_path`` safely after symlink, zip-bomb, and path-traversal validation."""
+    zp = Path(zip_path)
+    refuse_symlink(zp)
+    _check_file_size(zp, max_bytes=max_bytes)
+    _validate_zip_member_name(member, label="ZIP")
+    cap = max_bytes if max_bytes is not None else _max_bytes()
+    with zipfile.ZipFile(zp) as z:
+        check_zip_safe(z, max_bytes=max_bytes, label="ZIP")
+        return _read_zip_member_bytes(z, member, cap, label="ZIP")
 
 
 def _decode_csv(path: Path) -> str:
@@ -399,14 +465,22 @@ def read_csv(path: Path, keep_strings: Any = False) -> list[dict[str, Any]]:
 def _xlsx_sheets(z: zipfile.ZipFile, max_bytes: int) -> dict[str, str]:
     wb = ET.fromstring(_read_xlsx_xml(z, "xl/workbook.xml", max_bytes))
     rels = ET.fromstring(_read_xlsx_xml(z, "xl/_rels/workbook.xml.rels", max_bytes))
-    target = {r.get("Id"): r.get("Target") for r in rels.findall("pr:Relationship", NS)}
+    relationships = {r.get("Id"): r for r in rels.findall("pr:Relationship", NS)}
     out: dict[str, str] = {}
     sheets_el = wb.find("m:sheets", NS)
     if sheets_el is None:
         return out
     for s in sheets_el:
         rid = s.get(f"{{{NS['r']}}}id")
-        raw_t = (target.get(rid) or "").lstrip("/")
+        # only sheet relationships are checked: others may legitimately point at ../customXml or outside the file
+        rel = relationships.get(rid)
+        attrs = rel.attrib if rel is not None else {}
+        if attrs.get("TargetMode", "").strip().lower() == "external":
+            raise ValueError("Refusing XLSX with external worksheet relationship target")
+        target = attrs.get("Target", "").strip()
+        if "://" in target or ".." in PurePosixPath(target).parts:
+            raise ValueError(f"Refusing unsafe XLSX worksheet target: {target!r}")
+        raw_t = target.lstrip("/")
         name = s.get("name") or "Sheet1"
         out[name] = raw_t if raw_t.startswith("xl/") else f"xl/{raw_t}"
     return out
@@ -599,9 +673,17 @@ def _ends_with_newline(path: Path) -> bool:
         return fh.read(1) in (b"\n", b"\r")
 
 
+def refuse_symlink(path: Path) -> None:
+    """Raise ``ValueError`` when ``path`` is a symlink: a log in an untrusted folder is never appended through a planted link."""
+    if Path(path).is_symlink():
+        raise ValueError(_one_line(f"Refusing to write through the symlink {path}; remove it and re-run."))
+
+
 def _append_row(csv_path: Path, columns: tuple[str, ...], row: dict[str, str]) -> None:
     """Append ``row``. An existing file missing some of ``columns`` (e.g. a v0.5 ``data_attempts.csv`` without
-    ``attempted_utc``) is widened first: its old rows get an empty value, so they read as undated/inherited."""
+    ``attempted_utc``) is widened first: its old rows get an empty value, so they read as undated/inherited.
+    Only the new row goes through ``textsafe.safe_cell``; rows already in the file keep their values."""
+    refuse_symlink(csv_path)
     csv_path.parent.mkdir(parents=True, exist_ok=True)
     is_new = not csv_path.exists() or csv_path.stat().st_size == 0
     if not is_new:
@@ -625,7 +707,7 @@ def _append_row(csv_path: Path, columns: tuple[str, ...], row: dict[str, str]) -
             writer.writeheader()
         elif not _ends_with_newline(csv_path):
             fh.write("\n")  # a file saved by hand without a final newline: do not glue the new row to its last line
-        writer.writerow(row)
+        writer.writerow({k: safe_cell(v) for k, v in row.items()})
 
 
 def next_local_id(sources_csv: str | Path) -> str:
@@ -699,7 +781,7 @@ def _relative_or_uri(p: Path, base: Path) -> str:
         rel = Path(os.path.relpath(p, base.resolve())).as_posix()
     except ValueError:
         return p.as_uri()
-    return quote(rel) if not rel.startswith("../") else p.as_uri()
+    return safe_path_cell(quote(rel)) if not rel.startswith("../") else p.as_uri()
 
 
 def _norm_download_rel(raw: str) -> str:
@@ -1003,6 +1085,152 @@ def register_local(
     return row
 
 
+def _normalize_data_rel(raw_rel: str) -> str:
+    """Normalize and validate a relative path under ``appendix/data/`` (rejecting traversal/absolute paths)."""
+    stripped = raw_rel.strip()
+    if not stripped or chr(0) in stripped or stripped.startswith(("/", "\\")) or re.match(r"^[A-Za-z]:", stripped):
+        raise ValueError(f"Invalid relative data path: {raw_rel!r}")
+    norm = stripped.replace("\\", "/")
+    if ".." in PurePosixPath(norm).parts:
+        raise ValueError(f"Path traversal ('..') is not allowed in data file path: {raw_rel!r}")
+    norm = re.sub(r"^(?:\./)+", "", norm)
+    clean = PurePosixPath(norm).as_posix()
+    if not clean or clean == ".":
+        raise ValueError(f"Invalid relative data path: {raw_rel!r}")
+    return clean
+
+
+def _expand_manifest_files(download_log: Path, patterns: list[str], explicit_files: list[str]) -> list[str]:
+    """Resolve ``--pattern`` globs and ``--file`` arguments relative to ``download_log.parent / 'data'``."""
+    selected: list[str] = list(explicit_files)
+    if patterns:
+        refuse_symlink(download_log)
+        data_root = download_log.parent / "data"
+        refuse_symlink(data_root)
+        if not data_root.is_dir():
+            raise ValueError(f"Data directory not found: {data_root}")
+        for pat in patterns:
+            clean_pat = _normalize_data_rel(pat)
+            hits = sorted(
+                p.relative_to(data_root).as_posix()
+                for p in data_root.glob(clean_pat)
+                if p.is_symlink() or p.is_file()
+            )
+            if not hits:
+                raise ValueError(f"Pattern {pat!r} matched no files in {data_root}.")
+            selected.extend(hits)
+    return selected
+
+
+def register_manifest(
+    sources_csv: str | Path,
+    download_log: str | Path,
+    *,
+    claim_id: str,
+    title: str,
+    url: str,
+    tier: str,
+    files: list[str],
+    data_as_of: str = "",
+    kind: str = "data",
+    selection: str = "agent-fetched",
+) -> dict[str, str]:
+    """Verify multiple downloaded files against ``download_log.csv`` and append one deterministic manifest row."""
+    sp = Path(sources_csv)
+    dl_path = Path(download_log)
+    refuse_symlink(sp)
+    refuse_symlink(dl_path)
+
+    cid = claim_id.strip()
+    if not cid:
+        raise ValueError("claim_id must not be empty.")
+    clean_title = title.strip()
+    if not clean_title:
+        raise ValueError("title must not be empty.")
+    clean_url = url.strip()
+    if not clean_url:
+        raise ValueError("url must not be empty.")
+    if tier not in VALID_TIERS:
+        raise ValueError(f"tier must be one of {', '.join(VALID_TIERS)}; got {tier!r}")
+    if kind not in VALID_KINDS:
+        raise ValueError(f"kind must be one of {', '.join(VALID_KINDS)}; got {kind!r}")
+    if selection not in VALID_SELECTIONS:
+        raise ValueError(f"selection must be one of {', '.join(VALID_SELECTIONS)}; got {selection!r}")
+    if not files:
+        raise ValueError("files must not be empty.")
+
+    if not dl_path.is_file():
+        raise ValueError(f"download_log.csv not found: {dl_path}")
+    try:
+        with dl_path.open(encoding="utf-8-sig", newline="") as fh:
+            dl_rows = list(csv.DictReader(fh))
+    except (OSError, csv.Error, UnicodeDecodeError) as exc:
+        raise ValueError(f"Unable to read {dl_path}: {exc}") from exc
+    if not dl_rows:
+        raise ValueError(f"download_log.csv has no rows: {dl_path}")
+
+    logged_by_rel: dict[str, dict[str, str]] = {}
+    for dl_row in dl_rows:
+        norm_name = _norm_download_rel(dl_row.get("file") or "")
+        if norm_name:
+            logged_by_rel[norm_name] = dl_row
+
+    data_root = dl_path.parent / "data"
+    refuse_symlink(data_root)
+    if not data_root.is_dir():
+        raise ValueError(f"Data directory not found: {data_root}")
+    data_dir = data_root.resolve()
+
+    pairs_by_name: dict[str, str] = {}
+    for raw_rel in files:
+        rel = _normalize_data_rel(raw_rel)
+        cur = data_root
+        for part in PurePosixPath(rel).parts:
+            cur = cur / part
+            refuse_symlink(cur)
+        resolved = cur.resolve()
+        try:
+            resolved.relative_to(data_dir)
+        except ValueError as exc:
+            raise ValueError(f"Manifest file {rel!r} resolves outside {data_dir}.") from exc
+        if not resolved.is_file():
+            raise ValueError(f"Manifest file not found under {data_root}: {rel}")
+        actual_sha = sha256_file(resolved).lower()
+        matched = logged_by_rel.get(rel)
+        if matched is None:
+            raise ValueError(f"{rel} not found in {dl_path}.")
+        logged_sha = (matched.get("sha256") or "").strip().lower()
+        if not re.fullmatch(r"[0-9a-f]{64}", logged_sha) or logged_sha != actual_sha:
+            raise ValueError(
+                f"SHA-256 mismatch for {rel}: on-disk {actual_sha} != logged {logged_sha or '(missing)'} in {dl_path}."
+            )
+        pairs_by_name[rel] = actual_sha
+
+    pairs = sorted(pairs_by_name.items())
+    manifest_sha = hashlib.sha256(
+        "\n".join(f"{name}:{sha}" for name, sha in pairs).encode("utf-8")
+    ).hexdigest()
+    source_title = (
+        clean_title
+        if "sha256" in clean_title.lower()
+        else f"{clean_title} ({len(pairs)} files, manifest sha256 {manifest_sha})"
+    )
+    row = {
+        "claim_id": cid,
+        "source_title": source_title,
+        "url": clean_url,
+        "tier": tier,
+        "accessed_date": datetime.now(timezone.utc).date().isoformat(),
+        "data_as_of": data_as_of,
+        "kind": kind,
+        "sha256": manifest_sha,
+        "selection": selection,
+        "retrieved_utc": utc_now(),
+    }
+    _append_row(sp, SOURCE_COLS, row)
+    return {k: str(safe_cell(v)) for k, v in row.items()}
+
+
 def import_local(
     path: str | Path,
     into: str | Path,
@@ -1024,7 +1252,10 @@ def import_local(
     src = Path(path).resolve()
     dest_dir = Path(into)
     dest_dir.mkdir(parents=True, exist_ok=True)
-    dest = (dest_dir / src.name).resolve()
+    dest = dest_dir / src.name
+    if dest.is_symlink():
+        raise ValueError(f"{dest} is a symlink; nothing is written through it. Remove it and re-run")
+    dest = dest.resolve()
     if dest.exists() and dest != src and sha256_file(dest) != sha256_file(src):
         raise ValueError(f"{dest} already exists with different content; rename the source file or remove the old copy")
     if not dest.exists():
@@ -1051,6 +1282,63 @@ def import_local(
 
 
 TABLE_KINDS = ("csv", "xlsx", "json")
+# Document types that ``intake --channel sources`` copies into appendix/corpus/.
+SOURCE_EXTENSIONS = frozenset(
+    ".pdf .txt .md .csv .tsv .json .xml .html .htm .xlsx .docx .rtf .tex .bib .ris".split()
+)
+
+
+def _one_line(text: str) -> str:
+    """A file name safe to write on one report or terminal line (control and line-break characters become ``?``)."""
+    return "".join(
+        "?" if (cat := unicodedata.category(c)).startswith("C") or cat in ("Zl", "Zp") else c for c in text
+    )
+
+
+def _intake_skip_reason(f: Path, folder: Path) -> str:
+    """Why ``intake`` must not read ``f`` ("" when it may): it is reached through a link, or it is hidden."""
+    parts = f.relative_to(folder).parts
+    if any(folder.joinpath(*parts[: i + 1]).is_symlink() for i in range(len(parts))):
+        return "symlink (links are never followed)"
+    try:
+        f.resolve().relative_to(folder.resolve())  # also covers Windows junctions, which is_symlink() misses
+    except ValueError:
+        return "symlink (resolves outside the intake folder)"
+    if any(part.startswith(".") for part in parts):
+        return "hidden (dot file or dot directory)"
+    return ""
+
+
+def _check_intake_folder(folder: Path, report_root: Path) -> None:
+    """Refuse an intake folder that is a link, or that sits under the report root and resolves outside it."""
+    resolved = folder.resolve()
+    linked = folder.is_symlink()
+    # samefile, not a text prefix: the report root may be spelled through another link (macOS /tmp)
+    under_root = report_root.exists() and any(
+        a.exists() and os.path.samefile(a, report_root)
+        for a in (Path(os.path.abspath(folder)), *Path(os.path.abspath(folder)).parents)
+    )
+    if under_root:
+        try:
+            resolved.relative_to(report_root.resolve())
+        except ValueError:
+            linked = True
+    if linked:
+        raise ValueError(
+            _one_line(f"Refusing intake folder {folder}: it is a link to {resolved}. "
+                      f"If that is intended, pass the real path.")
+        )
+
+
+def _check_intake_destinations(appendix: Path, channel: str) -> None:
+    """Refuse, before anything is written, a link at any directory or file that ``intake`` writes to."""
+    sub = appendix / ("data" if channel == "data" else "corpus")
+    files = ["intake.md", "sources.csv"] + (["data_attempts.csv"] if channel == "data" else [])
+    linked = [p for p in (appendix, sub, *(appendix / n for n in files)) if p.is_symlink()]
+    if not linked and sub.exists() and sub.resolve() != appendix.resolve() / sub.name:
+        linked = [sub]  # a Windows junction
+    if linked:
+        raise ValueError(_one_line(f"Refusing to write through the symlink {linked[0]}; remove it and re-run."))
 
 
 def _wishlist(path: str | Path | None) -> list[tuple[str, list[str]]]:
@@ -1084,23 +1372,42 @@ def intake(
     ``channel="data"`` imports tables (CSV/TSV/XLSX/JSON) into ``appendix/data/`` as ``kind=data``; a CSV with an
     ambiguous decimal column is rejected, never guessed. ``channel="sources"`` copies documents into
     ``appendix/corpus/`` as ``kind=literature``. Every row records ``selection`` and ``retrieved_utc``.
+
+    Both channels skip symbolic links, anything resolving outside ``folder``, hidden files and files over the size
+    limit; ``sources`` also takes only ``SOURCE_EXTENSIONS``. Skipped files are listed in ``rejected`` with the
+    reason. A document whose name is already taken by different content is copied as ``<stem>-<8 hex>.<ext>``.
     """
     if channel not in ("data", "sources"):
         raise ValueError("channel must be 'data' or 'sources'")
     if selection not in VALID_SELECTIONS:
         raise ValueError(f"selection must be one of {', '.join(VALID_SELECTIONS)}; got {selection!r}")
     folder, appendix = Path(folder), Path(appendix)
+    _check_intake_folder(folder, appendix.parent)
+    _check_intake_destinations(appendix, channel)
     sources_csv = appendix / "sources.csv"
     accepted: list[dict[str, Any]] = []
     rejected: list[tuple[str, str]] = []
-    for f in sorted(p for p in folder.rglob("*") if p.is_file() and "__pycache__" not in p.parts):
-        rel = f.relative_to(folder).as_posix()
+    candidates = (p for p in folder.rglob("*") if (p.is_symlink() or p.is_file()) and "__pycache__" not in p.parts)
+    for f in sorted(candidates):
+        rel = _one_line(f.relative_to(folder).as_posix())
+        skip = _intake_skip_reason(f, folder)
+        if skip:
+            rejected.append((rel, skip))
+            continue
         kind_of = DATA_EXT.get(f.suffix.lower(), "unknown")
         formats: dict[str, str] = {}
+        if channel == "data" and kind_of not in TABLE_KINDS:
+            rejected.append((rel, f"not a table ({kind_of}); use --channel sources for documents"))
+            continue
+        if channel == "sources" and f.suffix.lower() not in SOURCE_EXTENSIONS:
+            rejected.append((rel, f"extension not accepted for documents ({f.suffix or 'none'})"))
+            continue
+        try:
+            _check_file_size(f)
+        except ValueError as exc:
+            rejected.append((rel, f"too large: {exc}"))
+            continue
         if channel == "data":
-            if kind_of not in TABLE_KINDS:
-                rejected.append((rel, f"not a table ({kind_of}); use --channel sources for documents"))
-                continue
             try:
                 if kind_of == "csv":
                     _, headers, _, cols = csv_columns(f)
@@ -1110,21 +1417,44 @@ def intake(
             except (ValueError, KeyError, OSError, json.JSONDecodeError, zipfile.BadZipFile) as exc:
                 rejected.append((rel, str(exc)))
                 continue
+            if (appendix / "data" / f.name).is_symlink():
+                rejected.append((rel, f"symlink at the destination ({f.name}); remove it and re-run"))
+                continue
             row = import_local(f, appendix / "data", sources_csv, tier, f.stem, lang=lang,
                                selection=selection, retrieved_utc=retrieved_utc)
         else:
             dest_dir = appendix / "corpus"
             dest_dir.mkdir(parents=True, exist_ok=True)
+            sha = sha256_file(f)
             dest = dest_dir / f.name
-            if dest.exists() and sha256_file(dest) != sha256_file(f):
-                rejected.append((rel, f"{dest} already exists with different content"))
+            try:
+                if not dest.is_symlink() and dest.exists() and sha256_file(dest) != sha:
+                    dest = dest_dir / f"{f.stem}-{sha[:8]}{f.suffix}"
+                if dest.is_symlink():
+                    rejected.append((rel, f"symlink at the destination ({dest.name}); remove it and re-run"))
+                    continue
+                if dest.exists() and sha256_file(dest) != sha:
+                    rejected.append((rel, f"{dest} already exists with different content"))
+                    continue
+                if not dest.exists():
+                    shutil.copy2(f, dest)
+            except OSError as exc:
+                # Windows reports an over-long name as winerror 123 or 206, and Python 3.9 there as a bare EINVAL
+                too_long = (
+                    exc.errno == errno.ENAMETOOLONG
+                    or getattr(exc, "winerror", None) in (123, 206)
+                    or (exc.errno == errno.EINVAL and len(dest.name) > 200)
+                )
+                if not too_long:
+                    raise
+                rejected.append((rel, "name too long for the destination filesystem; shorten it and re-run"))
                 continue
-            if not dest.exists():
-                shutil.copy2(f, dest)
             row = register_local(dest, sources_csv, tier, f.stem, lang=lang, relative_to=appendix.resolve().parent,
                                  kind="literature", selection=selection, retrieved_utc=retrieved_utc)
         accepted.append({"file": rel, "claim_id": row["claim_id"], "sha256": row.get("sha256", ""), "formats": formats})
 
+    # reasons quote file names, paths and parser messages: keep each on one line, in the report and on screen
+    rejected = [(rel, _one_line(why)) for rel, why in rejected]
     gaps = []
     for name, words in _wishlist(wishlist):
         haystack = " ".join(
@@ -1164,7 +1494,7 @@ def intake(
             flags=re.MULTILINE | re.DOTALL,
         )
         if sec_re.search(body_no_footer):
-            merged = sec_re.sub(sec_block + "\n\n", body_no_footer).strip()
+            merged = sec_re.sub(lambda _match: sec_block + "\n\n", body_no_footer).strip()
         elif body_no_footer.startswith("# Intake report"):
             merged = body_no_footer + "\n\n" + sec_block
         else:
@@ -1362,6 +1692,38 @@ def main(argv: list[str] | None = None) -> int:
     f.add_argument("--appendix", default="appendix", help="Appendix directory (default: appendix).")
     f.add_argument("--force", action="store_true", help="Overwrite an existing stamp (starts a new run).")
 
+    rm = sub.add_parser(
+        "register-manifest",
+        help="Verify downloaded files against download_log.csv and append one deterministic manifest row to sources.csv.",
+    )
+    rm.add_argument("--sources", default="appendix/sources.csv", help="Path to appendix/sources.csv.")
+    rm.add_argument("--download-log", default="appendix/download_log.csv", help="Path to appendix/download_log.csv.")
+    rm.add_argument("--claim", required=True, help="claim_id to register (e.g. C1).")
+    rm.add_argument("--title", required=True, help="Human-readable source title.")
+    rm.add_argument("--url", required=True, help="Primary dataset or API URL.")
+    rm.add_argument("--tier", required=True, help="Evidence tier (Tier 1, Tier 2, or Tier 3).")
+    rm.add_argument(
+        "--pattern",
+        action="append",
+        default=[],
+        help="Glob pattern relative to appendix/data/ (repeatable, e.g. 'mangal_int_*.json').",
+    )
+    rm.add_argument(
+        "--file",
+        dest="files",
+        action="append",
+        default=[],
+        help="File path relative to appendix/data/ (repeatable).",
+    )
+    rm.add_argument("--data-as-of", default="", help="Optional data_as_of date.")
+    rm.add_argument("--kind", choices=VALID_KINDS, default="data", help="Source kind (default: data).")
+    rm.add_argument(
+        "--selection",
+        choices=VALID_SELECTIONS,
+        default="agent-fetched",
+        help="Provenance selection channel (default: agent-fetched).",
+    )
+
     args = ap.parse_args(argv)
     try:
         if args.cmd == "inventory":
@@ -1407,6 +1769,8 @@ def main(argv: list[str] | None = None) -> int:
                          args.retrieved_utc, args.lang)
             print(f"accepted {len(res['accepted'])}, rejected {len(res['rejected'])}, gaps {len(res['gaps'])}; "
                   f"see {Path(args.appendix) / 'intake.md'}")
+            for rel, why in res["rejected"]:
+                print(f"  skipped: {rel} - {why}")
         elif args.cmd == "prereg":
             hyp = {"H0": args.h0, "H1": args.h1}
             if args.h2:
@@ -1414,6 +1778,22 @@ def main(argv: list[str] | None = None) -> int:
             print(preregister(args.appendix, hyp, args.plan, allow_post_hoc=args.allow_post_hoc))
         elif args.cmd == "run-start":
             print(run_start(args.appendix, force=args.force))
+        elif args.cmd == "register-manifest":
+            selected_files = _expand_manifest_files(Path(args.download_log), args.pattern, args.files)
+            print(
+                register_manifest(
+                    args.sources,
+                    args.download_log,
+                    claim_id=args.claim,
+                    title=args.title,
+                    url=args.url,
+                    tier=args.tier,
+                    files=selected_files,
+                    data_as_of=args.data_as_of,
+                    kind=args.kind,
+                    selection=args.selection,
+                )
+            )
         elif args.cmd == "attempt":
             print(
                 append_attempt(

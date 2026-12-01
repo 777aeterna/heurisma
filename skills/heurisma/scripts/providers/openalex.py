@@ -16,7 +16,7 @@ from providers.base import Context, Record
 NAME = "openalex"
 DEFAULT_URL = "https://api.openalex.org"
 SELECT = (
-    "id,doi,title,publication_year,type,is_retracted,cited_by_count,language,has_fulltext,abstract_inverted_index,"
+    "id,ids,doi,title,publication_year,type,is_retracted,cited_by_count,language,has_fulltext,abstract_inverted_index,"
     "authorships,primary_location,best_oa_location,locations,open_access"
 )
 
@@ -72,6 +72,10 @@ def normalize(work: dict[str, Any]) -> Record:
     if not first_oa and rec["oa_urls"]:
         first_oa = rec["oa_urls"].split(";", 1)[0]
     rec["oa_url"] = first_oa
+    pmcid = base.normalize_pmcid(base.as_dict(work.get("ids")).get("pmcid"))
+    if not pmcid:
+        pmcid = next((p for u in oa_candidates if (p := base.normalize_pmcid(u))), "")
+    rec["pmcid"] = pmcid
     alt_tokens = [f"arxiv:{aid}" for tok in [rec["doi"], *rec["oa_urls"].split(";")] if (aid := base.arxiv_id_from_doi(tok))]
     rec["alt_ids"] = base.join_tokens(*alt_tokens, sort=True)
     rec["providers"] = NAME

@@ -4,6 +4,51 @@ All notable changes to **Heurisma** will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.11.3] - 2026-12-01
+
+Security hardening from a review of v0.11.2, plus Run 009 empirical-pipeline, formal-verification, rendering, and provenance improvements (`R1`–`R7`).
+
+### Security
+- **S1, appendix symlinks (`render_report.py`, `validate_report.py`):** a symlinked `appendix/`, and files in it that are links or resolve outside it, are no longer embedded in `report.html`; the validator flags them, and a broken link no longer crashes the renderer.
+- **S2, XLSX XML (`local_data.py`):** `<!DOCTYPE`/`<!ENTITY` is rejected in UTF-8, UTF-16 and UTF-32 (BOM-less big-endian UTF-32 excepted); external, URL or `..` worksheet targets are refused.
+- **S3, `--reproduce` environment (`validate_report.py`):** report code gets an allowlisted environment with `HEURISMA_OFFLINE=1` instead of every host variable.
+- **S4, folder intake (`local_data.py`):** links, hidden files and oversized files are skipped; linked intake folders and destinations are refused. With `--channel sources` only, non-document extensions are skipped and a name collision gets a hash suffix.
+- **S5, redirects and logs (`fetch_lib.py`, `providers/base.py`):** at most 4 redirects, credential headers dropped on a change of origin, failure reasons scrubbed, more credential query parameters redacted (prefixed names such as `client_secret`, `refresh_token` and `x-api-key` included), and URL userinfo of any scheme removed from the connector's logs, including a password that contains `@`, `?`, or `#` while preserving query contact emails.
+- **S6, arXiv and full-text XML (`papers.py`, `providers/base.py`):** arXiv is recognized by hostname, identifiers must be well formed, and full-text XML declaring an entity is refused.
+- **S7, CSV formula injection (`textsafe.py`, `local_data.py`, `fetch_lib.py`):** appended log rows are stripped of control and bidirectional characters and neutralized against spreadsheet formulas.
+- **S8, temporary files (`fetch_lib.py`, `providers/base.py`, `formal_math.py`):** predictable temporary names are replaced by randomly named ones followed by an atomic rename.
+- **S9, HTML defense in depth (`render_report.py`):** CSP and `no-referrer` metas, safe-URL check and `rel="noopener noreferrer"` on reference links, redaction of `C:/Users/` paths.
+- **S10, CI supply chain:** read-only workflow permissions, actions pinned to commit SHAs, pinned `ruff` and `mypy` versions.
+- **S11, TLS floor (`fetch_lib.py`):** TLS below 1.2 is refused.
+- **Write-through refusal (`render_report.py`, `local_data.py`, `fetch_lib.py`, `providers/base.py`, `papers.py`, `formal_math.py`):** `render_report.py` refuses an `--out` path that is a symlink, and appends to `data_attempts.csv` or `download_log.csv` refuse a symlinked file; `fetch()` and `Context.store()` check logs before writing requests or raw responses and raise `ValueError`, and `papers.py`/`formal_math.py` catch `ValueError` cleanly.
+- **S12, sandbox and workspace links (`formal_math.py`, `validate_report.py`):** `landrun` no longer grants read access to the whole filesystem, and `--reproduce` refuses any symlink under `appendix/`.
+
+### Added & Improved (Run 009, `R1`–`R7`)
+- **R1, PMCID extraction & Europe PMC XML (`providers/openalex.py`, `papers.py`):** OpenAlex normalization requests `ids` and extracts `pmcid` from `ids.pmcid` and `oa_urls` / PMC links; `papers.fulltext()` tries Europe PMC `fullTextXML` for all extracted PMCIDs, skips malformed `arxiv:` keys before requests, and rejects XML payloads containing `<!ENTITY`.
+- **R2, symbolic discovery & conjecture guards (`conjecture.py`, `checks/conjecture.py`, `checks/codes.py`):** added the `quadratic` polynomial family (`c0 + c1*x + c2*x^2`, supporting negative/zero predictors), `--scale log` (`multiplicative_log10_y` residual/likelihood scale with `max_log10_abs_error` falsifier), and `--tolerance` override (plus an auto-tolerance warning when `3 * holdout_rmse` exceeds the target IQR); `conjecture.py evaluate` returns `inconclusive_null_not_beaten` (exit `3`) when `beats_null` is `false`; `P4-CONJECTURE` warns on single-candidate discovery (`n_candidates_evaluated <= 1`), weak-null passes (`verdict='passes'` with `beats_null=false`), and orphan sealed conjectures absent from `appendix/falsifier_evaluations.jsonl` when multiple seals exist.
+- **R3, HTML appendix cleanup & SVG chart polish (`render_report.py`, `svg_charts.py`, `checks/codes.py`):** `render_report.py` links bundled helper scripts (`local_data.py`, `fetch_lib.py`, `contracts.py`, `textsafe.py`) instead of embedding them inline and groups external subdirectories with more than 10 files inside a collapsible `<details>` block; `svg_charts.py` compacts large grouped horizontal bar charts, formats `log10`, `log2`, and `rho` in `_prettify_chart_text()`, and emits a `FIG-DESIGN` warning when a rendered bar height exceeds `650px`.
+- **R4, QA chart consistency (`agents/heurisma-qa.md`, `references/agents/qa.md`):** QA Check 5 fails when a chart's `title`, `caption`, or plotted series contradicts Section 4 prose or plots a null/metric superseded in the Reviewer #2 Disposition Table.
+- **R5, Lean semantic trivial-statement probe (`formal_math.py`, `checks/formal.py`):** `_HeurismaKernelReplay.lean` runs a bounded `trivialStmt` probe (`intros; subst_vars; (first | rfl | omega | simp)`) on `Challenge` theorems, emitting `HEURISMA_TRIVIAL_STMT` markers recorded in `verify.json["hazards"]["trivial_proof_warnings"]` and surfaced by `checks/formal.py` as `P4-LEAN` warnings.
+- **R6, anti-contamination & provenance warnings (`SKILL.md`, `validate_report.py`, `checks/codes.py`):** Stage 0 forbids reading prior `.py` scripts or analysis outputs before sealing `appendix/preregistration.json`; `P3-PAPER` warns when an `(abstract only)` literature row has open-access arXiv/PMC availability in `papers.csv` with no failed full-text attempt in `appendix/data_attempts.csv`; `P0-DATA` warns when a limitation-style (`not found` / `not used`) `data_attempts.csv` row is logged after `appendix/output.txt` with no prior attempt for that `target_series`.
+- **R7, safe ZIP reading & manifest registration (`local_data.py`, `references/data-protocol.md`):** added `local_data.check_zip_safe()` and `local_data.read_zip_member()` (refusing symlinks, path traversal, oversized files/streams, and `> 100×` zip bombs) plus `local_data.py register-manifest` to register multi-file downloaded datasets verified against `download_log.csv` as a single row in `appendix/sources.csv`.
+
+### Changed behaviour
+- `local_data.py intake` rejects hidden files, symlinks, linked intake folders and (with `--channel sources`) non-document extensions; pass the real path of a linked folder.
+- `--reproduce` refuses symlinks under `appendix/` and runs with a reduced environment, so a script that needs another variable fails.
+- Provenance logs now redact `sig` and token query values (also prefixed ones such as `next_page_token`; `pageToken` is kept), so a presigned URL recorded there cannot be re-fetched.
+- `render_report.py` exits with an error when `--out` is a symlink, and `fetch()`, `append_attempt()` and the connector raise `ValueError` when `data_attempts.csv` or `download_log.csv` is a symlink.
+- Rendered HTML changes (new metas and link attributes) and the freshness hash includes the version: re-render existing `report.html` files.
+
+### Known limitations
+- Behaviour under a real `landrun` is unverified (`--rox`, `--env` and network semantics).
+- `--reproduce` is not a sandbox: report code keeps the user's file and network access.
+- Windows junctions are not detected as symlinks: a junctioned `appendix/` is followed and `--reproduce` does not refuse junctions.
+- `qa_checks.py` reads through a symlinked `appendix/`, and some validator checks still read a symlinked file inside `appendix/` (for example `sources.csv` or `output.txt`) even though the validator warns that it is ignored.
+- `local_data.py sources-update --title` and `--url` values are not CSV-neutralized.
+- `local_data.py intake --channel data` stops at the first of two same-named files with different content in different subfolders: the files after it are not imported.
+- Loading of relative images under the CSP from `file://` is verified only in Chromium.
+- The limitations listed under 0.11.2 still apply.
+
 ## [0.11.2] - 2026-11-28
 
 Fixes found by a live Level 3 run of the previous release candidates.

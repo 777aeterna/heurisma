@@ -139,6 +139,8 @@ def _find_charts_json(report_dir: Path, appendix_dir: Path, explicit: Path | Non
     if explicit is not None:
         return explicit if explicit.is_file() else None
     for candidate in (report_dir / "charts.json", appendix_dir / "charts.json"):
+        if candidate.parent == appendix_dir and appendix_dir.is_symlink():
+            continue
         if candidate.is_file():
             return candidate
     return None

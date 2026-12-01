@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 400" width="920" height="400" role="img" aria-label="Heurisma v0.11.2 CLI animated demo showing preprint Tier 1 refusal, Buckingham Pi &amp; epistemic linter diagnostics, and strict reproducible Level 3 Euclidean-algorithm validation passing">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 400" width="920" height="400" role="img" aria-label="Heurisma v0.11.3 CLI animated demo showing preprint Tier 1 refusal, Buckingham Pi &amp; epistemic linter diagnostics, and strict reproducible Level 3 Euclidean-algorithm validation passing">
   <defs>
     <filter id="termShadow" x="-3%" y="-4%" width="106%" height="110%">
       <feDropShadow dx="0" dy="8" stdDeviation="10" flood-color="#020617" flood-opacity="0.28"/>
@@ -36,7 +36,7 @@
   <circle cx="38" cy="28" r="6" fill="#ef4444"/>
   <circle cx="58" cy="28" r="6" fill="#f59e0b"/>
   <circle cx="78" cy="28" r="6" fill="#22c55e"/>
-  <text x="460" y="33" text-anchor="middle" font-family="system-ui, -apple-system, sans-serif" font-size="12" fill="#cbd5e1">heurisma v0.11.2 — paper connector, symbolic discovery, Lean 4 &amp; epistemic linter (Python ≥ 3.9 stdlib)</text>
+  <text x="460" y="33" text-anchor="middle" font-family="system-ui, -apple-system, sans-serif" font-size="12" fill="#cbd5e1">heurisma v0.11.3 — paper connector, symbolic discovery, Lean 4 &amp; epistemic linter (Python ≥ 3.9 stdlib)</text>
 
   <!-- Step 1: Preprint Tier 1 refused -->
   <g class="s1">
@@ -63,8 +63,8 @@
     <text x="52" y="286" class="mono cmd">--level 3 --html .../report.html --strict --reproduce --reproduce-lean</text>
   </g>
   <g class="s6">
-    <text x="32" y="314" class="mono ok">✓ Heurisma report validation PASSED (v0.11.2 · Level 3 · 0 errors, 0 warnings)</text>
+    <text x="32" y="314" class="mono ok">✓ Heurisma report validation PASSED (v0.11.3 · Level 3 · 0 errors, 0 warnings)</text>
     <text x="32" y="336" class="mono dim">  Lamé's theorem · Lean 4 kernel-verified (0 sorry) · 4 charts · 3 gates</text>
-    <text x="32" y="360" class="mono"><tspan class="ok">✓ 64/64 adversarial mutations caught</tspan> <tspan class="dim">· 1055/1055 tests · Ubuntu / macOS / Windows</tspan> <tspan class="prompt cursor">▌</tspan></text>
+    <text x="32" y="360" class="mono"><tspan class="ok">✓ 64/64 adversarial mutations caught</tspan> <tspan class="dim">· 1164/1164 tests · Ubuntu / macOS / Windows</tspan> <tspan class="prompt cursor">▌</tspan></text>
   </g>
 </svg>

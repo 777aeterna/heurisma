@@ -132,6 +132,48 @@ def _emit_independence_violation(
         )
 
 
+def _load_falsifier_evaluations(app_dir: Path) -> list[dict[str, Any]]:
+    """Read valid JSON object lines from appendix/falsifier_evaluations.jsonl."""
+    eval_path = app_dir / "falsifier_evaluations.jsonl"
+    if not eval_path.is_file():
+        return []
+    entries: list[dict[str, Any]] = []
+    try:
+        lines = eval_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+    for line in lines:
+        s = line.strip()
+        if not s:
+            continue
+        try:
+            obj = json.loads(s)
+        except (json.JSONDecodeError, ValueError):
+            continue
+        if isinstance(obj, dict) and obj:
+            entries.append(obj)
+    return entries
+
+
+def _matching_evaluations(
+    eval_entries: list[dict[str, Any]],
+    conj_path: Path,
+    rel_name: str,
+    declared_sha: Any,
+) -> list[dict[str, Any]]:
+    """Return evaluation entries matching a sealed conjecture file by sealed_sha256 or sealed_file."""
+    norm_sha = declared_sha.strip().lower() if isinstance(declared_sha, str) else ""
+    matches: list[dict[str, Any]] = []
+    for entry in eval_entries:
+        entry_sha = str(entry.get("sealed_sha256") or "").strip().lower()
+        entry_file = str(entry.get("sealed_file") or "").strip().replace("\\", "/")
+        if entry_file.startswith("./"):
+            entry_file = entry_file[2:]
+        if (norm_sha and entry_sha and entry_sha == norm_sha) or entry_file in (conj_path.name, rel_name):
+            matches.append(entry)
+    return matches
+
+
 def _audit_one_conjecture_file(
     report_dir: Path,
     conj_path: Path,
@@ -143,6 +185,8 @@ def _audit_one_conjecture_file(
     errors: list[str],
     warnings: list[str],
     pending_indep: dict[tuple[str, int | None, str, tuple[str, ...]], dict[str, Any]] | None = None,
+    eval_entries: list[dict[str, Any]] | None = None,
+    has_multiple_conjectures: bool = False,
 ) -> None:
     raw_text = conj_path.read_text(encoding="utf-8", errors="replace")
     if re.search(r"(?<![\w\"])-?(?:NaN|Infinity)(?![\w\"])", raw_text):
@@ -170,6 +214,23 @@ def _audit_one_conjecture_file(
         errors.append(
             f"{rel_name}: file was edited after sealing (sha256 mismatch); re-run conjecture.py discover instead of hand-editing."
         )
+
+    n_cand = rec.get("n_candidates_evaluated")
+    if isinstance(n_cand, int) and not isinstance(n_cand, bool) and n_cand <= 1:
+        warnings.append(
+            f"{rel_name}: only {n_cand} non-null candidate model was evaluated; symbolic discovery comparison is uninformative."
+        )
+
+    if eval_entries:
+        matched_evals = _matching_evaluations(eval_entries, conj_path, rel_name, declared_sha)
+        if rec.get("beats_null") is False and any(e.get("verdict") == "passes" for e in matched_evals):
+            warnings.append(
+                f"{rel_name}: falsifier_evaluations.jsonl records verdict='passes' although beats_null is false."
+            )
+        if has_multiple_conjectures and not matched_evals:
+            warnings.append(
+                f"{rel_name}: sealed conjecture has no entry in appendix/falsifier_evaluations.jsonl (abandoned or unevaluated seal)."
+            )
 
     train_count = rec.get("train_count")
     holdout_count = rec.get("holdout_count")
@@ -398,6 +459,8 @@ def check_conjectures(
         if p.is_file() and p.name != CONJECTURES_JSON
     )
     targets = ([primary] if primary.is_file() else []) + extra
+    eval_entries = _load_falsifier_evaluations(app_dir)
+    has_multiple_conjectures = len(targets) > 1
     pending_indep: dict[tuple[str, int | None, str, tuple[str, ...]], dict[str, Any]] = {}
     for conj_path in targets:
         rel_name = f"appendix/{conj_path.name}"
@@ -412,6 +475,8 @@ def check_conjectures(
             errors,
             warnings,
             pending_indep=pending_indep,
+            eval_entries=eval_entries,
+            has_multiple_conjectures=has_multiple_conjectures,
         )
     sink = errors if level == 3 else warnings
     for (where, _line_key, kind, disc_tuple), info in pending_indep.items():

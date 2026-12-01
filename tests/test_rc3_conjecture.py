@@ -103,7 +103,8 @@ class TestSealedFalsifier(unittest.TestCase):
             sealed = self.seal(tmp)
             payload = json.loads(sealed.read_text(encoding="utf-8"))
             struct = payload["falsifier_struct"]
-            self.assertEqual(sorted(struct), ["at", "predicted", "relative", "tolerance"])
+            self.assertEqual(sorted(struct), ["at", "predicted", "relative", "tolerance", "tolerance_source"])
+            self.assertEqual(struct["tolerance_source"], "auto")
             before = hashlib.sha256(sealed.read_bytes()).hexdigest()
             ok = self.run_cli("evaluate", str(sealed), "--observed", str(struct["predicted"]))
             self.assertEqual(ok.returncode, 0, ok.stderr)

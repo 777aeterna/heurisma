@@ -193,10 +193,18 @@ class TestSanitizationAndEdgeCases(Base):
                 target_rec = dict(r)
         self.assertIsNotNone(target_rec)
         papers._write_atomic(self.appendix / "papers.csv", contracts.PAPER_COLS, rows)
+        # "arxiv.org" in the query of a URL on another host does not make it an arXiv link
         ctx = self.ctx()
         saved = papers.fulltext(ctx, target_rec)  # type: ignore[arg-type]
         self.assertIsNotNone(saved)
+        self.assertIn("publisher", ctx._last_call)
+        self.assertNotIn("arxiv", ctx._last_call)
+        # an OA URL on the configured arXiv base is fetched in the arXiv rate-limit bucket
+        ctx = self.ctx(HEURISMA_ARXIV_URL=self.url + "/files")
+        saved = papers.fulltext(ctx, {**target_rec, "oa_url": self.url + "/files/sample.pdf"})  # type: ignore[dict-item]
+        self.assertIsNotNone(saved)
         self.assertIn("arxiv", ctx._last_call)
+        self.assertNotIn("publisher", ctx._last_call)
 
     def test_signed_zero_matches_unsigned_zero_in_numeric_closure(self) -> None:
         raw_pos, norm_pos = numeric._closure_haystack("delta 0.0000\n", None)

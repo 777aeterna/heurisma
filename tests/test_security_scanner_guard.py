@@ -64,22 +64,45 @@ FORBIDDEN_OS_ATTRS = frozenset({
     "spawnvp",
     "spawnvpe",
 })
+# The one bounded exception to the bare os.environ rule: the body of _reproduce_worker, which empties the child
+# process environment and installs the reduced --reproduce allowlist before running report code.
+VALIDATE_REPORT_REL = "skills/heurisma/scripts/validate_report.py"
+ENVIRON_EXEMPT_FUNCTION = "_reproduce_worker"
+BARE_ENVIRON_RE = re.compile(r"\bos\.environ(?!\s*\.\s*get\s*\()")
+
+
+def _environ_exempt_lines(rel: str, src: str) -> set[int]:
+    """Line numbers inside the body of the top-level ``_reproduce_worker`` of validate_report.py; empty elsewhere."""
+    if rel != VALIDATE_REPORT_REL:
+        return set()
+    for node in ast.parse(src, filename=rel).body:
+        if isinstance(node, ast.FunctionDef) and node.name == ENVIRON_EXEMPT_FUNCTION and node.body:
+            return set(range(node.body[0].lineno, (node.end_lineno or node.body[-1].lineno) + 1))
+    return set()
+
+
+def bare_environ_violations(rel: str, src: str) -> list[str]:
+    """Report every bare ``os.environ`` line except those inside the exempt function body."""
+    exempt = _environ_exempt_lines(rel, src)
+    return [
+        f"{rel}:{lineno}: bare os.environ reference: {line.strip()}"
+        for lineno, line in enumerate(src.splitlines(), start=1)
+        if lineno not in exempt and BARE_ENVIRON_RE.search(line)
+    ]
 
 
 class TestSecurityScannerGuard(unittest.TestCase):
     def test_zero_sast_or_obfuscation_patterns_in_skill_tree(self) -> None:
-        """skills/heurisma/ must contain zero bare os.environ, subprocess (outside formal_math.py), eval/exec, or hex/unicode escapes."""
+        """skills/heurisma/ must contain zero bare os.environ (outside _reproduce_worker), subprocess (outside formal_math.py), eval/exec, or hex/unicode escapes."""
         violations: list[str] = []
-        bare_environ_re = re.compile(r"\bos\.environ(?!\s*\.\s*get\s*\()")
         hex_or_unicode_escape_re = re.compile(r"\\x[0-9a-fA-F]{2}|\\[uU][0-9a-fA-F]{4,8}")
 
         for py_path in sorted(SKILL_DIR.rglob("*.py")):
             rel = py_path.relative_to(REPO_ROOT).as_posix()
             src = py_path.read_text(encoding="utf-8")
 
+            violations.extend(bare_environ_violations(rel, src))
             for lineno, line in enumerate(src.splitlines(), start=1):
-                if bare_environ_re.search(line):
-                    violations.append(f"{rel}:{lineno}: bare os.environ reference: {line.strip()}")
                 if hex_or_unicode_escape_re.search(line):
                     violations.append(f"{rel}:{lineno}: hex/unicode escape sequence: {line.strip()}")
 

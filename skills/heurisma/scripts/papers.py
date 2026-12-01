@@ -345,6 +345,8 @@ def lookup(ctx: Context, doi: str, providers: tuple[str, ...] = ("openalex", "cr
     if not key:
         raise ProviderUnavailable(f"'{doi}' is not a DOI or arXiv identifier")
     arxiv_id = base.arxiv_id_from_doi(key)
+    if key.startswith("arxiv:") and not arxiv_id:
+        return None  # not a well-formed arXiv identifier: no provider has it, and it must not reach a request URL
     found: list[Record] = []
     errors: list[ProviderUnavailable] = []
     not_found = False
@@ -591,27 +593,42 @@ def _looks_like_pdf_url(url: str) -> bool:
     return path.endswith((".pdf", "/pdf")) or "/pdf/" in path
 
 
+def _xml_ok(payload: bytes) -> bool:
+    """False when ``payload`` declares an entity; a JATS ``<!DOCTYPE article ...>`` is legitimate and accepted."""
+    return not local_data._xml_has_forbidden_decl(payload, ("ENTITY",))
+
+
 def fulltext(ctx: Context, rec: Record) -> Path | None:
     """Save the open-access full text of ``rec`` under ``appendix/data/papers/`` (hash in download_log.csv); None if there is none.
 
     Only a work flagged open access is tried: Europe PMC full text (by PMCID), then direct arXiv PDF whenever an
     arXiv ID is known, then remaining candidate OA URLs in ``oa_url``/``oa_urls`` (PDF links before landing pages),
     and only if all fail Unpaywall (when ``HEURISMA_MAILTO`` is set, so the address is sent only when needed).
-    A download that is not a PDF or XML document (a landing page, a cookie wall) is deleted and logged as rejected."""
+    A download that is not a PDF or XML document (a landing page, a cookie wall), or an XML document that declares an
+    entity, is deleted and logged as rejected."""
     if rec.get("is_oa") != "true":
         return None
     candidates: list[tuple[str, str, str]] = []
     seen_urls: set[str] = set()
-    if rec.get("pmcid"):
-        epmc_url = f"{ctx.base_url('europepmc', europepmc.DEFAULT_URL)}/{rec['pmcid']}/fullTextXML"
-        candidates.append(("europepmc", epmc_url, "xml"))
-        seen_urls.add(epmc_url)
 
     raw_urls: list[str] = []
     for raw_item in [rec.get("oa_url") or "", *(rec.get("oa_urls") or "").split(";")]:
         u = raw_item.strip()
         if u and u not in raw_urls:
             raw_urls.append(u)
+
+    pmcids: list[str] = []
+    for tok in [rec.get("pmcid") or "", *raw_urls]:
+        pmcid = base.normalize_pmcid(tok)
+        if pmcid and pmcid not in pmcids:
+            pmcids.append(pmcid)
+
+    epmc_base = ctx.base_url("europepmc", europepmc.DEFAULT_URL)
+    for pmcid in pmcids:
+        epmc_url = f"{epmc_base}/{pmcid}/fullTextXML"
+        if epmc_url not in seen_urls:
+            candidates.append(("europepmc", epmc_url, "xml"))
+            seen_urls.add(epmc_url)
 
     arxiv_ids: list[str] = []
     for tok in [rec.get("doi") or "", *(rec.get("alt_ids") or "").split(";"), *raw_urls]:
@@ -627,14 +644,22 @@ def fulltext(ctx: Context, rec: Record) -> Path | None:
             candidates.append(("arxiv", ax_pdf, "pdf"))
             seen_urls.add(ax_pdf)
 
-    remaining = [u for u in raw_urls if u not in seen_urls and not base.arxiv_id_from_doi(u)]
+    queued_pmcids = set(pmcids)
+    # arXiv and PMC links are replaced by the direct PDF / Europe PMC XML above; malformed arXiv keys are not tried
+    remaining = [
+        u for u in raw_urls
+        if u not in seen_urls
+        and not base.arxiv_id_from_doi(u)
+        and not (base.key_from_url(u) or "").startswith("arxiv:")
+        and base.normalize_pmcid(u) not in queued_pmcids
+    ]
     remaining.sort(key=lambda u: 0 if _looks_like_pdf_url(u) else 1)
     arxiv_ctx_base = ctx.base_url("arxiv", arxiv.DEFAULT_URL)
     for u in remaining:
         if u in seen_urls:
             continue
         seen_urls.add(u)
-        is_arxiv_oa = "arxiv.org" in u.lower() or u.startswith(arxiv_ctx_base)
+        is_arxiv_oa = base.is_arxiv_host(u) or u == arxiv_ctx_base or u.startswith(arxiv_ctx_base + "/")
         candidates.append(("arxiv" if is_arxiv_oa else "publisher", u, "pdf"))
 
     def attempt(provider: str, url: str, ext: str) -> Path | None:
@@ -647,16 +672,22 @@ def fulltext(ctx: Context, rec: Record) -> Path | None:
             if ctx.offline:
                 raise
             return None
-        head = path.read_bytes()[:64].lstrip()
+        payload = path.read_bytes()
+        head = payload[:64].lstrip()
+        refusal = ""
         if not any(head.startswith(sig) for sig in _DOC_START[ext]):
+            refusal = "the response is not a PDF or XML document (a landing page or a cookie wall?)"
+        elif ext == "xml" and not _xml_ok(payload):
+            refusal = "the XML document contains an ENTITY declaration and was refused"
+        if refusal:
             path.unlink()
             _drop_download_row(ctx.appendix, filename)
             local_data.append_attempt(
                 ctx.appendix / "data_attempts.csv", f"{rec['doi']} full text", provider, f"GET {base.redact(url, ctx.env)}", "rejected",
-                failure_reason="the response is not a PDF or XML document (a landing page or a cookie wall?)",
+                failure_reason=refusal,
             )
             return None
-        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        digest = hashlib.sha256(payload).hexdigest()
         with _locked(ctx.appendix):
             rows = read_papers(ctx.appendix)
             exact_match = any(row["doi"] == rec["doi"] for row in rows)
@@ -1006,7 +1037,7 @@ def main(argv: list[str] | None = None) -> int:
         else:
             row = cite(ctx, args.doi, tier=args.tier, claim_id=args.claim, fulltext=args.fulltext)
             print(f"{row['claim_id']}: {row['source_title']} -> {args.appendix}/sources.csv ({row['tier']})")
-    except (ProviderUnavailable, CiteError, FilterError, OSError) as exc:
+    except (ProviderUnavailable, CiteError, FilterError, ValueError, OSError) as exc:
         print(f"Error: {base.redact(str(exc), ctx.env)}", file=sys.stderr)
         return 1
     finally:

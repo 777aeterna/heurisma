@@ -7,6 +7,7 @@ import argparse
 import csv
 from datetime import datetime, timezone
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -140,6 +141,52 @@ def find_landrun(env: Mapping[str, str] | None = None) -> Path | None:
     """Locate optional `landrun` sandbox binary if installed."""
     env = formal_env() if env is None else env
     return _find_tool("landrun", "HEURISMA_LANDRUN", env, check_elan=False)
+
+
+# System directories readable inside the sandbox. Without read access to /dev (/dev/null) `lake build` fails.
+_SANDBOX_SYSTEM_DIRS: tuple[str, ...] = ("/usr", "/lib", "/lib64", "/bin", "/etc", "/dev")
+
+
+def landrun_args(
+    work_proj: Path,
+    tmp_lean: str,
+    lake_bin: Path,
+    *,
+    extra_bins: tuple[Path, ...] = (),
+    env: Mapping[str, str] | None = None,
+) -> list[str]:
+    """Return the `landrun` flags: read-only system and toolchain directories, read-write temporary workspace.
+
+    Each tool grants its own directory and that of its symlink target, plus the directory above when it holds
+    ``lib/lean`` (a Lean toolchain root). The elan home and ``LAKE_HOME`` are added too. A toolchain path that is
+    a filesystem root, a home directory or an ancestor of one is never granted; missing paths are skipped.
+    """
+    env = formal_env() if env is None else env
+    env_home = env.get("HOME") or env.get("USERPROFILE") or str(Path.home())
+    homes = [os.path.realpath(h) for h in (env_home, str(Path.home()))]
+
+    toolchain: list[str] = []
+    for tool in (lake_bin, *extra_bins):
+        for spelled in (os.path.abspath(tool), os.path.realpath(tool)):
+            bin_dir = os.path.dirname(spelled)
+            toolchain.append(bin_dir)
+            root = os.path.dirname(bin_dir)
+            if os.path.isdir(os.path.join(root, "lib", "lean")):
+                toolchain.append(root)
+    toolchain.append(env.get("ELAN_HOME") or os.path.join(env_home, ".elan"))
+    toolchain.append(env.get("LAKE_HOME") or "")
+
+    def too_broad(path: str) -> bool:
+        real = os.path.realpath(path)
+        prefix = os.path.join(real, "")
+        return os.path.dirname(real) == real or any(h == real or h.startswith(prefix) for h in homes)
+
+    read_only = list(_SANDBOX_SYSTEM_DIRS) + [os.path.abspath(p) for p in toolchain if p and not too_broad(p)]
+    args: list[str] = []
+    for path in dict.fromkeys(read_only):
+        if os.path.exists(path):
+            args += ["--ro", path]
+    return args + ["--rw", str(work_proj), "--rw", tmp_lean]
 
 
 def _strip_with_state(source: str, *, strip_strings: bool = True) -> tuple[str, bool]:
@@ -1175,12 +1222,14 @@ def init_project(
 _REPLAY_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.']*$")
 _THM_AXIOMS_LINE_RE = re.compile(r"^HEURISMA_THM_AXIOMS\s+(.+?)\s+(\S+)\s*$")
 VACUITY_HEARTBEATS = 20000  # bounded search per statement (Lean's default limit is 200000)
+TRIVIAL_HEARTBEATS = 10000
 _REPLAY_MARKER_KEYS = {
     "HEURISMA_CH_DECL": "decls",
     "HEURISMA_CH_SORRY": "sorry_decls",
     "HEURISMA_PAIR": "pairs",
     "HEURISMA_CH_UNPROVED": "unproved",
     "HEURISMA_VACUOUS": "vacuous",
+    "HEURISMA_TRIVIAL_STMT": "trivial_statements",
 }
 
 
@@ -1207,8 +1256,9 @@ def _parse_replay_markers(stdout: str) -> dict[str, list[Any]]:
             continue
         if key in ("decls", "pairs") and len(fields) == 3:
             out[key].append((fields[1], fields[2]))
-        elif key in ("sorry_decls", "unproved", "vacuous") and len(fields) == 2:
-            out[key].append(fields[1])
+        elif key in ("sorry_decls", "unproved", "vacuous", "trivial_statements") and len(fields) == 2:
+            if fields[1]:
+                out[key].append(fields[1])
     return out
 
 
@@ -1313,6 +1363,29 @@ def _build_replay_script(thm_pairs: list[tuple[str, str]], local_modules: list[s
         "      return true",
         "    catch _ =>",
         "      return false",
+        "",
+        "/-- Semantic trivial-statement probe: statement closes automatically via `intros; subst_vars; (first | rfl | omega | simp)`.",
+        "    Never fails or aborts replay; returns `false` on non-Prop types or any tactic/heartbeat error. -/",
+        "private def trivialStmt (ty : Expr) : MetaM Bool := do",
+        "  try",
+        "    let isP ← Lean.Meta.isProp ty",
+        "    if !isP then",
+        "      return false",
+        "    let g ← Lean.Meta.mkFreshExprMVar ty",
+        "    let (goals, _) ← Lean.Elab.Term.TermElabM.run",
+        "      (Lean.Elab.Tactic.run g.mvarId! <| Lean.Elab.Tactic.withoutRecover do",
+        "        let stxIntros ← `(tactic| intros)",
+        "        Lean.Elab.Tactic.evalTactic stxIntros",
+        "        let stxSubst ← `(tactic| subst_vars)",
+        "        Lean.Elab.Tactic.evalTactic stxSubst",
+        "        let rem ← Lean.Elab.Tactic.getUnsolvedGoals",
+        "        if !rem.isEmpty then",
+        "          let stxClose ← `(tactic| first | rfl | omega | simp)",
+        "          Lean.Elab.Tactic.evalTactic stxClose)",
+        "      { errToSorry := false } {}",
+        "    return goals.isEmpty",
+        "  catch _ =>",
+        "    return false",
         "",
         "private def isLocalModule (localModNames : List Name) (buildPrefix : String) (modName : Name) : IO Bool := do",
         "  if localModNames.contains modName then",
@@ -1429,11 +1502,21 @@ def _build_replay_script(thm_pairs: list[tuple[str, str]], local_modules: list[s
         '    throw <| IO.userError s!"HEURISMA_REPLAY_ERR: vacuous hypotheses in {vacuous.toList}"',
         "  for (chName, solName) in pairs do",
         "    checkTypeCompat replayedEnv chName solName",
-        '    IO.println s!"HEURISMA_PAIR\t{(privateToUserName? chName).getD chName}\t{solName}"',
+        "    let chUser := (privateToUserName? chName).getD chName",
+        '    IO.println s!"HEURISMA_PAIR\t{chUser}\t{solName}"',
         "    let (axArr, _) ← Lean.Core.CoreM.toIO (Lean.collectAxioms solName) coreCtx coreState",
         "    let axStrs := axArr.toList.map (fun n => n.toString)",
         '    let axJoined := if axStrs.isEmpty then "NONE" else String.intercalate "," axStrs',
         '    IO.println s!"HEURISMA_THM_AXIOMS\t{solName}\t{axJoined}"',
+        "    if let some chInfo := replayedEnv.find? chName then",
+        "      let trivHb ← IO.getNumHeartbeats",
+        f'      let trivCtx : Lean.Core.Context := {{ fileName := "<heurisma-trivial>", fileMap := default, options := {{}}, initHeartbeats := trivHb, maxHeartbeats := {TRIVIAL_HEARTBEATS} * 1000 }}',
+        "      let isTriv ← try",
+        "          let (t, _) ← Lean.Core.CoreM.toIO ((trivialStmt chInfo.type).run' {} {}) trivCtx coreState",
+        "          pure t",
+        "        catch _ => pure false",
+        "      if isTriv then",
+        '        IO.println s!"HEURISMA_TRIVIAL_STMT\t{chUser}"',
         '  IO.println "HEURISMA_REPLAY_OK"',
     ]
     return "\n".join(lines) + "\n"
@@ -1471,6 +1554,7 @@ def _run_independent_kernel_replay(
             "status": "failed_kernel_replay",
             "axioms_used": [],
             "thm_axioms": {},
+            "trivial_statements": [],
             "diagnostics": f"kernel replay subprocess failed: {exc}",
         }
     finally:
@@ -1485,6 +1569,7 @@ def _run_independent_kernel_replay(
             "status": "unverified_replay_unavailable",
             "axioms_used": [],
             "thm_axioms": {},
+            "trivial_statements": [],
             "diagnostics": combined_out[-400:],
         }
 
@@ -1506,6 +1591,7 @@ def _run_independent_kernel_replay(
                     existing.append(ax)
 
     markers = _parse_replay_markers(stdout)
+    trivial_statements = list(dict.fromkeys(str(n) for n in markers.get("trivial_statements") or [] if n))
     accounted = {_strip_guillemets(k) for k in thm_axioms}
     expected_sols = [sol_q for _, sol_q in thm_pairs]
     all_accounted = bool(expected_sols) and all(_strip_guillemets(sq) in accounted for sq in expected_sols)
@@ -1515,6 +1601,7 @@ def _run_independent_kernel_replay(
             "axioms_used": [],
             "thm_axioms": thm_axioms,
             "markers": markers,
+            "trivial_statements": trivial_statements,
             "diagnostics": "; ".join(
                 f"vacuous hypotheses in {n}: omega derives False from its premises" for n in markers["vacuous"]
             ),
@@ -1525,6 +1612,7 @@ def _run_independent_kernel_replay(
             "axioms_used": [],
             "thm_axioms": thm_axioms,
             "markers": markers,
+            "trivial_statements": trivial_statements,
             "diagnostics": "; ".join(f"unproved Challenge declaration {n}" for n in markers["unproved"]),
         }
     if proc.returncode != 0 or not replay_ok or not all_accounted:
@@ -1533,6 +1621,7 @@ def _run_independent_kernel_replay(
             "axioms_used": [],
             "thm_axioms": thm_axioms,
             "markers": markers,
+            "trivial_statements": trivial_statements,
             "diagnostics": combined_out[-400:],
         }
 
@@ -1546,6 +1635,7 @@ def _run_independent_kernel_replay(
         "axioms_used": axioms_used,
         "thm_axioms": thm_axioms,
         "markers": markers,
+        "trivial_statements": trivial_statements,
         "diagnostics": "",
     }
 
@@ -1608,12 +1698,11 @@ def _upsert_formal_proofs_csv(csv_path: Path, row: dict[str, str]) -> None:
             row["proof_id"] = f"F{max_num + 1}"
         out_rows.append(row)
     csv_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = csv_path.with_suffix(".csv.tmp")
-    with tmp.open("w", encoding="utf-8", newline="") as fh:
-        writer = csv.DictWriter(fh, fieldnames=list(FORMAL_PROOF_COLS), extrasaction="ignore", restval="", lineterminator="\n")
-        writer.writeheader()
-        writer.writerows(out_rows)
-    tmp.replace(csv_path)
+    buf = io.StringIO(newline="")
+    writer = csv.DictWriter(buf, fieldnames=list(FORMAL_PROOF_COLS), extrasaction="ignore", restval="", lineterminator="\n")
+    writer.writeheader()
+    writer.writerows(out_rows)
+    fetch_lib.write_atomic(csv_path, buf.getvalue().encode("utf-8"))
 
 
 def _write_comparator_config(proj: Path, theorem_names: list[str]) -> None:
@@ -1736,7 +1825,12 @@ def check_project(
             else:
                 lean_version = "unknown"
 
-            sandbox = [str(landrun_bin), "--ro", "/", "--rw", str(work_proj), "--rw", tmp_lean] if landrun_bin is not None else []
+            sandbox: list[str] = []
+            if landrun_bin is not None:
+                extra_bins = tuple(b for b in (lean_bin, comp_bin) if b is not None)
+                sandbox = [str(landrun_bin)] + landrun_args(
+                    work_proj, tmp_lean, lake_bin, extra_bins=extra_bins, env=run_env
+                )
             build_cmd = sandbox + [str(lake_bin), "build"]
             try:
                 b_proc = subprocess.run(
@@ -1774,6 +1868,13 @@ def check_project(
                     )
                     r_status = replay_res["status"]
                     replay_markers = dict(replay_res.get("markers") or {})
+                    for name in replay_res.get("trivial_statements") or []:
+                        warn_msg = (
+                            f"{name}: statement closes automatically by subst/rfl/omega/simp "
+                            f"regardless of Solution.lean length"
+                        )
+                        if warn_msg not in hazards["trivial_proof_warnings"]:
+                            hazards["trivial_proof_warnings"].append(warn_msg)
                     if r_status in ("failed_kernel_replay", "failed_vacuous_hypotheses"):
                         status = r_status
                         build_stderr = replay_res["diagnostics"] or "Independent Lean kernel replay did not succeed."
@@ -2043,12 +2144,11 @@ def register_formal_source(
         out_src.append(row_out)
 
     sources_csv.parent.mkdir(parents=True, exist_ok=True)
-    tmp = sources_csv.with_suffix(".csv.tmp")
-    with tmp.open("w", encoding="utf-8", newline="") as fh:
-        w = csv.DictWriter(fh, fieldnames=cols, extrasaction="ignore", restval="", lineterminator="\n")
-        w.writeheader()
-        w.writerows(out_src)
-    tmp.replace(sources_csv)
+    buf = io.StringIO(newline="")
+    w = csv.DictWriter(buf, fieldnames=cols, extrasaction="ignore", restval="", lineterminator="\n")
+    w.writeheader()
+    w.writerows(out_src)
+    fetch_lib.write_atomic(sources_csv, buf.getvalue().encode("utf-8"))
     return row_out
 
 
@@ -2224,7 +2324,7 @@ def main(argv: list[str] | None = None) -> int:
             saved = fetch_reference(args.appendix, args.ref_spec, branch=args.branch, files=flist)
             print(f"Fetched {len(saved)} reference file(s) under {args.appendix / 'data' / 'formal_refs'}.")
             return 0
-    except FormalError as exc:
+    except (FormalError, ValueError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
     return 1

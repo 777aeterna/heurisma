@@ -67,7 +67,7 @@ class TestFormalAnchorWording(unittest.TestCase):
 class TestVersionConsistency(unittest.TestCase):
     def test_version_consistency(self) -> None:
         version = contracts.__version__
-        self.assertEqual(version, "0.11.2")
+        self.assertEqual(version, "0.11.3")
         changelog = (REPO_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
         released = re.search(r"(?m)^## \[(\d+\.\d+\.\d+)\]", changelog)
         self.assertIsNotNone(released)

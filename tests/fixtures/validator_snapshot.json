@@ -270,7 +270,7 @@
    [
     "HTML-STALE",
     "report.html",
-    "HTML 'report.html' is stale (out of date): sources hash d4fb71ccba9d != embedded d83e7e04e31a; re-run render_report.py."
+    "HTML 'report.html' is stale (out of date): sources hash 47502ce32fd6 != embedded 7522e1c853e8; re-run render_report.py."
    ]
   ],
   "M17": [
@@ -975,5 +975,5 @@
    ]
   ]
  },
- "version": "0.11.2"
+ "version": "0.11.3"
 }

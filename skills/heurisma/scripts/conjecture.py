@@ -880,6 +880,20 @@ def _invariant_constant(candidate: dict[str, Any]) -> float | None:
     return _num(value) if value is not None and math.isfinite(value) else None
 
 
+def _validate_falsifier_tolerance(falsifier_tolerance: float | None) -> float | None:
+    if falsifier_tolerance is None:
+        return None
+    if isinstance(falsifier_tolerance, bool):
+        raise ConjectureError(f"falsifier_tolerance must be a finite positive number, got {falsifier_tolerance!r}.")
+    try:
+        tol_val = float(falsifier_tolerance)
+    except (TypeError, ValueError) as exc:
+        raise ConjectureError(f"falsifier_tolerance must be a finite positive number, got {falsifier_tolerance!r}.") from exc
+    if not (math.isfinite(tol_val) and tol_val > 0.0):
+        raise ConjectureError(f"falsifier_tolerance must be finite and > 0, got {falsifier_tolerance!r}.")
+    return tol_val
+
+
 def _discover_invariants(
     rows: list[dict[str, Any]],
     predictors: list[str],
@@ -893,6 +907,7 @@ def _discover_invariants(
     units: dict[str, str] | None = None,
     source_ids: list[str] | None = None,
     falsifier_at: dict[str, float] | None = None,
+    falsifier_tolerance: float | None = None,
 ) -> dict[str, Any]:
     if len(predictors) < 2:
         raise ConjectureError("Invariant discovery (__invariant__) requires at least 2 predictor columns.")
@@ -1105,7 +1120,13 @@ def _discover_invariants(
     # 1e-4. Warn when that tolerance is thinner than ~100 ULP of the invariant constant.
     inv_warnings: list[str] = []
     ho_rmse = float(best["holdout_rmse"])
-    falsifier_tol = max(ho_rmse * 3.0, 1e-6)
+    explicit_tol = _validate_falsifier_tolerance(falsifier_tolerance)
+    if explicit_tol is not None:
+        falsifier_tol = explicit_tol
+        tolerance_source = "explicit"
+    else:
+        falsifier_tol = max(ho_rmse * 3.0, 1e-6)
+        tolerance_source = "auto"
     const_abs = 1.0
     best_params = best.get("parameters")
     if isinstance(best_params, dict):
@@ -1161,6 +1182,7 @@ def _discover_invariants(
             "at": dict(falsifier_point),
             "predicted": _invariant_constant(best),
             "tolerance": _num(falsifier_tol),
+            "tolerance_source": tolerance_source,
             "relative": True,
         },
         "falsifier_prediction": (
@@ -1217,11 +1239,11 @@ def _is_candidate_dimensionally_consistent(
             return None
         return all(parsed_units[p] == t_vec for p in involved)
 
-    # Logarithmic families: logarithm of a dimensional quantity is dimensionally inconsistent.
-    # If predictor is dimensionless, check consistently with inverse_log (True when target is also
-    # dimensionless, None otherwise).
-    if family in ("log_affine", "iterated_log"):
-        involved = [p for p in (involved_predictors or ()) if p in parsed_units]
+    # Logarithmic and quadratic polynomial families require dimensionless predictors: taking a
+    # logarithm or summing x + x^2 of a dimensional quantity is dimensionally inconsistent.
+    # When the predictor is dimensionless, return True if target is also dimensionless, else None.
+    if family in ("log_affine", "iterated_log", "quadratic"):
+        involved = [p for p in (involved_predictors or list(exps.keys())) if p in parsed_units]
         if not involved:
             return None
         if any(parsed_units[p] != zero_vec for p in involved):
@@ -1231,6 +1253,52 @@ def _is_candidate_dimensionally_consistent(
     # Families with no dimensionless-exponent interpretation (inverse_log, exponential,
     # rational_ratio) are genuinely "not evaluated" rather than "known inconsistent".
     return None
+
+
+def _fit_log10_c0_from_exps(
+    ds: list[dict[str, float]], ys: list[float], exps_map: dict[str, float]
+) -> float | None:
+    """Fit positive multiplicative constant c0 in log10 space for y = c0 * prod(x_p^e_p)."""
+    if not ds or len(ys) != len(ds):
+        return None
+    if any(r[p] <= 0.0 for r in ds for p in exps_map) or any(y <= 0.0 for y in ys):
+        return None
+    total = 0.0
+    for r, y in zip(ds, ys):
+        log_z = sum(e * math.log10(r[p]) for p, e in exps_map.items())
+        total += math.log10(y) - log_z
+    mean_log_c0 = total / len(ds)
+    try:
+        c0 = 10.0 ** mean_log_c0
+    except OverflowError:
+        return None
+    if not (math.isfinite(c0) and c0 > 0.0):
+        return None
+    return c0
+
+
+def _make_log_scale_mono_pred(
+    c0: float, exps_map: dict[str, float]
+) -> Callable[[dict[str, float]], float]:
+    """Predictor for y = c0 * prod(x_p^e_p) with positive domain guard and log10 overflow fallback."""
+    log_c0 = math.log10(c0)
+
+    def _pred(r: dict[str, float]) -> float:
+        if any(r[p] <= 0.0 for p in exps_map):
+            return float("nan")
+        try:
+            out = c0 * math.prod(r[p] ** e for p, e in exps_map.items())
+        except OverflowError:
+            out = float("inf")
+        if math.isfinite(out) and out > 0.0:
+            return out
+        try:
+            log_out = log_c0 + sum(e * math.log10(r[p]) for p, e in exps_map.items())
+            return 10.0 ** log_out
+        except OverflowError:
+            return float("nan")
+
+    return _pred
 
 
 def discover_laws(
@@ -1247,11 +1315,18 @@ def discover_laws(
     seed: int = 0,
     source_ids: list[str] | None = None,
     falsifier_at: dict[str, float] | None = None,
+    scale: str = "linear",
+    falsifier_tolerance: float | None = None,
 ) -> dict[str, Any]:
     """Discover parsimonious candidate laws using internal validation inside train and a single sealed holdout check."""
+    if scale not in ("linear", "log"):
+        raise ConjectureError(f"Unsupported scale {scale!r}; use 'linear' or 'log'.")
+    explicit_tol = _validate_falsifier_tolerance(falsifier_tolerance)
     if not predictors:
         raise ConjectureError("predictors must contain at least one column name.")
     if target == "__invariant__":
+        if scale != "linear":
+            raise ConjectureError("Cannot use --scale log with __invariant__ discovery.")
         return _discover_invariants(
             rows,
             predictors,
@@ -1264,6 +1339,7 @@ def discover_laws(
             units=units,
             source_ids=source_ids,
             falsifier_at=falsifier_at,
+            falsifier_tolerance=explicit_tol,
         )
     if target in predictors:
         raise ConjectureError(f"target {target!r} cannot also appear in predictors.")
@@ -1271,6 +1347,9 @@ def discover_laws(
     all_cols = list(predictors) + [target]
     clean_cols = list(all_cols) + ([sort_by] if sort_by and sort_by not in all_cols else [])
     cleaned = _clean_rows(rows, clean_cols)
+    is_log_scale = scale == "log"
+    if is_log_scale and not all(r[target] > 0.0 for r in cleaned):
+        raise ConjectureError("Cannot use --scale log when target contains non-positive values.")
     y_all = [r[target] for r in cleaned]
     # DIS-12: use the same RELATIVE zero-variance threshold as the predictor guard below.
     if max(y_all) - min(y_all) <= 1e-15 * max(1.0, abs(y_all[0])):
@@ -1344,8 +1423,11 @@ def discover_laws(
 
     y_tr = [r[target] for r in train]
     y_ho = [r[target] for r in holdout]
-    mean_tr_init = sum(y_tr) / len(y_tr)
-    ho_fallback_rmse = max(_rmse(y_ho, [mean_tr_init] * len(y_ho)) * 1e6, 1.0)
+    score_y_all = [math.log10(v) for v in y_all] if is_log_scale else y_all
+    score_y_tr = [math.log10(v) for v in y_tr] if is_log_scale else y_tr
+    score_y_ho = [math.log10(v) for v in y_ho] if is_log_scale else y_ho
+    mean_tr_init = sum(score_y_tr) / len(score_y_tr)
+    ho_fallback_rmse = max(_rmse(score_y_ho, [mean_tr_init] * len(score_y_ho)) * 1e6, 1.0)
 
     # DIS-1: with train_count 4-5 the k-fold loop above can silently skip folds (len(f_tr) < 3),
     # leaving oof_preds at 0.0 sentinels for uncovered rows. Fall back to leave-one-out so every
@@ -1395,27 +1477,37 @@ def discover_laws(
             isinstance(v, complex) or not math.isfinite(v) for v in pred_tr
         ):
             return
+        if is_log_scale and (any(v <= 0.0 for v in oof_preds) or any(v <= 0.0 for v in pred_tr)):
+            return
+        score_oof = [math.log10(v) for v in oof_preds] if is_log_scale else oof_preds
+        score_pred_tr = [math.log10(v) for v in pred_tr] if is_log_scale else pred_tr
 
         # Holdout is evaluated AFTER candidate admissibility is decided solely on train/oof (never filters raw_candidates!)
         holdout_valid = True
+        score_pred_ho: list[float] = []
         try:
             pred_ho = [pred_fn_full(r) for r in holdout]
-            if any(isinstance(v, complex) or not math.isfinite(v) for v in pred_ho):
+            if any(
+                isinstance(v, complex) or not math.isfinite(v) or (is_log_scale and v <= 0.0)
+                for v in pred_ho
+            ):
                 holdout_valid = False
-                pred_ho = []
+            elif is_log_scale:
+                score_pred_ho = [math.log10(v) for v in pred_ho]
+            else:
+                score_pred_ho = pred_ho
         except (TypeError, ValueError, ZeroDivisionError, OverflowError):
             holdout_valid = False
-            pred_ho = []
 
-        tr_bic = _bic(y_tr, pred_tr, k_eff)
-        val_bic = _bic(y_tr, oof_preds, k_eff)
-        val_rmse = _rmse(y_tr, oof_preds)
+        tr_bic = _bic(score_y_tr, score_pred_tr, k_eff)
+        val_bic = _bic(score_y_tr, score_oof, k_eff)
+        val_rmse = _rmse(score_y_tr, score_oof)
         ho_r2_clipped = False
         ho_r2_raw: float | None = None
         if holdout_valid:
             try:
-                ho_rmse = _rmse(y_ho, pred_ho)
-                ho_r2, raw_r2, ho_r2_clipped = _r2_detailed(y_ho, pred_ho)
+                ho_rmse = _rmse(score_y_ho, score_pred_ho)
+                ho_r2, raw_r2, ho_r2_clipped = _r2_detailed(score_y_ho, score_pred_ho)
                 if not math.isfinite(ho_rmse):
                     holdout_valid = False
                     ho_rmse = ho_fallback_rmse
@@ -1467,9 +1559,22 @@ def discover_laws(
         }
         raw_candidates.append(cand_entry)
 
-    # Null constant model y = c0
-    def _fit_null(ds: list[dict[str, float]], ys: list[float]) -> tuple[str, Callable[[dict[str, float]], float], dict[str, str], dict[str, float]]:
-        m = sum(ys) / len(ys)
+    # Null constant model y = c0 (arithmetic mean for linear scale, geometric mean for log scale)
+    def _fit_null(
+        ds: list[dict[str, float]], ys: list[float]
+    ) -> tuple[str, Callable[[dict[str, float]], float], dict[str, str], dict[str, float]] | None:
+        if is_log_scale:
+            if any(y <= 0.0 for y in ys):
+                return None
+            m_log = sum(math.log10(y) for y in ys) / len(ys)
+            try:
+                m = 10.0 ** m_log
+            except OverflowError:
+                return None
+            if not (math.isfinite(m) and m > 0.0):
+                return None
+        else:
+            m = sum(ys) / len(ys)
         return f"{target} = {_fmt_num(m)}", (lambda _r, c=m: c), {}, {"c0": _num(m)}
 
     evaluate_and_add("null_constant", _fit_null, complexity_k=1, k_eff=1.0)
@@ -1497,16 +1602,28 @@ def discover_laws(
         def _fit_pi_mono(
             ds: list[dict[str, float]], ys: list[float]
         ) -> tuple[str, Callable[[dict[str, float]], float], dict[str, str], dict[str, float]] | None:
-            zs = [math.prod((r[p] ** float(base_exps[p])) if base_exps[p] != 0 else 1.0 for p in predictors) for r in ds]
-            den = sum(z * z for z in zs)
-            if den <= 1e-30:
-                return None
-            c0 = sum(z * y for z, y in zip(zs, ys)) / den
             mono_str = _format_monomial(predictors, base_exps)
+            if is_log_scale:
+                exps_nz = {p: float(base_exps[p]) for p in predictors if base_exps[p] != 0}
+                c0 = _fit_log10_c0_from_exps(ds, ys, exps_nz)
+                if c0 is None:
+                    return None
+                pred_fn = _make_log_scale_mono_pred(c0, exps_nz)
+            else:
+                zs = [math.prod((r[p] ** float(base_exps[p])) if base_exps[p] != 0 else 1.0 for p in predictors) for r in ds]
+                den = sum(z * z for z in zs)
+                if den <= 1e-30:
+                    return None
+                c0 = sum(z * y for z, y in zip(zs, ys)) / den
+
+                def _pi_mono_pred(r: dict[str, float], _c: float = c0) -> float:
+                    return _c * math.prod((r[p] ** float(base_exps[p])) if base_exps[p] != 0 else 1.0 for p in predictors)
+
+                pred_fn = _pi_mono_pred
             expr = f"{target} = {_fmt_num(c0)} * {mono_str}" if mono_str != "1" else f"{target} = {_fmt_num(c0)}"
             return (
                 expr,
-                (lambda r, c=c0: c * math.prod((r[p] ** float(base_exps[p])) if base_exps[p] != 0 else 1.0 for p in predictors)),
+                pred_fn,
                 {p: str(base_exps[p]) for p in predictors},
                 {"c0": _num(c0)},
             )
@@ -1541,15 +1658,29 @@ def discover_laws(
                         qb = Fraction(beta[gi + 1]).limit_denominator(max_denom) if snap_rationals else Fraction(beta[gi + 1])
                         for p in predictors:
                             tot[p] += qb * ge[p]
-                    zt = [math.prod((r[p] ** float(tot[p])) if tot[p] != 0 else 1.0 for p in predictors) for r in ds]
-                    d2 = sum(z * z for z in zt)
-                    if d2 <= 1e-30:
-                        return None
-                    c0 = sum(z * y for z, y in zip(zt, ys)) / d2
+                    if is_log_scale:
+                        tot_nz = {p: float(tot[p]) for p in predictors if tot[p] != 0}
+                        c0 = _fit_log10_c0_from_exps(ds, ys, tot_nz)
+                        if c0 is None:
+                            return None
+                        pred_fn = _make_log_scale_mono_pred(c0, tot_nz)
+                    else:
+                        zt = [math.prod((r[p] ** float(tot[p])) if tot[p] != 0 else 1.0 for p in predictors) for r in ds]
+                        d2 = sum(z * z for z in zt)
+                        if d2 <= 1e-30:
+                            return None
+                        c0 = sum(z * y for z, y in zip(zt, ys)) / d2
+
+                        def _pi_power_pred(
+                            r: dict[str, float], _c: float = c0, _te: dict[str, Fraction] = tot
+                        ) -> float:
+                            return _c * math.prod((r[p] ** float(_te[p])) if _te[p] != 0 else 1.0 for p in predictors)
+
+                        pred_fn = _pi_power_pred
                     mono2 = _format_monomial(predictors, tot)
                     return (
                         f"{target} = {_fmt_num(c0)} * {mono2}",
-                        (lambda r, c=c0, te=tot: c * math.prod((r[p] ** float(te[p])) if te[p] != 0 else 1.0 for p in predictors)),
+                        pred_fn,
                         {p: str(tot[p]) for p in predictors},
                         {"c0": _num(c0)},
                     )
@@ -1602,6 +1733,52 @@ def discover_laws(
 
                 evaluate_and_add("linear_2var", _make_lin2(p1, p2), complexity_k=3, k_eff=3.0)
 
+    # 1b. Quadratic models y = c0 + c1 * x + c2 * x^2 (valid for any finite predictor, including negative)
+    if len(train) >= 12:
+        for p_col in free_predictors:
+            if len({r[p_col] for r in train}) < 4:
+                continue
+
+            def _make_quad(col: str) -> Callable[[list[dict[str, float]], list[float]], Any]:
+                def _fit(ds: list[dict[str, float]], ys: list[float]) -> Any:
+                    if len({r[col] for r in ds}) < 3:
+                        return None
+                    try:
+                        design = [[1.0, r[col], r[col] ** 2] for r in ds]
+                    except OverflowError:
+                        return None
+                    b = _solve_linear(design, ys)
+                    if b is None:
+                        return None
+                    c0, c1, c2 = b
+
+                    def _pred(
+                        r: dict[str, float],
+                        a0: float = c0,
+                        a1: float = c1,
+                        a2: float = c2,
+                        k: str = col,
+                    ) -> float:
+                        x_val = r[k]
+                        return a0 + a1 * x_val + a2 * (x_val ** 2)
+
+                    return (
+                        f"{target} = {_fmt_num(c0)} + {_fmt_num(c1)} * {col} + {_fmt_num(c2)} * {col}^2",
+                        _pred,
+                        {col: "2"},
+                        {"c0": _num(c0), "c1": _num(c1), "c2": _num(c2)},
+                    )
+
+                return _fit
+
+            evaluate_and_add(
+                "quadratic",
+                _make_quad(p_col),
+                complexity_k=3,
+                k_eff=3.0,
+                involved_predictors=[p_col],
+            )
+
     # 2. Power laws (positive domain on train — never peeks at holdout!)
     pos_y = all(y > 0.0 for y in y_tr)
     pos_preds = [p for p in free_predictors if all(r[p] > 0.0 for r in train)]
@@ -1620,15 +1797,29 @@ def discover_laws(
                     alphas = [b[idx + 1] for idx in range(len(cols))]
                     if any(abs(a) > 12.0 for a in alphas):
                         return None
-                    zs = [math.prod(r[p] ** a for p, a in zip(cols, alphas)) for r in ds]
-                    den = sum(z * z for z in zs)
-                    if den <= 1e-30:
-                        return None
-                    c0 = sum(z * y for z, y in zip(zs, ys)) / den
+                    if is_log_scale:
+                        exps_map = dict(zip(cols, alphas))
+                        c0 = _fit_log10_c0_from_exps(ds, ys, exps_map)
+                        if c0 is None:
+                            return None
+                        pred_fn = _make_log_scale_mono_pred(c0, exps_map)
+                    else:
+                        zs = [math.prod(r[p] ** a for p, a in zip(cols, alphas)) for r in ds]
+                        den = sum(z * z for z in zs)
+                        if den <= 1e-30:
+                            return None
+                        c0 = sum(z * y for z, y in zip(zs, ys)) / den
+
+                        def _pl_free_pred(
+                            r: dict[str, float], _c: float = c0, _cs: list[str] = cols, _al: list[float] = alphas
+                        ) -> float:
+                            return _c * math.prod(r[p] ** a for p, a in zip(_cs, _al))
+
+                        pred_fn = _pl_free_pred
                     exp_terms = " * ".join(f"{p}^{_fmt_num(a)}" for p, a in zip(cols, alphas))
                     return (
                         f"{target} = {_fmt_num(c0)} * {exp_terms}",
-                        (lambda r, c=c0, cs=cols, al=alphas: c * math.prod(r[p] ** a for p, a in zip(cs, al))),
+                        pred_fn,
                         {p: _fmt_num(a) for p, a in zip(cols, alphas)},
                         {"c0": _num(c0)},
                     )
@@ -1671,14 +1862,28 @@ def discover_laws(
                             exp_dict = {p: str(full_exps[p]) for p in predictors if full_exps[p] != 0 or p in cols}
 
                             def _fit(ds: list[dict[str, float]], ys: list[float]) -> Any:
-                                zs = [math.prod(r[p] ** float(q) for p, q in act.items()) for r in ds]
-                                den = sum(z * z for z in zs)
-                                if den <= 1e-30:
-                                    return None
-                                c0 = sum(z * y for z, y in zip(zs, ys)) / den
+                                if is_log_scale:
+                                    exps_map = {p: float(q) for p, q in act.items()}
+                                    c0 = _fit_log10_c0_from_exps(ds, ys, exps_map)
+                                    if c0 is None:
+                                        return None
+                                    pred_fn = _make_log_scale_mono_pred(c0, exps_map)
+                                else:
+                                    zs = [math.prod(r[p] ** float(q) for p, q in act.items()) for r in ds]
+                                    den = sum(z * z for z in zs)
+                                    if den <= 1e-30:
+                                        return None
+                                    c0 = sum(z * y for z, y in zip(zs, ys)) / den
+
+                                    def _pl_rat_pred(
+                                        r: dict[str, float], _c: float = c0, _a: dict[str, Fraction] = act
+                                    ) -> float:
+                                        return _c * math.prod(r[p] ** float(q) for p, q in _a.items())
+
+                                    pred_fn = _pl_rat_pred
                                 return (
                                     f"{target} = {_fmt_num(c0)} * {mono_s}",
-                                    (lambda r, c=c0, a=act: c * math.prod(r[p] ** float(q) for p, q in a.items())),
+                                    pred_fn,
                                     exp_dict,
                                     {"c0": _num(c0)},
                                 )
@@ -1848,11 +2053,20 @@ def discover_laws(
                     c1 = b[1]
                     if any(abs(c1 * r[col]) > 50.0 for r in ds):
                         return None
-                    zs = [math.exp(c1 * r[col]) for r in ds]
-                    de = sum(z * z for z in zs)
-                    if de <= 1e-30:
-                        return None
-                    c0 = sum(z * y for z, y in zip(zs, ys)) / de
+                    if is_log_scale:
+                        c0_log = sum(math.log(y) - c1 * r[col] for r, y in zip(ds, ys)) / len(ds)
+                        try:
+                            c0 = math.exp(c0_log)
+                        except OverflowError:
+                            return None
+                        if not (math.isfinite(c0) and c0 > 0.0):
+                            return None
+                    else:
+                        zs = [math.exp(c1 * r[col]) for r in ds]
+                        de = sum(z * z for z in zs)
+                        if de <= 1e-30:
+                            return None
+                        c0 = sum(z * y for z, y in zip(zs, ys)) / de
                     return (
                         f"{target} = {_fmt_num(c0)} * exp({_fmt_num(c1)} * {col})",
                         (lambda r, a=c0, m=c1, k=col: a * math.exp(m * r[k]) if abs(m * r[k]) < 300.0 else float("inf")),
@@ -1972,13 +2186,13 @@ def discover_laws(
             f"({windowed_drift['second_half_slope']:.4g}) of training data; asymptotic constant may not have converged."
         )
 
-    mean_abs_y = sum(abs(v) for v in y_all) / len(y_all)
+    mean_abs_score_y = sum(abs(v) for v in score_y_all) / len(score_y_all)
     # Warn if another evaluated candidate beats the CV-selected winner on holdout without leaking holdout into ranking.
     valid_others = [
         c for c in candidates
         if c["id"] != top["id"] and bool(c.get("holdout_valid", True))
     ]
-    if valid_others and float(top["holdout_rmse"]) > 1e-12 * max(mean_abs_y, 1e-30):
+    if valid_others and float(top["holdout_rmse"]) > 1e-12 * max(mean_abs_score_y, 1e-30):
         best_ho = min(valid_others, key=lambda c: float(c["holdout_rmse"]))
         if float(best_ho["holdout_rmse"]) < float(top["holdout_rmse"]) * 0.99:
             warnings_list.append(
@@ -1989,10 +2203,11 @@ def discover_laws(
 
     # D1: a holdout RMSE at machine precision relative to the target scale means the model
     # memorized the data (circular discovery), not a real generalization.
-    if float(top["holdout_rmse"]) / max(mean_abs_y, 1e-30) < 1e-10:
+    if float(top["holdout_rmse"]) / max(mean_abs_score_y, 1e-30) < 1e-10:
+        scale_lbl = "mean|log10(y)|" if is_log_scale else "mean|y|"
         warnings_list.append(
             f"Top candidate holdout RMSE ({top['holdout_rmse']:.3g}) is below 1e-10 of the target scale "
-            f"(mean|y|={mean_abs_y:.3g}); this is a machine-precision fit and likely circular discovery."
+            f"({scale_lbl}={mean_abs_score_y:.3g}); this is a machine-precision fit and likely circular discovery."
         )
     min_sort = min(r[sort_col] for r in cleaned)
     max_sort = max(r[sort_col] for r in cleaned)
@@ -2061,23 +2276,44 @@ def discover_laws(
     point_str = ", ".join(f"{p}={falsifier_point[p]:.4g}" for p in predictors)
     pred_note = ""
     predicted: float | None = None
-    falsifier_tol = float(top["holdout_rmse"]) * 3.0
+    tolerance_source = "explicit" if explicit_tol is not None else "auto"
+    if explicit_tol is not None:
+        falsifier_tol = explicit_tol
+    else:
+        falsifier_tol = max(float(top["holdout_rmse"]) * 3.0, 1e-6) if is_log_scale else float(top["holdout_rmse"]) * 3.0
     if callable(top_pred_fn):
         try:
             y_f = float(top_pred_fn(falsifier_point))
-            if math.isfinite(y_f):
+            if math.isfinite(y_f) and (not is_log_scale or y_f > 0.0):
                 pred_note = f"{target} ≈ {y_f:.6g} with "
                 predicted = y_f
-                # N3: RELATIVE tolerance floor scaled by the predicted magnitude, never an absolute
-                # 1e-4 (unit-dependent and physically meaningless).
-                falsifier_tol = max(float(top["holdout_rmse"]) * 3.0, 1e-6 * abs(y_f))
-                if abs(y_f) > 0.0 and falsifier_tol < 100.0 * math.ulp(abs(y_f)):
-                    warnings_list.append(
-                        f"Falsifier tolerance {falsifier_tol:.3g} is below ~100 ULP of the predicted value "
-                        f"({y_f:.6g}); the tolerance is at machine precision."
-                    )
+                if is_log_scale:
+                    log_y_f = math.log10(y_f)
+                    if abs(log_y_f) > 0.0 and falsifier_tol < 100.0 * math.ulp(abs(log_y_f)):
+                        warnings_list.append(
+                            f"Falsifier tolerance {falsifier_tol:.3g} is below ~100 ULP of log10({y_f:.6g}); "
+                            "the tolerance is at machine precision."
+                        )
+                else:
+                    if tolerance_source == "auto":
+                        # N3: RELATIVE tolerance floor scaled by the predicted magnitude, never an absolute
+                        # 1e-4 (unit-dependent and physically meaningless).
+                        falsifier_tol = max(float(top["holdout_rmse"]) * 3.0, 1e-6 * abs(y_f))
+                    if abs(y_f) > 0.0 and falsifier_tol < 100.0 * math.ulp(abs(y_f)):
+                        warnings_list.append(
+                            f"Falsifier tolerance {falsifier_tol:.3g} is below ~100 ULP of the predicted value "
+                            f"({y_f:.6g}); the tolerance is at machine precision."
+                        )
         except (TypeError, ValueError, ZeroDivisionError, OverflowError):
             pred_note = ""
+    if tolerance_source == "auto" and len(score_y_all) >= 2:
+        q1, _, q3 = statistics.quantiles(score_y_all, n=4)
+        iqr_y = q3 - q1
+        if math.isfinite(iqr_y) and iqr_y > 0.0 and falsifier_tol > iqr_y:
+            warnings_list.append(
+                f"Auto-computed falsifier tolerance ({falsifier_tol:.4g}) exceeds the target interquartile range "
+                f"({iqr_y:.4g}); pass --tolerance to seal a domain-meaningful threshold."
+            )
     f_sort_val = falsifier_point[sort_col]
     if min_sort <= f_sort_val <= max_sort:
         regime_note = f"(within observed {sort_col} range [{min_sort:.4g}, {max_sort:.4g}])"
@@ -2085,18 +2321,28 @@ def discover_laws(
         regime_note = f"(below observed {sort_col} min {min_sort:.4g})"
     else:
         regime_note = f"(beyond observed {sort_col} max {max_sort:.4g})"
+    tol_label = "max_log10_abs_error" if is_log_scale else "max_abs_error"
     falsifier = (
         f"At ({point_str}) {regime_note}, "
         f"candidate {top['id']} ('{top['expr']}') must predict {pred_note}"
-        f"max_abs_error <= {falsifier_tol:.4g}."
+        f"{tol_label} <= {falsifier_tol:.4g}."
     )
+    falsifier_struct: dict[str, Any] = {
+        "at": dict(falsifier_point),
+        "predicted": None if predicted is None else _num(predicted),
+        "tolerance": _num(falsifier_tol),
+        "tolerance_source": tolerance_source,
+        "relative": False,
+    }
+    if is_log_scale:
+        falsifier_struct["scale"] = "log10"
     clean_source_ids = [str(s).strip() for s in (source_ids or []) if str(s).strip()]
     return {
         "target": target,
         "predictors": list(predictors),
         "units": dict(units) if units is not None else None,
         "source_ids": clean_source_ids,
-        "likelihood_scale": "additive_gaussian_y",
+        "likelihood_scale": "multiplicative_log10_y" if is_log_scale else "additive_gaussian_y",
         "n_candidates_evaluated": n_candidates_evaluated,
         "sort_by": sort_col,
         "holdout_mode": holdout_mode,
@@ -2117,12 +2363,7 @@ def discover_laws(
         "pareto_frontier": _pareto_frontier_internal(candidates),
         "falsifier_point": falsifier_point,
         "falsifier_prediction": falsifier,
-        "falsifier_struct": {
-            "at": dict(falsifier_point),
-            "predicted": None if predicted is None else _num(predicted),
-            "tolerance": _num(falsifier_tol),
-            "relative": False,
-        },
+        "falsifier_struct": falsifier_struct,
     }
 
 
@@ -2259,10 +2500,29 @@ def _cmd_evaluate(args: argparse.Namespace) -> int:
         print("Error: --observed must be finite and --se a positive number.", file=sys.stderr)
         return 1
     predicted, tolerance = float(struct["predicted"]), float(struct["tolerance"])
-    error = abs(args.observed - predicted)
-    if struct.get("relative"):
-        error /= max(abs(predicted), 1e-30)
+    if not math.isfinite(predicted) or not math.isfinite(tolerance):
+        print("Error: sealed predicted and tolerance must be finite.", file=sys.stderr)
+        return 1
+    scale_mode = struct.get("scale")
+    if scale_mode == "log10":
+        if args.observed <= 0.0 or predicted <= 0.0:
+            print(
+                "Error: log10 falsifier requires --observed > 0 and sealed predicted > 0.",
+                file=sys.stderr,
+            )
+            return 1
+        error = abs(math.log10(args.observed) - math.log10(predicted))
+        kind = "log10 abs error"
+    else:
+        error = abs(args.observed - predicted)
+        if struct.get("relative"):
+            error /= max(abs(predicted), 1e-30)
+            kind = "relative error"
+        else:
+            kind = "absolute error"
     passes = error <= tolerance
+    null_not_beaten = payload.get("beats_null") is False
+    verdict = "inconclusive_null_not_beaten" if null_not_beaten else ("passes" if passes else "fails")
     record: dict[str, Any] = {
         "evaluated_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "sealed_file": path.name,
@@ -2273,17 +2533,25 @@ def _cmd_evaluate(args: argparse.Namespace) -> int:
         "tolerance": tolerance,
         "relative": bool(struct.get("relative")),
         "error": _num(error),
-        "verdict": "passes" if passes else "fails",
+        "verdict": verdict,
     }
+    if scale_mode == "log10":
+        record["scale"] = "log10"
     if args.se is not None:
         record["se"] = args.se
         record["deviation_in_se"] = _num(abs(args.observed - predicted) / args.se)
     log = path.parent / "falsifier_evaluations.jsonl"
     with log.open("a", encoding="utf-8") as fh:
         fh.write(json.dumps(record, allow_nan=False, ensure_ascii=False) + "\n")
-    kind = "relative error" if record["relative"] else "absolute error"
     extra = f", {record['deviation_in_se']:.3g} SE from the prediction" if args.se is not None else ""
-    print(f"{record['verdict']}: {kind} {error:.6g} vs tolerance {tolerance:.6g} (predicted {predicted:.6g}, "
+    if null_not_beaten:
+        print(
+            f"{verdict}: underlying conjecture did not beat the null model (beats_null=false); "
+            f"{kind} {error:.6g} vs tolerance {tolerance:.6g} (predicted {predicted:.6g}, "
+            f"observed {args.observed:.6g}{extra}); recorded in {log.name}"
+        )
+        return 3
+    print(f"{verdict}: {kind} {error:.6g} vs tolerance {tolerance:.6g} (predicted {predicted:.6g}, "
           f"observed {args.observed:.6g}{extra}); recorded in {log.name}")
     return 0 if passes else 3
 
@@ -2352,6 +2620,8 @@ def _cmd_discover(args: argparse.Namespace) -> int:
             seed=args.seed,
             source_ids=source_ids,
             falsifier_at=falsifier_at,
+            scale=getattr(args, "scale", "linear"),
+            falsifier_tolerance=getattr(args, "tolerance", None),
         )
         # DIS-11: store data_file as a report-relative path (relative to cwd, the report_dir used
         # by seal_conjectures) instead of an absolute path, to avoid leaking local paths and to keep
@@ -2422,6 +2692,18 @@ def main(argv: list[str] | None = None) -> int:
     p_disc.add_argument("--sort-by", default=None, help="Column used to order tail holdout split.")
     p_disc.add_argument("--holdout-mode", choices=("tail", "random"), default="tail", help="Holdout split strategy.")
     p_disc.add_argument("--holdout-fraction", type=float, default=0.25, help="Fraction of rows held out (0.1..0.5).")
+    p_disc.add_argument(
+        "--scale",
+        choices=("linear", "log"),
+        default="linear",
+        help="Target likelihood/residual scale ('linear' for additive Gaussian y; 'log' for multiplicative log10(y)).",
+    )
+    p_disc.add_argument(
+        "--tolerance",
+        type=float,
+        default=None,
+        help="Optional finite positive falsifier tolerance overriding the auto 3*holdout_rmse threshold.",
+    )
     p_disc.add_argument("--max-denom", type=int, default=8, help="Maximum denominator when snapping rational exponents.")
     p_disc.add_argument("--no-snap", action="store_true", help="Disable rational exponent snapping.")
     p_disc.add_argument("--seed", type=int, default=0, help="Deterministic PRNG seed.")

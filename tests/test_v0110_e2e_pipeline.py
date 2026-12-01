@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+from datetime import datetime, timezone
 import json
 import math
 import os
@@ -45,6 +46,9 @@ class TestV0110E2EPipeline(unittest.TestCase):
                     w.writerow([f"{length:.4f}", f"{g:.2f}", f"{mass:.2f}", f"{period:.6f}"])
 
             # Register the pendulum dataset as a local Tier 3 data row in sources.csv so P1-ORPHAN is clean
+            now_utc = datetime.now(timezone.utc)
+            today_ymd = now_utc.strftime("%Y-%m-%d")
+            today_ym = now_utc.strftime("%Y-%m")
             p_sha = validate_report._file_sha256(csv_path)
             src_path = app / "sources.csv"
             with src_path.open(encoding="utf-8", newline="") as fh:
@@ -57,8 +61,8 @@ class TestV0110E2EPipeline(unittest.TestCase):
                 "source_title": "Synthetic pendulum calibration table (local file)",
                 "url": "appendix/data/pendulum.csv",
                 "tier": "Tier 3",
-                "accessed_date": "2026-11-20",
-                "data_as_of": "2026-11-20",
+                "accessed_date": today_ymd,
+                "data_as_of": today_ymd,
                 "kind": "data",
                 "sha256": p_sha,
             })
@@ -141,6 +145,7 @@ class TestV0110E2EPipeline(unittest.TestCase):
             # 6. Cite L_PEND and FM_PEND in report.md (scoped to formal model so P-10 bridge stays clean)
             md_path = ws / "report.md"
             md = md_path.read_text(encoding="utf-8")
+            md = md.replace("**As-Of Date:** 2026-11-20", f"**As-Of Date:** {today_ymd}", 1)
             md = md.replace(
                 "## 5.",
                 "The synthetic pendulum table [@L_PEND] yielded conjecture `C_LAW_1` in `appendix/conjectures.json`, "
@@ -150,7 +155,7 @@ class TestV0110E2EPipeline(unittest.TestCase):
             md = md.replace(
                 "## 7.",
                 "| Under the formal model, pendulum scaling satisfies the kernel-verified identity | Formal Sciences | "
-                "Lean 4 proof [@FM_PEND] and calibration table [@L_PEND], Tier 1, 2026-11 | `[Strong]` | "
+                f"Lean 4 proof [@FM_PEND] and calibration table [@L_PEND], Tier 1, {today_ym} | `[Strong]` | "
                 "Violation of ideal small-angle axiom |\n\n## 7.",
                 1,
             )

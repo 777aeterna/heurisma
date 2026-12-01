@@ -17,7 +17,7 @@ import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Mapping
-from urllib.parse import unquote, urlparse
+from urllib.parse import unquote, urlparse, urlsplit
 
 _SCRIPTS_DIR = str(Path(__file__).resolve().parent.parent)
 if _SCRIPTS_DIR not in sys.path:
@@ -76,6 +76,47 @@ def normalize_doi(text: Any) -> str | None:
     return doi.lower() if _DOI_RE.fullmatch(doi) else None
 
 
+_PMC_HOSTS = frozenset({
+    "pmc.ncbi.nlm.nih.gov",
+    "www.ncbi.nlm.nih.gov",
+    "ncbi.nlm.nih.gov",
+    "europepmc.org",
+    "www.europepmc.org",
+})
+_BARE_PMCID_RE = re.compile(r"^PMC(\d{1,12})$", re.IGNORECASE | re.ASCII)
+_NCBI_PMC_PATH_RE = re.compile(r"^/pmc/articles/(?:PMC)?(\d{1,12})(?:/|$)", re.IGNORECASE | re.ASCII)
+_PMC_SUBDOMAIN_PATH_RE = re.compile(r"^/(?:pmc/)?articles/(?:PMC)?(\d{1,12})(?:/|$)", re.IGNORECASE | re.ASCII)
+_EPMC_PATH_RE = re.compile(r"^/(?:(?:pmc/)?articles/PMC|article/PMC/)(\d{1,12})(?:/|$)", re.IGNORECASE | re.ASCII)
+
+
+def normalize_pmcid(raw: Any) -> str:
+    """Canonical ``PMC<digits>`` from a bare PMCID or a trusted NCBI/Europe PMC article URL, else ``""``."""
+    if not isinstance(raw, str):
+        return ""
+    s = raw.strip()
+    if not s:
+        return ""
+    if m := _BARE_PMCID_RE.fullmatch(s):
+        return f"PMC{m.group(1)}"
+    try:
+        parsed = urlparse(s)
+    except ValueError:
+        return ""
+    if parsed.scheme.lower() not in ("http", "https"):
+        return ""
+    host = (parsed.hostname or "").lower()
+    if host not in _PMC_HOSTS:
+        return ""
+    path = parsed.path or ""
+    if host == "pmc.ncbi.nlm.nih.gov":
+        m = _PMC_SUBDOMAIN_PATH_RE.match(path)
+    elif host in ("ncbi.nlm.nih.gov", "www.ncbi.nlm.nih.gov"):
+        m = _NCBI_PMC_PATH_RE.match(path)
+    else:
+        m = _EPMC_PATH_RE.match(path)
+    return f"PMC{m.group(1)}" if m else ""
+
+
 def record_key(text: Any) -> str | None:
     """The registry key of a work: its DOI, or ``arxiv:<id>`` / ``openalex:<id>`` for works that have none."""
     doi = normalize_doi(text)
@@ -95,10 +136,37 @@ def record_key(text: Any) -> str | None:
 
 # Publisher view and file suffixes that follow a DOI inside a URL and are not part of it.
 _DOI_URL_SUFFIX = re.compile(r"(?:(?:/(?:full(?:text)?|pdf|epdf|abstract))|\.(?:pdf|html?|xml|epub|full))+$", re.IGNORECASE)
-_ARXIV_URL = re.compile(r"arxiv\.org/(?:abs|pdf|html)/(.+?)(?:v\d+)?(?:\.pdf)?$", re.IGNORECASE)
+# new style (2401.08922) and old style (cond-mat/0407717, math.GT/0309136) identifiers; nothing else reaches a URL
+ARXIV_ID_RE = re.compile(r"^(?:\d{4}\.\d{4,5}|[a-z-]+(?:\.[A-Z]{2})?/\d{7})(?:v\d+)?$", re.IGNORECASE | re.ASCII)
+_ARXIV_HOSTS = frozenset({"arxiv.org", "www.arxiv.org", "export.arxiv.org"})
+_ARXIV_PATH = re.compile(r"^/(?:abs|pdf|html)/(.+?)(?:v\d+)?(?:\.pdf)?$", re.IGNORECASE)
+_HAS_SCHEME = re.compile(r"^(?:[a-z][a-z0-9+.-]*:)?//", re.IGNORECASE)
 _ARXIV_DOI = re.compile(r"^(?:10\.48550/arxiv\.|arxiv:)(.+?)(?:v\d+)?$", re.IGNORECASE)
 _OPENALEX_URL = re.compile(r"openalex\.org/(W\d+)", re.IGNORECASE)
 _EPMC_URL = re.compile(r"europepmc\.org/article/([A-Za-z]+)/([^\s?#/]+)", re.IGNORECASE)
+
+
+def _split_url(url: str) -> tuple[str, str]:
+    """``(hostname, path)`` of a URL, also when it is written without a scheme; two empty strings when it cannot be parsed."""
+    text = url.strip()
+    try:
+        parts = urlsplit(text if _HAS_SCHEME.match(text) else f"//{text}")
+        return parts.hostname or "", parts.path
+    except ValueError:
+        return "", ""
+
+
+def is_arxiv_host(url: str) -> bool:
+    """True when the host of ``url`` is arXiv itself; ``arxiv.org`` elsewhere in the URL does not count."""
+    return _split_url(url)[0] in _ARXIV_HOSTS
+
+
+def _arxiv_url_id(url: str) -> str | None:
+    """The identifier part (not yet validated) of an arXiv ``abs``/``pdf``/``html`` URL, without version or ``.pdf``."""
+    if not is_arxiv_host(url):
+        return None
+    m = _ARXIV_PATH.match(_split_url(url)[1])
+    return m.group(1).lower() if m else None
 
 
 def arxiv_id_from_doi(text: Any) -> str | None:
@@ -108,12 +176,12 @@ def arxiv_id_from_doi(text: Any) -> str | None:
         return None
     key = record_key(text) or key_from_url(text) or text.strip()
     m = _ARXIV_DOI.match(key)
-    if m:
+    if m and ARXIV_ID_RE.fullmatch(m.group(1)):
         return m.group(1).lower()
     bare = re.split(r"[?#]", text.strip(), maxsplit=1)[0].rstrip("/")
-    m_url = _ARXIV_URL.search(bare)
-    if m_url:
-        return m_url.group(1).lower()
+    ident = _arxiv_url_id(bare)
+    if ident and ARXIV_ID_RE.fullmatch(ident):
+        return ident
     return None
 
 
@@ -136,8 +204,8 @@ def key_from_url(url: Any) -> str | None:
     if not text:
         return None
     bare = re.split(r"[?#]", text, maxsplit=1)[0].rstrip("/")
-    if m := _ARXIV_URL.search(bare):
-        return f"arxiv:{m.group(1).lower()}"
+    if ident := _arxiv_url_id(bare):
+        return f"arxiv:{ident}"  # a malformed id keeps its key, so `verify` still reports the reference as unresolved
     if m := _OPENALEX_URL.search(text):
         return f"openalex:{m.group(1).lower()}"
     if m := _EPMC_URL.search(text):
@@ -211,8 +279,6 @@ HEURISMA_ENV_KEYS = (
     "HEURISMA_ARXIV_URL",
     "HEURISMA_UNPAYWALL_URL",
 )
-_QUERY_SECRET = fetch_lib.QUERY_SECRET
-_URL_USERINFO = re.compile(r"(https?://)[^/@\s]+@")
 
 
 def heurisma_env() -> dict[str, str]:
@@ -228,8 +294,7 @@ def heurisma_env() -> dict[str, str]:
 def redact(text: str, env: Mapping[str, str] | None = None) -> str:
     """Remove credentials from a string that is about to be logged: query parameters, URL userinfo and the env values themselves."""
     env = heurisma_env() if env is None else env
-    out = _QUERY_SECRET.sub(lambda m: f"{m.group(1)}=REDACTED", text)
-    out = _URL_USERINFO.sub(r"\1", out)
+    out = fetch_lib.scrub_text(text)  # credential-like query values, and userinfo of any scheme up to its last "@"
     for name in _SECRET_ENV:
         value = (env.get(name) or "").strip()
         if len(value) >= 4:
@@ -454,11 +519,11 @@ class Context:
         digest = hashlib.sha256(payload).hexdigest()
         filename = f"papers/raw/{name}-{digest[:12]}.{ext}"
         dest = self.appendix / "data" / filename
+        local_data.refuse_symlink(self.appendix / "download_log.csv")
+        local_data.refuse_symlink(dest)
         if not dest.is_file():
             dest.parent.mkdir(parents=True, exist_ok=True)
-            tmp = dest.with_name(dest.name + ".part")
-            tmp.write_bytes(payload)
-            tmp.replace(dest)
+            fetch_lib.write_atomic(dest, payload)
             fetch_lib._log_download(
                 self.appendix / "download_log.csv",
                 {"file": filename, "url": source_url, "retrieved_utc": local_data.utc_now(), "bytes": len(payload), "sha256": digest},

@@ -215,6 +215,7 @@ def _audit_formal_project_row(
     ch_clean = formal_math.strip_lean_comments_and_strings(ch_src)
     sol_clean = formal_math.strip_lean_comments_and_strings(sol_src)
 
+    vdata: Any = None
     if not verify_path.is_file():
         errors.append(
             f"appendix/formal/{slug}/verify.json: missing verification certificate for proof '{pid}'."
@@ -325,10 +326,24 @@ def _audit_formal_project_row(
             f"appendix/formal/{slug}/Challenge.lean: contains vacuous or trivial theorem statement "
             f"({', '.join(hazards['vacuous_or_trivial'])}); cannot sustain a verified formal claim."
         )
-    if hazards.get("trivial_proof_warnings"):
+    trivial_warnings: list[str] = []
+    for raw_warn in hazards.get("trivial_proof_warnings") or []:
+        if isinstance(raw_warn, str) and raw_warn.strip() and raw_warn not in trivial_warnings:
+            trivial_warnings.append(raw_warn)
+    if isinstance(vdata, dict):
+        v_hazards = vdata.get("hazards")
+        if isinstance(v_hazards, dict):
+            v_trivial = v_hazards.get("trivial_proof_warnings")
+            if isinstance(v_trivial, list):
+                for raw_warn in v_trivial:
+                    if isinstance(raw_warn, str):
+                        msg = raw_warn.strip()
+                        if msg and msg not in trivial_warnings:
+                            trivial_warnings.append(msg)
+    if trivial_warnings:
         warnings.append(
             f"appendix/formal/{slug}/Solution.lean: proof exhibits triviality signal(s) "
-            f"({', '.join(hazards['trivial_proof_warnings'])}); verify that Challenge.lean formalizes a non-trivial "
+            f"({', '.join(trivial_warnings)}); verify that Challenge.lean formalizes a non-trivial "
             f"domain theorem rather than a trivial algebraic substitution."
         )
 

@@ -65,6 +65,23 @@ def _lang_dict(lang: str) -> dict[str, str]:
     return CHART_I18N.get((lang or "en").lower()[:2], CHART_I18N["en"])
 
 
+_PRETTIFY_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\blog10\b"), "log₁₀"),
+    (re.compile(r"\blog2\b"), "log₂"),
+    (re.compile(r"\bSpearman rho\b"), "Spearman ρ"),
+)
+
+
+def _prettify_chart_text(text: str) -> str:
+    """Format standalone math/stat tokens (log10, log2, Spearman rho) with clean Unicode typography."""
+    if not text:
+        return ""
+    out = text
+    for pat, repl in _PRETTIFY_PATTERNS:
+        out = pat.sub(repl, out)
+    return out
+
+
 def _nice_num(val: float, round_val: bool) -> float:
     if val <= 0:
         return 1.0
@@ -265,7 +282,7 @@ def _render_axes_and_grid(
     if y_label:
         els.append(
             f'<text x="{pad_l}" y="{pad_t - 10}" text-anchor="start" font-size="11" '
-            f'font-weight="600" fill="#334155">{html.escape(y_label)}</text>'
+            f'font-weight="600" fill="#334155">{html.escape(_prettify_chart_text(y_label))}</text>'
         )
     return els, y_px
 
@@ -382,8 +399,8 @@ def _render_line_or_scatter(chart: dict[str, Any], is_scatter: bool = False, lan
     y_cfg = chart.get("y") or {}
     is_date = str(x_cfg.get("type", "")).lower() == "date"
     is_log = str(y_cfg.get("scale", "linear")).lower() == "log"
-    x_label = str(x_cfg.get("label", chart.get("x_label", ""))).strip()
-    y_label = str(y_cfg.get("label", chart.get("y_label", ""))).strip()
+    x_label = _prettify_chart_text(str(x_cfg.get("label", chart.get("x_label", ""))).strip())
+    y_label = _prettify_chart_text(str(y_cfg.get("label", chart.get("y_label", ""))).strip())
     x_fmt = str(x_cfg.get("format", ""))
     y_fmt = str(y_cfg.get("format", ""))
 
@@ -410,7 +427,7 @@ def _render_line_or_scatter(chart: dict[str, Any], is_scatter: bool = False, lan
         pts = _clip_points(_extract_xy_points(s.get("points") or [], is_date), lim_lo, lim_hi)
         if pts:
             hide_markers = bool(s.get("hide_markers", False))
-            parsed_series.append((str(s.get("name", "Series")), pts, hide_markers))
+            parsed_series.append((_prettify_chart_text(str(s.get("name", "Series"))), pts, hide_markers))
             all_x.extend(p[0] for p in pts)
             all_y.extend(p[1] for p in pts)
 
@@ -422,7 +439,7 @@ def _render_line_or_scatter(chart: dict[str, Any], is_scatter: bool = False, lan
         hi_pts = _clip_points(_extract_xy_points(b.get("upper") or [], is_date), lim_lo, lim_hi, interpolate=True)
         if lo_pts and hi_pts:
             opacity = float(b.get("opacity", 0.16 if b_idx == 0 else 0.30))
-            parsed_bands.append((str(b.get("name", "Band")), lo_pts, hi_pts, opacity))
+            parsed_bands.append((_prettify_chart_text(str(b.get("name", "Band"))), lo_pts, hi_pts, opacity))
             all_x.extend(p[0] for p in lo_pts + hi_pts)
             all_y.extend(p[1] for p in lo_pts + hi_pts)
 
@@ -638,7 +655,7 @@ def _render_line_or_scatter(chart: dict[str, Any], is_scatter: bool = False, lan
     for rl in ref_lines:
         if "value" in rl:
             ry = y_px(float(rl["value"]))
-            raw_name = str(rl.get("name", ""))
+            raw_name = _prettify_chart_text(str(rl.get("name", "")))
             rname = html.escape(raw_name)
             label_svg = ""
             if raw_name:
@@ -660,7 +677,7 @@ def _render_line_or_scatter(chart: dict[str, Any], is_scatter: bool = False, lan
     if isinstance(highlight, dict) and "x" in highlight and "y" in highlight:
         hx = x_px(_parse_x(highlight["x"], is_date))
         hy = y_px(float(highlight["y"]))
-        hlbl = str(highlight.get("label", "")).strip()
+        hlbl = _prettify_chart_text(str(highlight.get("label", "")).strip())
         els.append(
             f'<circle cx="{hx:.1f}" cy="{hy:.1f}" r="5.5" fill="#D55E00" stroke="#ffffff" stroke-width="1.5"/>'
         )
@@ -780,8 +797,8 @@ def chart_warnings(chart: dict[str, Any], lang: str = "en") -> list[str]:
     """Design warnings for a chart dict (the validator surfaces them): near-identical bars (G2), a fan chart
     whose "last data" marker has no date to sit on (C6), or a fan chart whose quantiles diverge at observed_until."""
     ctype = str(chart.get("type", "")).lower()
+    warns: list[str] = []
     if ctype == "fan":
-        warns: list[str] = []
         x_cfg = chart.get("x") or {}
         opt = x_cfg.get("last_label")
         has_date = isinstance(opt, str) and bool(_ISO_DATE_RE.match(opt.strip()))
@@ -832,24 +849,30 @@ def chart_warnings(chart: dict[str, Any], lang: str = "en") -> list[str]:
         return warns
     if ctype != "bar":
         return []
-    if chart.get("diff") or (chart.get("y") or {}).get("baseline") is not None:
-        return []
     parsed = _parse_bar_data(chart)
-    if parsed is None:
-        return []
-    group_labels, series_list, flat = parsed
-    if flat:
-        clusters = [series_list[0][1]]
-    else:
-        clusters = [
-            [vals[g] for _, vals in series_list if g < len(vals)] for g in range(len(group_labels))
-        ]
-    if any(_spread_is_negligible(c) for c in clusters):
-        return [
-            f"Chart '{chart.get('id', '?')}': near-identical bars (spread < 1% of the largest value) show no visible "
-            f"difference; set y.baseline (a truncated-axis notice is drawn) or diff: true."
-        ]
-    return []
+    if parsed is not None and not (chart.get("diff") or (chart.get("y") or {}).get("baseline") is not None):
+        group_labels, series_list, flat = parsed
+        if flat:
+            clusters = [series_list[0][1]]
+        else:
+            clusters = [
+                [vals[g] for _, vals in series_list if g < len(vals)] for g in range(len(group_labels))
+            ]
+        if any(_spread_is_negligible(c) for c in clusters):
+            warns.append(
+                f"Chart '{chart.get('id', '?')}': near-identical bars (spread < 1% of the largest value) show no visible "
+                f"difference; set y.baseline (a truncated-axis notice is drawn) or diff: true."
+            )
+    svg = render_chart_svg(chart, lang=lang)
+    m_vb = re.search(r'viewBox="0 0 \d+ (\d+)"', svg)
+    if m_vb:
+        height = int(m_vb.group(1))
+        if height > 650:
+            warns.append(
+                f"Chart '{chart.get('id', '?')}': rendered height {height}px exceeds 650px; "
+                f"consider splitting or reducing groups."
+            )
+    return warns
 
 
 def _bar_legend_layout(
@@ -857,7 +880,10 @@ def _bar_legend_layout(
 ) -> list[list[tuple[float, tuple[str, str, str, str, float]]]]:
     if len(series_list) <= 1:
         return []
-    items = [("bar", s_name, OKABE_ITO[idx % len(OKABE_ITO)], "", 1.0) for idx, (s_name, _) in enumerate(series_list)]
+    items = [
+        ("bar", _prettify_chart_text(s_name), OKABE_ITO[idx % len(OKABE_ITO)], "", 1.0)
+        for idx, (s_name, _) in enumerate(series_list)
+    ]
     return _layout_legend_rows(items, pad_l, width - pad_r)
 
 
@@ -919,8 +945,13 @@ def _render_bar_horizontal(
     pad_t += 16 * max(0, len(legend_rows) - 1)
     plot_w = width - pad_l - pad_r
     n_series = len(series_list)
-    bar_h, gap = 14.0, 3.0
-    slot_h = max(26.0, max(len(w) for w in wrapped) * 13.0 + 6.0, n_series * (bar_h + gap) + 10.0)
+    compact = len(group_labels) > 8 and n_series >= 2
+    if compact:
+        bar_h, gap, slot_pad, val_font = 8.5, 1.5, 5.0, 9
+        slot_h = max(22.0, max(len(w) for w in wrapped) * 12.0 + 4.0, n_series * (bar_h + gap) + slot_pad)
+    else:
+        bar_h, gap, val_font = 14.0, 3.0, 10
+        slot_h = max(26.0, max(len(w) for w in wrapped) * 13.0 + 6.0, n_series * (bar_h + gap) + 10.0)
     height = int(pad_t + slot_h * len(group_labels) + pad_b + (_WARN_ROW if truncated else 0))
 
     all_vals = [v for _, vals in series_list for v in vals]
@@ -946,18 +977,19 @@ def _render_bar_horizontal(
     if y_label:
         els.append(
             f'<text x="{pad_l}" y="{pad_t - 10}" text-anchor="start" font-size="11" font-weight="600" '
-            f'fill="#334155">{html.escape(y_label)}</text>'
+            f'fill="#334155">{html.escape(_prettify_chart_text(y_label))}</text>'
         )
     if truncated:
         els.append(_axis_warning(width, pad_r, height - 5, i18n["axis_truncated"]))
 
+    val_y_offset = 1.5 if compact else 3.0
     for g_idx, lines in enumerate(wrapped):
         cy = pad_t + (g_idx + 0.5) * slot_h
         first_y = cy - (len(lines) - 1) * 6.5 + 4.0
         for li, ln in enumerate(lines):
             els.append(
                 f'<text class="cat-label" data-group="{g_idx}" x="{pad_l - 8}" y="{first_y + li * 13.0:.1f}" '
-                f'text-anchor="end" font-size="11" fill="#334155">{html.escape(ln)}</text>'
+                f'text-anchor="end" font-size="11" fill="#334155">{html.escape(_prettify_chart_text(ln))}</text>'
             )
         total_h = n_series * bar_h + (n_series - 1) * gap
         for s_idx, (_, vals) in enumerate(series_list):
@@ -974,7 +1006,7 @@ def _render_bar_horizontal(
             els.append(
                 f'<rect class="bar" data-value="{v}" x="{bx:.1f}" y="{by:.1f}" width="{max(1.5, bw):.1f}" '
                 f'height="{bar_h:.1f}" rx="2" fill="{color}"/>'
-                f'<text x="{text_x:.1f}" y="{by + bar_h - 3:.1f}" text-anchor="{anchor}" font-size="10" fill="#1e293b">'
+                f'<text x="{text_x:.1f}" y="{by + bar_h - val_y_offset:.1f}" text-anchor="{anchor}" font-size="{val_font}" fill="#1e293b">'
                 f'{html.escape(_format_num(v, y_fmt, lang))}</text>'
             )
     if legend_rows:
@@ -1073,7 +1105,7 @@ def _render_bar(chart: dict[str, Any], lang: str = "en") -> str:
             els.append(
                 f'<text class="cat-label" data-group="{g_idx}" x="{g_center:.1f}" '
                 f'y="{height - pad_b + 18 + 13 * li}" text-anchor="middle" font-size="11" fill="#334155">'
-                f'{html.escape(ln)}</text>'
+                f'{html.escape(_prettify_chart_text(ln))}</text>'
             )
 
     if legend_rows:
@@ -1084,7 +1116,7 @@ def _render_bar(chart: dict[str, Any], lang: str = "en") -> str:
 
 def _empty_svg(chart: dict[str, Any], lang: str = "en") -> str:
     i18n = _lang_dict(lang)
-    title = html.escape(str(chart.get("title", "Figure")))
+    title = html.escape(_prettify_chart_text(str(chart.get("title", "Figure"))))
     return (
         f'<svg viewBox="0 0 680 120" width="100%" role="img">'
         f"<title>{title}</title><desc>{html.escape(i18n['no_data_desc'])}</desc>"
@@ -1094,8 +1126,8 @@ def _empty_svg(chart: dict[str, Any], lang: str = "en") -> str:
 
 
 def _wrap_svg(chart: dict[str, Any], width: int, height: int, elements: list[str]) -> str:
-    title = html.escape(str(chart.get("title", "Figure")))
-    desc = html.escape(str(chart.get("caption") or chart.get("title") or "Scientific figure"))
+    title = html.escape(_prettify_chart_text(str(chart.get("title", "Figure"))))
+    desc = html.escape(_prettify_chart_text(str(chart.get("caption") or chart.get("title") or "Scientific figure")))
     return (
         f'<svg viewBox="0 0 {width} {height}" width="100%" role="img" '
         f'style="font-family: inherit; display: block;">'
