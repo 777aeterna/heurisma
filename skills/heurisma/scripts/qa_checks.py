@@ -23,7 +23,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import formal_math  # noqa: E402
 import validate_report as vr  # noqa: E402
-from checks.common import HOME_PATH_RE, redact_home  # noqa: E402
+from checks.common import HOME_PATH_RE, _find_charts_json, is_confined, redact_home, walk_confined  # noqa: E402
 from contracts import __version__  # noqa: E402
 
 QA_OWN_GATE = "appendix/gates/qa.md"
@@ -41,11 +41,14 @@ def _canonical_number(token: str) -> set[str]:
     return {s.rstrip(".") for s in out}
 
 
-def _output_numbers(appendix: Path) -> set[str]:
+def _output_numbers(appendix: Path, report_dir: Path | None = None) -> set[str]:
+    root = report_dir if report_dir is not None else appendix
     found: set[str] = set()
+    if not is_confined(appendix, root):
+        return found
     for name in ("output.txt", "numbers.json"):
         path = appendix / name
-        if path.is_file():
+        if is_confined(path, root) and path.is_file():
             text = path.read_text(encoding="utf-8", errors="replace").replace("−", "-")
             for token in _NUMBER_RE.findall(text):
                 found |= _canonical_number(token)
@@ -97,12 +100,13 @@ def _verdict(passed: bool) -> str:
 def run_checks(report: Path, level: int, *, reproduce: bool = True, reproduce_lean: bool = True) -> list[dict[str, Any]]:
     report_dir = report.parent
     appendix = report_dir / "appendix"
+    appendix_confined = is_confined(appendix, report_dir)
     markdown = report.read_text(encoding="utf-8")
     _progress("checks 1-3: validator, HTML freshness, verdict numbers")
     html = report_dir / "report.html"
     errors, warnings = vr.validate_report_full(markdown, level=level, report_dir=report_dir)
     freshness: list[str] = []
-    if html.is_file():
+    if is_confined(report, report_dir) and is_confined(html, report_dir) and html.is_file():
         h_err, h_warn = vr.validate_html_full(html)
         errors += h_err
         warnings += h_warn
@@ -112,6 +116,10 @@ def run_checks(report: Path, level: int, *, reproduce: bool = True, reproduce_le
     checks: list[dict[str, Any]] = []
 
     other = [m for m in problems if QA_OWN_GATE not in m]
+    if not appendix_confined and (appendix.is_symlink() or appendix.exists()) and not any(
+        vr.classify_message(m)[0] == "P0-SYMLINK" for m in other
+    ):
+        other.append("appendix is a symlink or resolves outside the report directory and is ignored")
     private = [m for m in other if HOME_PATH_RE.search(m)]
     shown = [m for m in other if m not in private]
     evidence = shown + ([f"home-directory paths: {len(private)}"] if private else [])
@@ -119,11 +127,11 @@ def run_checks(report: Path, level: int, *, reproduce: bool = True, reproduce_le
     checks.append(_check(1, _verdict(not other), evidence + notices or ["validator: no errors or warnings"]))
 
     stale = [m for m in freshness if re.search(r"stale|no source hash", m, re.IGNORECASE)]
-    if not html.is_file():
+    if not is_confined(html, report_dir) or not html.is_file():
         stale = ["report.html is missing; render it before QA."]
     checks.append(_check(2, _verdict(not stale), stale or ["report.html matches its sources"]))
 
-    known = _output_numbers(appendix)
+    known = _output_numbers(appendix, report_dir)
     match = _VERDICT_RE.search(markdown)
     if not match:
         checks.append(_check(3, "FAIL", ["no Calibrated Verdict line found"]))
@@ -140,23 +148,27 @@ def run_checks(report: Path, level: int, *, reproduce: bool = True, reproduce_le
     else:
         _progress("check 4: re-running the analysis in a temporary copy (this can take minutes)")
         out = io.StringIO()
+        lean_skipped = False
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
             found = list(vr.reproduce(report_dir, None))
             notes: list[str] = []
-            if reproduce_lean and (appendix / "formal_proofs.csv").is_file():
+            formal_csv = appendix / "formal_proofs.csv"
+            if reproduce_lean and appendix_confined and is_confined(formal_csv, report_dir) and formal_csv.is_file():
                 if formal_math.find_lake(formal_math.formal_env())[0] is not None:
                     _progress("check 4: replaying the registered Lean proofs with lake build")
                     lean_errors, lean_warnings = vr.reproduce_lean(report_dir)
                     found += lean_errors + lean_warnings
                     notes.append("Lean replay ran")
                 else:
+                    lean_skipped = True
                     notes.append("Lean replay not run: lake is not installed")
-        checks.append(_check(4, _verdict(not found), found + notes or ["reproduced identically"]))
+        status = "FAIL" if found else ("REVIEW" if lean_skipped else "PASS")
+        checks.append(_check(4, status, found + notes or ["reproduced identically"]))
 
     _progress("checks 5-8: figures, privacy, voice, gate traces")
     figure_issues: list[str] = []
     to_judge: list[str] = []
-    charts_path = next((p for p in (report_dir / "charts.json", appendix / "charts.json") if p.is_file()), None)
+    charts_path = _find_charts_json(report_dir, appendix)
     charts: list[Any] = []
     if charts_path:
         try:
@@ -182,9 +194,10 @@ def run_checks(report: Path, level: int, *, reproduce: bool = True, reproduce_le
                          or [f"{len(charts)} chart(s) placed and traced; judge titles and labels"]))
 
     private_all = [m for m in problems if vr.classify_message(m)[0] in ("PRIV-HOME", "GATE-PRIVACY")]
+    confined_app, _ = walk_confined(appendix, report_dir) if (appendix_confined and appendix.is_dir()) else ([], [])
     litter = [
         p.relative_to(report_dir).as_posix()
-        for p in (appendix.rglob("*") if appendix.is_dir() else [])
+        for p in confined_app
         if p.name == "__pycache__" or p.suffix == ".pyc" or (p.is_file() and not p.is_symlink() and p.stat().st_size == 0)
     ]
     checks.append(_check(6, _verdict(not private_all and not litter),
@@ -201,7 +214,12 @@ def run_checks(report: Path, level: int, *, reproduce: bool = True, reproduce_le
     gate_issues = []
     for gate in ("source_verifier",) + (("reviewer",) if level == 3 else ()):
         path = appendix / "gates" / f"{gate}.md"
-        if not path.is_file() or not path.read_text(encoding="utf-8", errors="replace").strip():
+        if (
+            not appendix_confined
+            or not is_confined(path, report_dir)
+            or not path.is_file()
+            or not path.read_text(encoding="utf-8", errors="replace").strip()
+        ):
             gate_issues.append(f"appendix/gates/{gate}.md is missing or empty")
     gate_issues += [m for m in errors + warnings if "inherited" in m.lower()]
     checks.append(_check(8, _verdict(not gate_issues), gate_issues or ["gate files present; no inherited attempts"]))

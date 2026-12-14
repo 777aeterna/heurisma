@@ -156,11 +156,12 @@ class TestCiteIsHonestAboutWhatItDid(Base):
         papers.search(self.ctx(), "openalex", "x")
         write_sources(self.appendix, [])
         papers.cite(self.ctx(), REAL, tier="Tier 2")
-        before = len(self.server.requests)
         with self.assertRaises(papers.CiteError) as cm:
             papers.cite(self.ctx(), REAL, tier="Tier 2", fulltext=True)
-        self.assertIn("already registered", str(cm.exception))
-        self.assertEqual(len(self.server.requests), before)  # nothing was downloaded for a row that would not change
+        self.assertIn("no open-access full text could be saved", str(cm.exception))
+        rows = read_csv(self.appendix / "sources.csv")
+        self.assertEqual(len(rows), 1)
+        self.assertIn("(abstract only)", rows[0]["source_title"])
 
     def test_a_work_with_no_doi_is_cited_with_a_real_url_the_validator_can_map_back(self) -> None:
         crafted = Path(self.tmp.name) / "epmc.json"

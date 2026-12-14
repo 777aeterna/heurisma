@@ -1473,7 +1473,7 @@ class TestFinalFixes(unittest.TestCase):
             self.assertNotIn(f"={secret}", out, secret)
         for name in ("client_secret", "refresh_token", "id_token", "private_token", "x-api-key"):
             self.assertIn(f"{name}=REDACTED", out)
-        self.assertIn("pageToken=P1", out)
+        self.assertIn("pageToken=REDACTED", out)
         self.assertIn("page=2", out)
         # a cursor named ``*_token`` is treated as a credential: losing a pagination cursor from a log is the safe side
         self.assertIn("next_page_token=REDACTED", fetch_lib.scrub_url("https://h.example/?next_page_token=N"))

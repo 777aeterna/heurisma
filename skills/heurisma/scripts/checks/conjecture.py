@@ -21,6 +21,7 @@ from checks.common import (
     _file_sha256,
     _is_separator_row,
     _split_md_table_row,
+    is_confined,
 )
 from contracts import CONJECTURES_JSON, STRONG_TAGS
 
@@ -132,10 +133,10 @@ def _emit_independence_violation(
         )
 
 
-def _load_falsifier_evaluations(app_dir: Path) -> list[dict[str, Any]]:
+def _load_falsifier_evaluations(app_dir: Path, report_dir: Path | None = None) -> list[dict[str, Any]]:
     """Read valid JSON object lines from appendix/falsifier_evaluations.jsonl."""
     eval_path = app_dir / "falsifier_evaluations.jsonl"
-    if not eval_path.is_file():
+    if not is_confined(eval_path, report_dir if report_dir is not None else app_dir) or not eval_path.is_file():
         return []
     entries: list[dict[str, Any]] = []
     try:
@@ -188,6 +189,9 @@ def _audit_one_conjecture_file(
     eval_entries: list[dict[str, Any]] | None = None,
     has_multiple_conjectures: bool = False,
 ) -> None:
+    if not is_confined(conj_path, report_dir):
+        errors.append(f"{rel_name} is a symlink or resolves outside the report directory and is ignored.")
+        return
     raw_text = conj_path.read_text(encoding="utf-8", errors="replace")
     if re.search(r"(?<![\w\"])-?(?:NaN|Infinity)(?![\w\"])", raw_text):
         errors.append(
@@ -259,27 +263,24 @@ def _audit_one_conjecture_file(
             or re.match(r"^[A-Za-z]:", norm_df) is not None
             or Path(norm_df).is_absolute()
         )
-        root_resolved = report_dir.resolve()
         if is_abs_or_drive or ".." in Path(norm_df).parts:
             sink.append(f"{rel_name}: data_file '{raw_data_file}' escapes the report directory.")
         else:
-            target = (report_dir / norm_df).resolve()
-            try:
-                target.relative_to(root_resolved)
-            except ValueError:
+            candidate = report_dir / norm_df
+            if not is_confined(candidate, report_dir):
                 sink.append(f"{rel_name}: data_file '{raw_data_file}' escapes the report directory.")
             else:
+                target = candidate.resolve()
                 escaped = False
                 if not target.is_file() and "/appendix/" in f"/{norm_df}":
                     _, suffix = f"/{norm_df}".split("/appendix/", 1)
                     alt_rel = f"appendix/{suffix}"
-                    alt_target = (report_dir / alt_rel).resolve()
-                    try:
-                        alt_target.relative_to(root_resolved)
-                    except ValueError:
+                    alt_candidate = report_dir / alt_rel
+                    if not is_confined(alt_candidate, report_dir):
                         sink.append(f"{rel_name}: data_file '{raw_data_file}' escapes the report directory.")
                         escaped = True
                     else:
+                        alt_target = alt_candidate.resolve()
                         if alt_target.is_file():
                             target = alt_target
                 if not escaped:
@@ -323,7 +324,9 @@ def _audit_one_conjecture_file(
     decl_source_ids = {str(s).strip() for s in (rec.get("source_ids") or []) if str(s).strip()}
     formula_re = (
         re.compile(
-            rf"(?<![\w-]){re.escape(target_var)}(?![\w-])\s*(?:=|∝|~|\\propto)[^|.;]{{0,80}}?(?<!\w)(?:"
+            rf"(?<![\w-]){re.escape(target_var)}(?![\w-])\s*(?:=|∝|~|\\propto)"
+            r"(?![^|.;]*\b[A-Za-z]{2,}\s+[A-Za-z]{2,}\s+[A-Za-z]{2,}\b)"
+            r"[^|.;]{0,45}?(?<!\w)(?:"
             + "|".join(re.escape(p) for p in pred_vars) + r")(?!\w)"
         )
         if target_var and pred_vars
@@ -450,16 +453,30 @@ def check_conjectures(
     if report_dir is None:
         return errors, warnings
     app_dir = report_dir / "appendix"
+    if not is_confined(app_dir, report_dir):
+        if app_dir.is_symlink() or app_dir.exists():
+            errors.append("appendix is a symlink or resolves outside the report directory and is ignored.")
+        return errors, warnings
     if not app_dir.is_dir():
         return errors, warnings
 
     primary = app_dir / CONJECTURES_JSON
     extra = sorted(
         p for p in app_dir.glob("*conjecture*.json")
-        if p.is_file() and p.name != CONJECTURES_JSON
+        if p.name != CONJECTURES_JSON and (p.is_file() or p.is_symlink())
     )
-    targets = ([primary] if primary.is_file() else []) + extra
-    eval_entries = _load_falsifier_evaluations(app_dir)
+    raw_targets = ([primary] if (primary.is_file() or primary.is_symlink()) else []) + extra
+    targets: list[Path] = []
+    for conj_path in raw_targets:
+        if not is_confined(conj_path, report_dir):
+            errors.append(f"appendix/{conj_path.name} is a symlink or resolves outside the report directory and is ignored.")
+        elif conj_path.is_file():
+            targets.append(conj_path)
+
+    eval_path = app_dir / "falsifier_evaluations.jsonl"
+    if (eval_path.is_symlink() or eval_path.exists()) and not is_confined(eval_path, report_dir):
+        errors.append("appendix/falsifier_evaluations.jsonl is a symlink or resolves outside the report directory and is ignored.")
+    eval_entries = _load_falsifier_evaluations(app_dir, report_dir)
     has_multiple_conjectures = len(targets) > 1
     pending_indep: dict[tuple[str, int | None, str, tuple[str, ...]], dict[str, Any]] = {}
     for conj_path in targets:

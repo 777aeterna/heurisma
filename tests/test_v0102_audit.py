@@ -92,7 +92,7 @@ class TestCsvLfAndCloneSafety(unittest.TestCase):
             )
             warnings.extend(html_checks.check_html_freshness(dst / "report.html", dst / "report.md"))
             self.assertEqual(errors, [])
-            self.assertEqual(warnings, [])
+            self.assertEqual(validate_report._blocking(warnings), [])
 
 
 class TestWithheldManifestHardening(unittest.TestCase):

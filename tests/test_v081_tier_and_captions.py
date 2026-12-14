@@ -119,8 +119,9 @@ class TestCaptionClosure(unittest.TestCase):
 class TestBaselineRatio(unittest.TestCase):
     def _table(self, cell: str):
         def add(ws: Path) -> None:
-            # the golden numbers.json happens to contain +1.00; remove it so a "1,00" cell is not traced by accident
+            # the golden numbers.json happens to contain +1.00 (and output.txt +0.999); replace them so "1,00" is not traced by accident
             M._edit(ws, "appendix/numbers.json", '"+1.00"', '"+0.99"')
+            M._edit(ws, "appendix/output.txt", "+0.999", "+0.99")
             table = f"\n| Metric | Ratio |\n| :- | -: |\n| Baseline | {cell} |\n"
             M._edit(ws, "report.md", "## 5. Counter-Evidence", table + "\n## 5. Counter-Evidence")
 

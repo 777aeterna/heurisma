@@ -27,6 +27,7 @@ from urllib.parse import unquote
 _SCRIPTS_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
+from checks.common import _lexically_under, is_confined, walk_confined  # noqa: E402
 from contracts import WITHHELD_MANIFEST, __version__, read_withheld  # noqa: E402
 import svg_charts  # noqa: E402
 
@@ -127,7 +128,13 @@ FIG_MARKER_RE = re.compile(r"^\{\{fig:([A-Za-z0-9_-]+)\}\}$")
 NUM_MARKER_RE = re.compile(r"\{\{num:([A-Za-z0-9_.-]+)\}\}")
 NUMERIC_CELL_RE = re.compile(r"^[+\-−]?\s*[$€%]?\s*[\d.,]+(?:\s*[%x×])?$")
 INLINE_MATH_RE = re.compile(r"(?<!\\)\$(?!\s)(?!\d[\d.,]*(?:\s|$|[^\\_^=a-zA-Z]))([^$\n]+?)(?<!\s)\$")
-CITE_GROUP_RE = re.compile(r"\[(@[A-Za-z0-9_.-]+(?:\s*[;,]\s*@[A-Za-z0-9_.-]+)*)\]")
+_CITE_LOCATOR_OPT = (
+    r"(?:\s*,\s*(?:pp?\.\s*[A-Za-z0-9]+(?:\s*[-–—]\s*[A-Za-z0-9]+)?"
+    r"|(?:ch|cap)\.\s*[A-Za-z0-9]+))?"
+)
+CITE_GROUP_RE = re.compile(
+    rf"\[(@[A-Za-z0-9_.-]+{_CITE_LOCATOR_OPT}(?:\s*[;,]\s*@[A-Za-z0-9_.-]+{_CITE_LOCATOR_OPT})*)\]"
+)
 VERDICT_LINE_RE = re.compile(
     r"^\s*[-*]\s*\*{0,2}(?:Calibrated Verdict|Veredicto calibrado)\s*:\*{0,2}\s*(.+)$",
     re.IGNORECASE,
@@ -222,43 +229,47 @@ class _CitationTracker:
 
     def cite_match(self, match: re.Match[str]) -> str:
         raw_group = match.group(1)
-        tokens = [t.strip().lstrip("@") for t in re.split(r"\s*[;,]\s*", raw_group) if t.strip()]
         rendered: list[str] = []
-        for cid in tokens:
+        for item_m in re.finditer(
+            r"@([A-Za-z0-9_.-]+)(\s*,\s*(?:pp?\.\s*[A-Za-z0-9]+(?:\s*[-–—]\s*[A-Za-z0-9]+)?|(?:ch|cap)\.\s*[A-Za-z0-9]+))?",
+            raw_group,
+        ):
+            cid = item_m.group(1).strip()
+            locator = (item_m.group(2) or "").strip()
             if cid in self.by_id:
                 if cid not in self.num_by_id:
                     self.order.append(cid)
                     self.num_by_id[cid] = len(self.order)
                 num = self.num_by_id[cid]
-                rendered.append(f'<a href="#ref-{num}">[{num}]</a>')
+                loc_suffix = f" {html.escape(locator)}" if locator else ""
+                rendered.append(f'<a href="#ref-{num}">[{num}{loc_suffix}]</a>')
             else:
-                rendered.append(f"[@{html.escape(cid)}]")
+                rendered.append(f"[@{html.escape(cid)}{html.escape(locator)}]")
         return ", ".join(rendered)
 
 
 def _is_inside(path: Path, root: Path) -> bool:
-    """False for symlinks and for paths whose resolved location leaves ``root``."""
-    if path.is_symlink():
-        return False
-    try:
-        path.resolve().relative_to(root.resolve())
-    except (OSError, RuntimeError, ValueError):
-        return False
-    return True
+    """False for symlinks, junctions, and paths whose resolved location leaves ``root``."""
+    return is_confined(path, root)
 
 
-def _usable_appendix(appendix_dir: Path | None) -> Path | None:
-    """None when ``appendix_dir`` is itself a symlink: nothing behind it is read."""
-    return None if appendix_dir is None or appendix_dir.is_symlink() else appendix_dir
+def _usable_appendix(appendix_dir: Path | None, root: Path | None = None) -> Path | None:
+    """None when ``appendix_dir`` is itself a symlink or junction outside confinement: nothing behind it is read."""
+    if appendix_dir is None:
+        return None
+    conf_root = root if root is not None else (appendix_dir.parent if appendix_dir.parent != appendix_dir else appendix_dir)
+    if not is_confined(appendix_dir, conf_root) or not is_confined(appendix_dir, appendix_dir):
+        return None
+    return appendix_dir
 
 
 def _follows_ignored_link(path: Path, appendix_dir: Path) -> bool:
-    """True when opening ``path`` would read through a symlinked appendix, or a link in it that the renderer ignores."""
+    """True when opening ``path`` would read through a symlinked/junctioned appendix, or a link in it that the renderer ignores."""
     current = path.absolute()
     try:
         for _ in range(40):  # bounded walk of a symlink chain
             if any(p.exists() and p.samefile(appendix_dir) for p in current.parents):
-                if appendix_dir.is_symlink() or not _is_inside(current, appendix_dir):
+                if _usable_appendix(appendix_dir) is None or not _is_inside(current, appendix_dir):
                     return True
             if not current.is_symlink():
                 return False
@@ -270,7 +281,11 @@ def _follows_ignored_link(path: Path, appendix_dir: Path) -> bool:
 
 def _read_withheld_inside(appendix_dir: Path) -> dict[str, str]:
     """Withheld full texts, read only for a paper run whose manifest is a real file inside the appendix."""
-    if not (appendix_dir / "papers.csv").is_file() or not _is_inside(appendix_dir / WITHHELD_MANIFEST, appendix_dir):
+    if (
+        not _is_inside(appendix_dir / "papers.csv", appendix_dir)
+        or not (appendix_dir / "papers.csv").is_file()
+        or not _is_inside(appendix_dir / WITHHELD_MANIFEST, appendix_dir)
+    ):
         return {}
     return read_withheld(appendix_dir)
 
@@ -439,7 +454,31 @@ def _extract_metadata(report_md: str) -> tuple[str, str, str, str, bool]:
 def _chart_data_table(chart: dict[str, Any], i18n: dict[str, str]) -> str:
     """Compact collapsible data preview for figure accessibility."""
     rows: list[str] = []
-    if chart.get("groups") and chart.get("series"):
+    quantiles = chart.get("quantiles")
+    if isinstance(quantiles, dict) and quantiles:
+        q_keys = [k for k in ("p10", "p25", "p50", "p75", "p90") if isinstance(quantiles.get(k), list)]
+        if not q_keys:
+            q_keys = [k for k, v in quantiles.items() if isinstance(v, list)]
+        if q_keys:
+            x_order: list[str] = []
+            by_q: dict[str, dict[str, str]] = {}
+            for qk in q_keys:
+                q_map: dict[str, str] = {}
+                for pt in quantiles[qk]:
+                    if isinstance(pt, (list, tuple)) and len(pt) >= 2:
+                        xk = str(pt[0])
+                        if xk not in x_order:
+                            x_order.append(xk)
+                        q_map[xk] = str(pt[1])
+                by_q[qk] = q_map
+            rows.append("<tr><th>X</th>" + "".join(f"<th>{html.escape(qk)}</th>" for qk in q_keys) + "</tr>")
+            for xk in x_order[:24]:
+                rows.append(
+                    f"<tr><td>{html.escape(xk)}</td>"
+                    + "".join(f'<td class="num">{html.escape(by_q[qk].get(xk, ""))}</td>' for qk in q_keys)
+                    + "</tr>"
+                )
+    elif chart.get("groups") and chart.get("series"):
         headers = [i18n["group"]] + [str(s.get("name", "")) for s in chart["series"]]
         rows.append("<tr>" + "".join(f"<th>{html.escape(h)}</th>" for h in headers) + "</tr>")
         for idx, g in enumerate(chart["groups"]):
@@ -454,12 +493,35 @@ def _chart_data_table(chart: dict[str, Any], i18n: dict[str, str]) -> str:
         for s in chart["series"]:
             rows.append(f'<tr><td>{html.escape(str(s.get("label", "")))}</td><td class="num">{html.escape(str(s.get("value", "")))}</td></tr>')
     elif chart.get("series"):
-        s0 = chart["series"][0]
-        pts = (s0.get("points") or [])[:12]
-        rows.append("<tr><th>X</th><th>Y</th></tr>")
-        for pt in pts:
-            if isinstance(pt, (list, tuple)) and len(pt) >= 2:
-                rows.append(f'<tr><td>{html.escape(str(pt[0]))}</td><td class="num">{html.escape(str(pt[1]))}</td></tr>')
+        series_list = [s for s in chart["series"] if isinstance(s, dict) and s.get("points")]
+        if len(series_list) > 1:
+            x_order = []
+            by_s: list[tuple[str, dict[str, str]]] = []
+            for idx, s in enumerate(series_list):
+                sname = str(s.get("name") or f"Y{idx + 1}")
+                s_map: dict[str, str] = {}
+                for pt in s.get("points") or []:
+                    if isinstance(pt, (list, tuple)) and len(pt) >= 2:
+                        xk = str(pt[0])
+                        if xk not in x_order:
+                            x_order.append(xk)
+                        s_map[xk] = str(pt[1])
+                by_s.append((sname, s_map))
+            rows.append("<tr><th>X</th>" + "".join(f"<th>{html.escape(name)}</th>" for name, _ in by_s) + "</tr>")
+            for xk in x_order[:24]:
+                rows.append(
+                    f"<tr><td>{html.escape(xk)}</td>"
+                    + "".join(f'<td class="num">{html.escape(s_map.get(xk, ""))}</td>' for _, s_map in by_s)
+                    + "</tr>"
+                )
+        elif series_list:
+            s0 = series_list[0]
+            pts = (s0.get("points") or [])[:12]
+            y_hdr = str(s0.get("name") or "Y")
+            rows.append(f"<tr><th>X</th><th>{html.escape(y_hdr)}</th></tr>")
+            for pt in pts:
+                if isinstance(pt, (list, tuple)) and len(pt) >= 2:
+                    rows.append(f'<tr><td>{html.escape(str(pt[0]))}</td><td class="num">{html.escape(str(pt[1]))}</td></tr>')
     if len(rows) < 2:
         return ""
     return (
@@ -495,6 +557,12 @@ def _build_figure_html(
     return "\n".join(parts)
 
 
+CHANGE_LINE_RE = re.compile(
+    r"^\s*[-*]\s+\**\s*(?:What Would Change[^:]*|Qu[eé] cambiar[ií]a[^:]*)\s*:\**",
+    re.IGNORECASE,
+)
+
+
 def _markdown_to_paper_html(
     report_md: str,
     charts_by_id: dict[str, dict[str, Any]],
@@ -503,6 +571,7 @@ def _markdown_to_paper_html(
     i18n: dict[str, str],
     tracker: _CitationTracker | None,
     skip_verdict_bullet: bool,
+    skip_change_bullet: bool = False,
 ) -> tuple[str, set[str], int]:
     lines = report_md.splitlines()
     out: list[str] = []
@@ -511,17 +580,18 @@ def _markdown_to_paper_html(
 
     in_code = False
     code_buf: list[str] = []
-    list_stack: list[int] = []
+    list_stack: list[tuple[int, str]] = []
     in_table = False
     table_buf: list[str] = []
     skipped_h1 = False
     verdict_skipped = False
+    change_skipped = False
 
     def flush_list() -> None:
         while list_stack:
+            _, ltag = list_stack.pop()
             out.append("</li>")
-            out.append("</ul>")
-            list_stack.pop()
+            out.append(f"</{ltag}>")
 
     def flush_table() -> None:
         nonlocal in_table, table_buf
@@ -612,29 +682,47 @@ def _markdown_to_paper_html(
         elif stripped.startswith("> "):
             flush_list()
             out.append(f"<blockquote>{_format_inline(stripped[2:].strip(), tracker)}</blockquote>")
-        elif re.match(r"^\s*[-*]\s+", line):
+        elif re.match(r"^\s*(?:[-*]|\d+\.)\s+", line):
             if skip_verdict_bullet and not verdict_skipped and VERDICT_LINE_RE.match(line):
                 verdict_skipped = True
                 continue
-            m = re.match(r"^(\s*)[-*]\s+(.*)$", line)
-            indent = len(m.group(1).expandtabs(4)) if m else 0
-            item_text = m.group(2).strip() if m else stripped[2:].strip()
+            if skip_change_bullet and not change_skipped and CHANGE_LINE_RE.match(line):
+                change_skipped = True
+                continue
+            m_ol = re.match(r"^(\s*)\d+\.\s+(.*)$", line)
+            if m_ol:
+                ltag = "ol"
+                indent = len(m_ol.group(1).expandtabs(4))
+                item_text = m_ol.group(2).strip()
+            else:
+                ltag = "ul"
+                m = re.match(r"^(\s*)[-*]\s+(.*)$", line)
+                indent = len(m.group(1).expandtabs(4)) if m else 0
+                item_text = m.group(2).strip() if m else stripped[2:].strip()
 
             if not list_stack:
-                out.append("<ul>")
-                list_stack.append(indent)
+                out.append(f"<{ltag}>")
+                list_stack.append((indent, ltag))
                 out.append(f"<li>{_format_inline(item_text, tracker)}")
-            elif indent > list_stack[-1]:
-                out.append("<ul>")
-                list_stack.append(indent)
+            elif indent > list_stack[-1][0]:
+                out.append(f"<{ltag}>")
+                list_stack.append((indent, ltag))
                 out.append(f"<li>{_format_inline(item_text, tracker)}")
             else:
-                while len(list_stack) > 1 and indent < list_stack[-1]:
+                while len(list_stack) > 1 and indent < list_stack[-1][0]:
+                    _, prev_tag = list_stack.pop()
                     out.append("</li>")
-                    out.append("</ul>")
-                    list_stack.pop()
-                out.append("</li>")
-                out.append(f"<li>{_format_inline(item_text, tracker)}")
+                    out.append(f"</{prev_tag}>")
+                if list_stack and list_stack[-1][1] != ltag:
+                    _, prev_tag = list_stack.pop()
+                    out.append("</li>")
+                    out.append(f"</{prev_tag}>")
+                    out.append(f"<{ltag}>")
+                    list_stack.append((indent, ltag))
+                    out.append(f"<li>{_format_inline(item_text, tracker)}")
+                else:
+                    out.append("</li>")
+                    out.append(f"<li>{_format_inline(item_text, tracker)}")
         else:
             flush_list()
             out.append(f"<p>{_format_inline(stripped, tracker)}</p>")
@@ -780,14 +868,14 @@ def _render_formal_not_replayed(appendix_dir: Path | None, resolved_lang: str) -
 
 def _render_appendices(appendix_dir: Path | None, i18n: dict[str, str]) -> str:
     """Embed ONLY small (.py, output.txt, sources.csv, data_attempts.csv, numbers.json <=200KB); link raw data/binaries."""
+    appendix_dir = _usable_appendix(appendix_dir)
     if appendix_dir is None or not appendix_dir.is_dir():
         return ""
     embedded: list[str] = []
     linked: list[tuple[Path, int, str]] = []
 
-    for path in sorted(appendix_dir.rglob("*")):
-        if not _is_inside(path, appendix_dir):
-            continue
+    confined_paths, _ = walk_confined(appendix_dir, appendix_dir)
+    for path in confined_paths:
         if path.is_dir() or "__pycache__" in path.parts or ".lake" in path.parts or path.suffix == ".pyc":
             continue
         rel = path.relative_to(appendix_dir)
@@ -877,13 +965,24 @@ def compute_source_hash(
     def _file_sha(path: Path) -> str:
         return hashlib.sha256(path.read_bytes()).hexdigest()
 
-    appendix_dir = _usable_appendix(appendix_dir)
-    entries: list[tuple[str, str]] = [("renderer-version", __version__), ("report.md", _file_sha(report_md))]
-    if charts is not None and charts.is_file():
+    report_dir = report_md.parent
+    raw_appendix = appendix_dir
+    app_root = report_dir if (appendix_dir is not None and _lexically_under(appendix_dir, report_dir)) else None
+    appendix_dir = _usable_appendix(appendix_dir, root=app_root)
+    report_hash = _file_sha(report_md) if is_confined(report_md, report_dir) and report_md.is_file() else "-"
+    entries: list[tuple[str, str]] = [("renderer-version", __version__), ("report.md", report_hash)]
+    charts_confined = (
+        charts is not None
+        and not charts.is_symlink()
+        and (not _lexically_under(charts, report_dir) or is_confined(charts, report_dir))
+    )
+    if charts_confined and charts is not None and charts.is_file():
         entries.append(("charts.json", _file_sha(charts)))
     in_appendix = False
     if numbers is not None and numbers.is_file():
-        if appendix_dir is not None:
+        if raw_appendix is not None and _follows_ignored_link(numbers, raw_appendix):
+            in_appendix = True
+        elif appendix_dir is not None:
             try:
                 numbers.resolve().relative_to(appendix_dir.resolve())
                 in_appendix = True
@@ -893,7 +992,8 @@ def compute_source_hash(
             entries.append(("numbers.json", _file_sha(numbers)))
     if appendix_dir is not None and appendix_dir.is_dir():
         appendix_entries: list[tuple[tuple[str, ...], str, str]] = []
-        for fp in appendix_dir.rglob("*"):
+        confined_app, _ = walk_confined(appendix_dir, appendix_dir)
+        for fp in confined_app:
             rel = fp.relative_to(appendix_dir)
             if not fp.is_file() or "__pycache__" in fp.parts or ".lake" in fp.parts or fp.suffix == ".pyc" or rel.as_posix() == WITHHELD_MANIFEST:
                 continue
@@ -907,7 +1007,7 @@ def compute_source_hash(
     return digest.hexdigest()[:12]
 
 
-_QA_DISCLOSURE_MARKER_RE = re.compile(r"(?mi)^[ \t]*<!--\s*/?qa-disclosure\s*-->[ \t]*\r?$")
+_DISCLOSURE_MARKER_RE = re.compile(r"(?mi)^[ \t]*<!--\s*/?(?:qa|sv)-disclosure\s*-->[ \t]*\r?$")
 
 
 def render_html(
@@ -921,8 +1021,8 @@ def render_html(
     source_hash: str | None = None,
 ) -> str:
     """Render a Heurisma Markdown report into a print-ready working-paper HTML5 document."""
-    # The Section 7 qa-disclosure markers delimit an acceptance for the validator; only their lines are shown.
-    report_md = _QA_DISCLOSURE_MARKER_RE.sub("", report_md)
+    # The Section 7 qa-disclosure / sv-disclosure markers delimit an acceptance for the validator; only their lines are shown.
+    report_md = _DISCLOSURE_MARKER_RE.sub("", report_md)
     resolved_lang = detect_language(report_md, lang)
     appendix_dir = _usable_appendix(appendix_dir)
     i18n = I18N[resolved_lang]
@@ -979,6 +1079,7 @@ def render_html(
         i18n=i18n,
         tracker=tracker,
         skip_verdict_bullet=(bool(abstract_text) and not explicit_abstract),
+        skip_change_bullet=bool(abstract_text and change),
     )
 
     # Unplaced charts go to Additional Figures appendix (never dumped at the top)
@@ -1066,20 +1167,22 @@ def render_html(
     ul ul {{ margin-top: 0.25rem; margin-bottom: 0.25rem; padding-left: 1.35rem; }}
     a {{ color: var(--accent); text-decoration: none; }}
     a:hover {{ text-decoration: underline; }}
+    :focus-visible {{ outline: 2px solid var(--accent); outline-offset: 2px; }}
     .ep-tag {{
       font-variant: small-caps; font-family: system-ui, -apple-system, sans-serif;
-      font-size: 0.82em; font-weight: 600; letter-spacing: 0.02em; padding-left: 0.25rem;
+      font-size: 0.82em; font-weight: 600; letter-spacing: 0.02em;
+      padding: 0.08rem 0.35rem; border-radius: 3px;
     }}
-    .tag-strong {{ color: #166534; border-left: 2px solid #166534; }}
-    .tag-moderate {{ color: #075985; border-left: 2px solid #075985; }}
-    .tag-preliminary {{ color: #92400e; border-left: 2px solid #92400e; }}
-    .tag-speculative {{ color: #991b1b; border-left: 2px solid #991b1b; }}
+    .tag-strong {{ color: #14532d; background: #dcfce7; border-left: 2px solid #166534; }}
+    .tag-moderate {{ color: #0c4a6e; background: #e0f2fe; border-left: 2px solid #075985; }}
+    .tag-preliminary {{ color: #78350f; background: #fef3c7; border-left: 2px solid #92400e; }}
+    .tag-speculative {{ color: #7f1d1d; background: #fee2e2; border-left: 2px solid #991b1b; }}
     .table-wrap {{ overflow-x: auto; margin: 1.25rem 0; }}
     table.booktabs {{
       width: 100%; border-collapse: collapse; font-size: 0.88rem; line-height: 1.4;
       border-top: 1.5px solid var(--rule-dark); border-bottom: 1.5px solid var(--rule-dark);
-      page-break-inside: avoid;
     }}
+    table.booktabs tr {{ break-inside: avoid; page-break-inside: avoid; }}
     table.booktabs th, table.booktabs td {{ padding: 0.45rem 0.55rem; text-align: left; border: none; vertical-align: top; }}
     table.booktabs thead th {{ border-bottom: 1px solid var(--rule-dark); font-weight: 700; }}
     table.booktabs td.num {{ text-align: right; white-space: nowrap; }}
@@ -1101,13 +1204,18 @@ def render_html(
       margin-top: 3rem; padding-top: 0.75rem; border-top: 1px solid var(--rule);
       font-size: 0.8rem; color: var(--muted); font-family: system-ui, -apple-system, sans-serif;
     }}
+    @media (max-width: 720px) {{
+      .paper {{ padding: 1.25rem 1rem 2.5rem; }}
+      header.title-block h1 {{ font-size: 1.45rem; }}
+      table.booktabs {{ font-size: 0.82rem; }}
+    }}
     @page {{ size: A4; margin: 2.2cm; }}
     @media print {{
       body {{ font-size: 11pt; }}
       .paper {{ max-width: none; padding: 0; }}
       details.fig-data, details.appendix-item, details.appendix-group {{ display: none; }}
       a[href^="http"]::after {{ content: " (" attr(href) ")"; font-size: 0.8em; color: #4b5563; }}
-      figure.paper-fig, table.booktabs {{ break-inside: avoid; }}
+      figure.paper-fig {{ break-inside: avoid; }}
     }}
   </style>
 </head>

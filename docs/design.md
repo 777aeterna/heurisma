@@ -35,13 +35,15 @@ skills/heurisma/
 └── scripts/
     ├── checks/                        # Rule families of validate_report.py, which re-exports them as its public API
     │   ├── __init__.py                # Package marker
-    │   ├── common.py                  # Shared constants & parsers (tables, sections, dates, hashes, citations)
+    │   ├── common.py                  # Shared constants & parsers (tables, sections, dates, hashes, citations, symlink confinement)
+    │   ├── context.py                 # ValidationContext dataclass & build_validation_context() shared across validation phases
     │   ├── structure.py               # Calibration-tag spelling diagnostics
-    │   ├── gates.py                   # Gate hash, header, quotes & reviewer analysis anchor
+    │   ├── gates.py                   # Gate hash (v3), header, quotes & reviewer analysis anchor
     │   ├── numeric.py                 # Numeric closure (Section 4 tables, chart text) & verdict size
-    │   ├── provenance.py              # Tiers, selection, source catalogue, local data & inbox/
-    │   ├── prereg.py                  # Preregistration sealing, post-seal files & HARKing
+    │   ├── provenance.py              # Tiers, selection, multi-file manifests, source catalogue, local data & inbox/
+    │   ├── prereg.py                  # Preregistration sealing, refutation criteria, post-seal files & HARKing
     │   ├── papers.py                  # Paper-connector rules (opt-in): DOI anywhere in a URL, preprint tier, retracted, title, confined & hashed full text, replay, credentials
+    │   ├── documents.py               # Offline paginated-document verification (opt-in): documents.csv, index.json, per-page sha256 & P3-PAGE quote checks
     │   ├── conjecture.py              # Symbolic conjecture rules (opt-in): conjectures.json hash, holdout split & [Strong] cap
     │   ├── formal.py                  # Lean 4 formal-proof rules (opt-in): formal_proofs.csv, hashes, hazards, statement pairing & P-10 warning
     │   ├── html.py                    # report.html sections, language, markers, privacy & freshness
@@ -62,6 +64,7 @@ skills/heurisma/
     ├── fetch_lib.py                   # Retry/backoff HTTP fetcher with checksums, size caps, download_log, offline guard, URL redaction & private-host/redirect guard
     ├── textsafe.py                    # CSV cell neutralizer for appended log rows (spreadsheet formulas, control & bidi characters)
     ├── svg_charts.py                  # Zero-dependency SVG chart engine & charts.json schema validator
+    ├── ui.py                          # Compact stdlib-only terminal session banner (TTY/NO_COLOR/JSON-safe)
     ├── qa_checks.py                   # Deterministic Stage 6 QA checks 1-8 as one command (JSON output)
     ├── render_report.py               # Working-paper HTML/SVG renderer with URL allowlist, {{num:}} & freshness hash
     └── validate_report.py             # Epistemic & structural linter: orchestrator + CLI (--strict, --json, --reproduce, --diff, --gate-hash)

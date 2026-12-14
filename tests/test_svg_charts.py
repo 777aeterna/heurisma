@@ -40,8 +40,8 @@ class TestSvgCharts(unittest.TestCase):
         }
         svg = svg_charts.render_chart_svg(chart)
         self.assertIn("<svg", svg)
-        self.assertIn("<title>", svg)
-        self.assertIn("<desc>", svg)
+        self.assertIn("<title", svg)
+        self.assertIn("<desc", svg)
         self.assertIn("Devaluation", svg)
         self.assertIn("<polygon", svg)  # shaded band
         self.assertIn("2020", svg)      # readable date tick
@@ -415,7 +415,7 @@ class TestSvgCharts(unittest.TestCase):
 
         svg = svg_charts.render_chart_svg(self._bar(["G1", "G2"], [0.10, -0.05], y={"format": "percent"}), lang="en")
         cat_y = min(float(y) for _, _, y, _ in re.findall(self.CAT_RE, svg))
-        m = re.search(r'<text x="[\d.]+" y="([\d.]+)" text-anchor="middle" font-size="10"[^>]*>-5%</text>', svg)
+        m = re.search(r'<text x="[\d.]+" y="([\d.]+)" text-anchor="middle" font-size="10"[^>]*>[−-]5%</text>', svg)
         self.assertIsNotNone(m, msg="negative value label missing")
         self.assertLess(float(m.group(1)), cat_y - 8.0)  # label sits clear above the category row
 

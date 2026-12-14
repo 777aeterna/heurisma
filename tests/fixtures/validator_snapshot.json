@@ -6,7 +6,13 @@
   },
   "level2-study@2": {
    "errors": [],
-   "warnings": []
+   "warnings": [
+    [
+     "GATE-BINDING",
+     "appendix/gates/source_verifier.md",
+     "[accepted] Legacy GATE_HASH_VERSION=2 source_verifier hash — re-stamp with --gate-header source_verifier to upgrade to v3."
+    ]
+   ]
   },
   "level2-study@3": {
    "errors": [
@@ -26,11 +32,22 @@
      "Level 3 report requires a Reviewer #2 Disposition table recording each critique and its action (Fixed / Refuted / Deferred)."
     ]
    ],
-   "warnings": []
+   "warnings": [
+    [
+     "GATE-BINDING",
+     "appendix/gates/source_verifier.md",
+     "[accepted] Legacy GATE_HASH_VERSION=2 source_verifier hash — re-stamp with --gate-header source_verifier to upgrade to v3."
+    ]
+   ]
   },
   "showcase-hybrid-work@2": {
    "errors": [],
    "warnings": [
+    [
+     "GATE-BINDING",
+     "appendix/gates/source_verifier.md",
+     "[accepted] Legacy GATE_HASH_VERSION=2 source_verifier hash — re-stamp with --gate-header source_verifier to upgrade to v3."
+    ],
     [
      "GATE-SV",
      "appendix/gates/source_verifier.md",
@@ -62,6 +79,11 @@
     ]
    ],
    "warnings": [
+    [
+     "GATE-BINDING",
+     "appendix/gates/source_verifier.md",
+     "[accepted] Legacy GATE_HASH_VERSION=2 source_verifier hash — re-stamp with --gate-header source_verifier to upgrade to v3."
+    ],
     [
      "GATE-SV",
      "appendix/gates/source_verifier.md",
@@ -111,7 +133,7 @@
    [
     "GATE-BINDING",
     "appendix/gates/source_verifier.md",
-    "appendix/gates/source_verifier.md reviewed an earlier version: REVIEWED-SHA256 2a140e7eed6d94fa != current 09822f64d8aaef2f; re-run the gate on the current files."
+    "appendix/gates/source_verifier.md reviewed an earlier version: REVIEWED-SHA256 2a140e7eed6d94fa != current cc6446c49f668f4e; re-run the gate on the current files."
    ],
    [
     "GATE-BINDING",
@@ -270,7 +292,7 @@
    [
     "HTML-STALE",
     "report.html",
-    "HTML 'report.html' is stale (out of date): sources hash 47502ce32fd6 != embedded 7522e1c853e8; re-run render_report.py."
+    "HTML 'report.html' is stale (out of date): sources hash 4b6f895217a3 != embedded 0cd2a431619e; re-run render_report.py."
    ]
   ],
   "M17": [
@@ -973,7 +995,48 @@
     "appendix/gates/source_verifier.md",
     "appendix/gates/source_verifier.md quotes appendix/sources.csv:3 but that line does not contain \"Bloom, N., Han, R., & Liang, J. (2024)\"."
    ]
+  ],
+  "M65": [
+   [
+    "P4-PREREG-VERDICT",
+    "report.md",
+    "Preregistered refutation criterion triggered for H1 (test_metric_m65=0.01 < 0.5), but Section 1 verdict does not explicitly declare H1 refuted/falsified without an unqualified [Strong] support claim (P4-PREREG-VERDICT)."
+   ],
+   [
+    "P2-PREREG",
+    "appendix/preregistration.json",
+    "appendix/preregistration.json is marked post_hoc=true (sealed after analysis outputs already existed)."
+   ],
+   [
+    "P2-PREREG",
+    "appendix/preregistration.json",
+    "appendix/preregistration.json sealed_utc (2026-04-01T00:00:00Z) precedes run_started_utc (2026-11-20T00:00:00Z)."
+   ],
+   [
+    "P2-PREREG",
+    "appendix/preregistration.json",
+    "H0 in Section 2 differs from appendix/preregistration.json (sealed 2026-04-01T00:00:00Z); keep the sealed wording or say in Section 3 what changed after sealing and why."
+   ],
+   [
+    "P2-PREREG",
+    "appendix/preregistration.json",
+    "H1 in Section 2 differs from appendix/preregistration.json (sealed 2026-04-01T00:00:00Z); keep the sealed wording or say in Section 3 what changed after sealing and why."
+   ]
+  ],
+  "M66": [
+   [
+    "P0-SHA",
+    "appendix/sources.csv",
+    "'appendix/analysis.py' changed since it was registered in appendix/sources.csv: SHA-256 911c23b69c06 != declared 0000000000000000000000000000000000000000000000000000000000000000."
+   ]
+  ],
+  "M67": [
+   [
+    "P3-PAGE",
+    "appendix/documents.csv",
+    "appendix/documents.csv: cited page(s) 999 for [@C1] (line 96) not found in index.json."
+   ]
   ]
  },
- "version": "0.11.3"
+ "version": "0.12.0"
 }

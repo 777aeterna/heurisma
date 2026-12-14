@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-__version__ = "0.11.3"
+__version__ = "0.12.0"
 
 # Epistemic confidence tags (canonical English + localized Spanish)
 TAG_TO_CANONICAL: dict[str, str] = {
@@ -100,6 +100,19 @@ PAPER_COLS: tuple[str, ...] = (
     "retrieved_utc",
     "query_id",
 )
+
+DOCUMENTS_CSV: str = "documents.csv"
+DOCUMENT_TEXTS_DIR: str = "data/texts"
+DOCUMENT_COLS: tuple[str, ...] = (
+    "doc_id",
+    "source_claim_id",
+    "title",
+    "sha256",
+    "pages_dir",
+    "page_count",
+    "extractor",
+    "extracted_utc",
+)
 SEARCH_LOG_COLS: tuple[str, ...] = ("query_id", "provider", "query", "filters", "n_hits", "retrieved_utc", "raw_file")
 WORK_TYPES: tuple[str, ...] = ("article", "preprint", "report", "conference", "book", "dataset", "other")
 # Not peer reviewed as published: capped at Tier 2 (a working paper is not a journal article, whoever hosts it)
@@ -107,8 +120,8 @@ NON_PEER_REVIEWED: tuple[str, ...] = ("preprint", "report")
 
 # Verification gates
 GATE_FILES: tuple[str, ...] = ("source_verifier", "reviewer", "qa")
-# 2: the source verifier also binds report Sections 4 and 6; QA ignores the Section 7 qa-disclosure block
-GATE_HASH_VERSION = 2
+# 3: the source verifier binds Sections 4, 6, and Section 7 (minus qa-disclosure/sv-disclosure); QA ignores qa-disclosure
+GATE_HASH_VERSION = 3
 GATES_BY_LEVEL: dict[int, tuple[str, ...]] = {
     2: ("source_verifier", "qa"),
     3: ("source_verifier", "reviewer", "qa"),
@@ -182,6 +195,44 @@ HTML_SECTION_PATTERNS: list[tuple[str, str]] = [
 # A listed file counts as present with that hash in every fingerprint, so gates reviewed on the full copy stay valid.
 WITHHELD_MANIFEST = "data/papers/EXCLUDED.csv"  # relative to appendix/
 WITHHELD_COLS: tuple[str, ...] = ("file", "sha256", "reason")
+MANIFEST_SUFFIX = ".manifest.json"
+
+
+def manifest_filename(claim_id: str) -> str:
+    """Deterministic, path-safe filename ``<safe_claim_id>.manifest.json`` under ``appendix/data/``."""
+    import re
+
+    cleaned = re.sub(r"[^A-Za-z0-9_.-]+", "_", claim_id.strip())
+    while ".." in cleaned:
+        cleaned = cleaned.replace("..", "_")
+    cleaned = cleaned.strip("._-")
+    return f"{cleaned or 'claim'}{MANIFEST_SUFFIX}"
+
+
+def normalize_data_rel(raw_rel: str) -> str:
+    """Normalize and validate a relative path under ``appendix/data/`` (rejecting traversal/absolute paths)."""
+    import re
+    from pathlib import PurePosixPath
+
+    stripped = raw_rel.strip()
+    if not stripped or chr(0) in stripped or stripped.startswith(("/", "\\")) or re.match(r"^[A-Za-z]:", stripped):
+        raise ValueError(f"Invalid relative data path: {raw_rel!r}")
+    norm = stripped.replace("\\", "/")
+    if ".." in PurePosixPath(norm).parts:
+        raise ValueError(f"Path traversal ('..') is not allowed in data file path: {raw_rel!r}")
+    norm = re.sub(r"^(?:\./)+", "", norm)
+    clean = PurePosixPath(norm).as_posix()
+    if not clean or clean == ".":
+        raise ValueError(f"Invalid relative data path: {raw_rel!r}")
+    return clean
+
+
+def compute_manifest_sha256(pairs: list[tuple[str, str]] | tuple[tuple[str, str], ...]) -> str:
+    """Canonical SHA-256 over sorted ``(relative_path, sha256)`` manifest entries."""
+    import hashlib
+
+    ordered = sorted((name, sha.lower()) for name, sha in pairs)
+    return hashlib.sha256("\n".join(f"{name}:{sha}" for name, sha in ordered).encode("utf-8")).hexdigest()
 
 
 def read_withheld(appendix_dir: object) -> dict[str, str]:

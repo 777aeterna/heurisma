@@ -45,11 +45,11 @@ RETRY_STATUS = {408, 425, 429, 500, 502, 503, 504}
 MAX_BYTES_DEFAULT = 50 * 1024 * 1024
 # A credential in a query string (an API key, a contact address) must never reach a log: the connector passes its own
 # redacted ``log_url``; for any other caller the same pattern is the default. ``providers.base.redact`` reuses it.
-# A name may carry a prefix (``client_secret``, ``refresh_token``, ``x-api-key``); so may a cursor (``next_page_token``), which
-# is redacted too, the safe side. ``pageToken`` is not. The lookbehind lets a match start only at the head of a name, which
-# keeps the scan linear.
+# A name may carry a prefix (``client_secret``, ``refresh_token``, ``x-api-key``); cursors such as ``next_page_token``
+# and ``pageToken``, plus bare ``key`` and ``auth``, are redacted on the safe side. The lookbehind lets a match start
+# only at the head of a name, which keeps the scan linear.
 QUERY_SECRET = re.compile(
-    r"(?i)(?<![A-Za-z0-9_-])((?:[A-Za-z0-9]*[_-])*(?:api[_-]?key|access[_-]?token|auth[_-]?token|token|secret|password|passwd|mailto|email|sig|signature))"
+    r"(?i)(?<![A-Za-z0-9_-])((?:[A-Za-z0-9]*[_-])*(?:api[_-]?key|access[_-]?token|auth[_-]?token|page[_-]?token|token|secret|password|passwd|mailto|email|sig|signature)|key|auth)"
     r"=([^&\s\"']+)"
 )
 # ``scheme://user:pass@`` anywhere in free text (an exception message): allow ``?``/``#`` when a ``:`` user/pass separator is present before ``?``/``#``, else stop at ``?``/``#`` so query emails are untouched.

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import functools
+import math
 import re
 from typing import Any
 
@@ -15,6 +16,7 @@ from checks.common import (
 from checks.prereg import _canon_number, _plain_readings
 
 _HAY_NUMBER_RE = re.compile(r"[+\-−]?\d+(?:[.,]\d+)*")
+_HAY_FLOAT_TOKEN_RE = re.compile(r"[+\-−]?\d+(?:[.,]\d+)*%?")
 
 
 def _signed_values(token: str) -> set[str]:
@@ -30,13 +32,88 @@ def _hay_values(hay_raw: str) -> frozenset[str]:
     return frozenset(v for m in _HAY_NUMBER_RE.finditer(hay_raw) for v in _signed_values(m.group(0)))
 
 
+def _parse_decimal_candidates(token: str) -> tuple[list[tuple[float, int]], bool, str] | None:
+    """Return ``([(value, decimal_places), ...], is_pct, sign)`` for a numeric token, or ``None``."""
+    s = token.strip().replace("−", "-")
+    is_pct = s.endswith("%")
+    if is_pct:
+        s = s[:-1]
+    sign = "-" if s.startswith("-") else ("+" if s.startswith("+") else "")
+    digits = s.lstrip("+-")
+    if not digits:
+        return None
+    parsed: list[tuple[float, int]] = []
+    for reading in _plain_readings(digits):
+        frac_len = len(reading.split(".", 1)[1]) if "." in reading else 0
+        try:
+            val = float(sign + reading)
+        except ValueError:
+            continue
+        if math.isfinite(val):
+            parsed.append((val, frac_len))
+    return (parsed, is_pct, sign) if parsed else None
+
+
+def _sign_matches(val: float, sign: str, h: float) -> bool:
+    if val > 0.0:
+        return h > 0.0
+    if val < 0.0:
+        return h < 0.0
+    if sign == "-":
+        return h <= 0.0
+    if sign == "+":
+        return h >= 0.0
+    return True
+
+
+def _matches_with_rounding(token: str, hay_floats: tuple[float, ...]) -> bool:
+    """Accept a decimal/percentage token (d >= 1 displayed decimals) within +/-0.5 ULP of any haystack float."""
+    info = _parse_decimal_candidates(token)
+    if info is None:
+        return False
+    parsed, is_pct, sign = info
+    for val, decimals in parsed:
+        if decimals < 1:
+            continue
+        tol = 0.5 * (10 ** (-decimals)) + 1e-12
+        for h in hay_floats:
+            if not math.isfinite(h):
+                continue
+            if _sign_matches(val, sign, h) and abs(val - h) <= tol:
+                return True
+            if is_pct:
+                h_pct = h * 100.0
+                if _sign_matches(val, sign, h_pct) and abs(val - h_pct) <= tol:
+                    return True
+    return False
+
+
+@functools.lru_cache(maxsize=8)
+def _hay_floats_split(hay_raw: str) -> tuple[tuple[float, ...], tuple[float, ...]]:
+    """Extract ``(plain_and_fraction_floats, explicit_pct_floats)`` from ``hay_raw``."""
+    plain_vals: list[float] = []
+    pct_vals: list[float] = []
+    for m in _HAY_FLOAT_TOKEN_RE.finditer(hay_raw):
+        info = _parse_decimal_candidates(m.group(0))
+        if info is None:
+            continue
+        parsed, tok_is_pct, _ = info
+        for val, _ in parsed:
+            if tok_is_pct:
+                pct_vals.append(val)
+                plain_vals.append(val / 100.0)
+            else:
+                plain_vals.append(val)
+    return tuple(plain_vals), tuple(pct_vals)
+
+
 _TABLE_SKIP_RE = re.compile(
     r"\{\{[^}]+\}\}|\[@[^\]]+\]|(?:Section|Secci[oó]n|§)\s*\d+(?:\.\d+)*"
     r"|\bTier\s*[123]\b|\bN-[12]\b|\b\d+(?:/\d+)?\s*(?:kV|MW|GW|MWh|GWh|Hz)\b"
     r"|\b\d{4}-\d{2}(?:-\d{2})?\b",
     re.IGNORECASE,
 )
-_TABLE_STAT_RE = re.compile(r"(?<![\w.])(?:[+\-−]\d+(?:[.,]\d+)?%?|\d+[.,]\d+%?|\d+%)")
+_TABLE_STAT_RE = re.compile(r"(?<![\w.])(?:[+\-−]\d+(?:[.,]\d+)*%?|\d+(?:[.,]\d+)+%?|\d+%)")
 
 
 def _closure_haystack(output_text: str, numbers_data: dict[str, Any] | None) -> tuple[str, str]:
@@ -65,6 +142,11 @@ def _untraced_in(text: str, hay_raw: str, hay_norm: str, seen: set[str]) -> list
             continue
         candidates = {tok, norm, bare, bare.replace(".", ",")}
         if _signed_values(tok) & _hay_values(hay_raw):  # the same value, formatted differently (1,024 = 1024; 2.00 = 2.0000)
+            continue
+        plain_floats, pct_floats = _hay_floats_split(hay_raw)
+        if _matches_with_rounding(tok, plain_floats) or (
+            tok.endswith("%") and pct_floats and _matches_with_rounding(tok[:-1], pct_floats)
+        ):
             continue
         if any(
             re.search(rf"(?<![\d.,]){re.escape(c)}(?!\d)", hay_raw) or re.search(rf"(?<![\d.,]){re.escape(c)}(?!\d)", hay_norm)
@@ -147,10 +229,18 @@ _VERDICT_EXPONENT_RE = re.compile(
 )
 _VERDICT_COMPOUND_RE = re.compile(r"(?<![\w.])\d+(?:[.,]\d+)?[-–][^\W\d_][\w-]*")
 _VERDICT_FUNC_INDEX_RE = re.compile(r"\b[A-Za-z][A-Za-z0-9_]*\(\s*[A-Za-z][A-Za-z0-9_]*\s*[+\-−]\s*\d+\s*\)")
+_VERDICT_LABEL_RE = re.compile(
+    r"(?:\b(?:Lean|Python|Stage|Level|Tier|Section|Secci[oó]n|Nivel|Etapa|Phase|Fase|Step|Check|Table|Tabla|Figure|Figura|Reviewer)\s*#?\s*|§\s*)\d+(?:\.\d+)*\b",
+    re.IGNORECASE,
+)
+_VERDICT_MATH_CONST_RE = re.compile(
+    r"(?:\b\d+(?:[.,]\d+)?\s*(?:[*·×]\s*)?)?(?<![A-Za-z0-9_])(?:ln|log(?:_?(?:2|10)|₂|₁₀)?|sqrt)\s*(?:\(\s*\d+(?:[.,]\d+)?\s*\)|\s+\d+(?:[.,]\d+)?\b)",
+    re.IGNORECASE,
+)
 
 
 def _verdict_stats(verdict: str) -> tuple[int, int]:
-    """(sentences, numbers) of a calibrated verdict, ignoring citations, tags, years, exponents, compound modifiers, and algebraic function indices."""
+    """(sentences, numbers) of a calibrated verdict, ignoring citations, tags, years, exponents, compound modifiers, algebraic indices, version/section labels, and log/sqrt constants."""
     body = re.sub(r"\[@[^\]]+\]", "", verdict)
     body = re.sub(r"`?\[(?:Strong|Moderate|Preliminary|Speculative|Fuerte|Moderada|Preliminar|Especulativa)\]`?", "", body)
     markers = len(NUM_MARKER_RE.findall(body))
@@ -158,6 +248,8 @@ def _verdict_stats(verdict: str) -> tuple[int, int]:
     plain_for_nums = _VERDICT_EXPONENT_RE.sub("", plain)
     plain_for_nums = _VERDICT_COMPOUND_RE.sub("", plain_for_nums)
     plain_for_nums = _VERDICT_FUNC_INDEX_RE.sub("", plain_for_nums)
+    plain_for_nums = _VERDICT_LABEL_RE.sub(" ", plain_for_nums)
+    plain_for_nums = _VERDICT_MATH_CONST_RE.sub(" ", plain_for_nums)
     numbers = [n for n in _VERDICT_NUMBER_RE.findall(plain_for_nums) if not re.fullmatch(r"(?:19|20)\d\d", n)]
     sentences = [x for x in _VERDICT_SENTENCE_RE.split(plain.strip()) if x.strip()]
     return len(sentences), len(numbers) + markers

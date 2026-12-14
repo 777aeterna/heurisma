@@ -405,20 +405,28 @@ def buckingham_pi(
 
 
 # ---------------------------------------------------------------- symbolic discovery engine
-def _solve_linear(design: list[list[float]], rhs: list[float], ridge: float = 1e-10) -> list[float] | None:
-    """Solve normal equations (X^T X + ridge*I) beta = X^T y via partial-pivoting Gaussian elimination."""
+def _solve_linear(
+    design: list[list[float]],
+    rhs: list[float],
+    ridge: float = 1e-10,
+    weights: list[float] | None = None,
+) -> list[float] | None:
+    """Solve normal equations (X^T W X + ridge*I) beta = X^T W y via partial-pivoting Gaussian elimination."""
     n = len(design)
     if n == 0 or len(rhs) != n:
+        return None
+    if weights is not None and len(weights) != n:
         return None
     p = len(design[0])
     ata = [[0.0] * p for _ in range(p)]
     aty = [0.0] * p
-    for row, y_val in zip(design, rhs):
+    for idx, (row, y_val) in enumerate(zip(design, rhs)):
+        w = 1.0 if weights is None else weights[idx]
         for i in range(p):
-            ri = row[i]
-            aty[i] += ri * y_val
+            wri = w * row[i]
+            aty[i] += wri * y_val
             for j in range(i, p):
-                ata[i][j] += ri * row[j]
+                ata[i][j] += wri * row[j]
     for i in range(p):
         for j in range(i):
             ata[i][j] = ata[j][i]
@@ -444,17 +452,34 @@ def _solve_linear(design: list[list[float]], rhs: list[float], ridge: float = 1e
     return sol
 
 
-def _bic(y_true: list[float], y_pred: list[float], k_eff: float) -> float:
+def _bic(
+    y_true: list[float],
+    y_pred: list[float],
+    k_eff: float,
+    weights: list[float] | None = None,
+) -> float:
     """Additive Gaussian likelihood BIC evaluated strictly on the original target y-scale."""
     n = len(y_true)
-    rss = sum((a - b) ** 2 for a, b in zip(y_true, y_pred))
-    mse = max(rss / max(n, 1), 1e-30)
+    if weights is None:
+        rss = sum((a - b) ** 2 for a, b in zip(y_true, y_pred))
+        mse = max(rss / max(n, 1), 1e-30)
+    else:
+        w_sum = max(sum(weights), 1e-30)
+        wrss = sum(w * (a - b) ** 2 for w, a, b in zip(weights, y_true, y_pred))
+        mse = max(wrss / w_sum, 1e-30)
     return n * math.log(mse) + k_eff * math.log(max(n, 2))
 
 
-def _rmse(y_true: list[float], y_pred: list[float]) -> float:
+def _rmse(
+    y_true: list[float],
+    y_pred: list[float],
+    weights: list[float] | None = None,
+) -> float:
     n = len(y_true)
-    return math.sqrt(sum((a - b) ** 2 for a, b in zip(y_true, y_pred)) / max(n, 1))
+    if weights is None:
+        return math.sqrt(sum((a - b) ** 2 for a, b in zip(y_true, y_pred)) / max(n, 1))
+    w_sum = max(sum(weights), 1e-30)
+    return math.sqrt(sum(w * (a - b) ** 2 for w, a, b in zip(weights, y_true, y_pred)) / w_sum)
 
 
 def _r2_detailed(y_true: list[float], y_pred: list[float]) -> tuple[float, float, bool]:
@@ -894,6 +919,137 @@ def _validate_falsifier_tolerance(falsifier_tolerance: float | None) -> float | 
     return tol_val
 
 
+def _invariant_surrogate_null(
+    cleaned: list[dict[str, float]],
+    train_len: int,
+    predictors: list[str],
+    anchor: str,
+    others: list[str],
+    best: dict[str, Any],
+    seed: int,
+    eval_invariant: Callable[[list[dict[str, float]], Callable[[dict[str, float]], float], float], tuple[float, float]],
+    make_mono_fn: Callable[[dict[str, float]], Any],
+    make_lin_fn: Callable[[dict[str, float]], Any],
+    anchor_scale: float,
+) -> float:
+    rng = random.Random(seed)
+    surrogate_cvs: list[float] = []
+    for _ in range(20):
+        shuffled_rows = [dict(r) for r in cleaned]
+        for p in others:
+            col_vals = [r[p] for r in cleaned]
+            rng.shuffle(col_vals)
+            for i, val in enumerate(col_vals):
+                shuffled_rows[i][p] = val
+        s_tr, s_ho = shuffled_rows[:train_len], shuffled_rows[train_len:]
+        if best["family"] == "monomial_invariant":
+            exps = {p: float(Fraction(best["exponents"][p])) for p in predictors}
+            cv_s, _ = eval_invariant(s_ho, make_mono_fn(exps), 1e-12)
+            if math.isfinite(cv_s):
+                surrogate_cvs.append(cv_s)
+        else:
+            s_des = [[1.0] + [r[p] for p in others] for r in s_tr]
+            s_rhs = [-r[anchor] for r in s_tr]
+            s_b = _solve_linear(s_des, s_rhs)
+            if s_b is not None:
+                w_s = {anchor: 1.0, **{p: s_b[i + 1] for i, p in enumerate(others)}}
+                cv_s, _ = eval_invariant(s_ho, make_lin_fn(w_s), anchor_scale)
+                if math.isfinite(cv_s):
+                    surrogate_cvs.append(cv_s)
+    return statistics.median(surrogate_cvs) if surrogate_cvs else 1.0
+
+
+def _build_invariant_payload(
+    *,
+    cleaned: list[dict[str, float]],
+    train: list[dict[str, float]],
+    holdout: list[dict[str, float]],
+    predictors: list[str],
+    units: dict[str, str] | None,
+    source_ids: list[str] | None,
+    sort_col: str,
+    holdout_mode: str,
+    raw_candidates: list[dict[str, Any]],
+    candidates: list[dict[str, Any]],
+    all_candidates: list[dict[str, Any]],
+    best: dict[str, Any],
+    null_cv: float,
+    beats_null: bool,
+    falsifier_at: dict[str, float] | None,
+    falsifier_tolerance: float | None,
+) -> dict[str, Any]:
+    inv_warnings: list[str] = []
+    ho_rmse = float(best["holdout_rmse"])
+    explicit_tol = _validate_falsifier_tolerance(falsifier_tolerance)
+    if explicit_tol is not None:
+        falsifier_tol = explicit_tol
+        tolerance_source = "explicit"
+    else:
+        falsifier_tol = max(ho_rmse * 3.0, 1e-6)
+        tolerance_source = "auto"
+    const_abs = 1.0
+    best_params = best.get("parameters")
+    if isinstance(best_params, dict):
+        try:
+            c = float(best_params.get("constant", 0.0))
+        except (TypeError, ValueError):
+            c = 0.0
+        if c != 0.0 and math.isfinite(c):
+            const_abs = abs(c)
+    if const_abs > 0.0:
+        ulp_rel = 100.0 * math.ulp(const_abs) / const_abs
+        if falsifier_tol < ulp_rel:
+            inv_warnings.append(
+                f"Invariant falsifier tolerance {falsifier_tol:.3g} (relative SD) is below ~100 ULP of the "
+                f"invariant constant ({const_abs:.6g}); the tolerance is at machine precision."
+            )
+
+    sort_min = min(r[sort_col] for r in cleaned)
+    sort_max = max(r[sort_col] for r in cleaned)
+    falsifier_point: dict[str, float] = {
+        p: float(statistics.median(r[p] for r in train)) for p in predictors
+    }
+    falsifier_point[sort_col] = float(sort_max * 1.5 if sort_max > 0 else sort_max + 1.0)
+    if falsifier_at:
+        for fk, fv in falsifier_at.items():
+            if fk not in predictors:
+                raise ConjectureError(f"falsifier_at column {fk!r} is not in predictors {predictors!r}.")
+            falsifier_point[fk] = float(fv)
+    point_str = ", ".join(f"{p}={falsifier_point[p]:.4g}" for p in predictors)
+
+    return {
+        "target": "__invariant__",
+        "predictors": list(predictors),
+        "units": dict(units) if units is not None else None,
+        "source_ids": [str(s).strip() for s in (source_ids or []) if str(s).strip()],
+        "likelihood_scale": "invariant_relative_sd",
+        "n_candidates_evaluated": len(raw_candidates),
+        "sort_by": sort_col,
+        "holdout_mode": holdout_mode,
+        "train_count": len(train),
+        "holdout_count": len(holdout),
+        "null_holdout_rmse": _num(float(null_cv)),
+        "beats_null": beats_null,
+        "warnings": inv_warnings,
+        "candidates": candidates,
+        "all_candidates": all_candidates,
+        "pareto_frontier": _pareto_frontier_internal(candidates),
+        "falsifier_point": falsifier_point,
+        "falsifier_struct": {
+            "at": dict(falsifier_point),
+            "predicted": _invariant_constant(best),
+            "tolerance": _num(falsifier_tol),
+            "tolerance_source": tolerance_source,
+            "relative": True,
+        },
+        "falsifier_prediction": (
+            f"Along an independent trajectory outside {sort_col} in [{sort_min:.4g}, {sort_max:.4g}] "
+            f"(falsifier point: {point_str}), "
+            f"invariant '{best['expr']}' must hold within relative SD <= {falsifier_tol:.4g}."
+        ),
+    }
+
+
 def _discover_invariants(
     rows: list[dict[str, Any]],
     predictors: list[str],
@@ -1088,109 +1244,29 @@ def _discover_invariants(
     candidates = all_candidates[:6]
 
     best = candidates[0]
-    rng = random.Random(seed)
-    surrogate_cvs: list[float] = []
-    for _ in range(20):
-        shuffled_rows = [dict(r) for r in cleaned]
-        for p in others:
-            col_vals = [r[p] for r in cleaned]
-            rng.shuffle(col_vals)
-            for i, val in enumerate(col_vals):
-                shuffled_rows[i][p] = val
-        s_tr, s_ho = shuffled_rows[: len(train)], shuffled_rows[len(train) :]
-        if best["family"] == "monomial_invariant":
-            exps = {p: float(Fraction(best["exponents"][p])) for p in predictors}
-            cv_s, _ = eval_invariant(s_ho, _make_mono_fn(exps), 1e-12)
-            if math.isfinite(cv_s):
-                surrogate_cvs.append(cv_s)
-        else:
-            s_des = [[1.0] + [r[p] for p in others] for r in s_tr]
-            s_rhs = [-r[anchor] for r in s_tr]
-            s_b = _solve_linear(s_des, s_rhs)
-            if s_b is not None:
-                w_s = {anchor: 1.0, **{p: s_b[i + 1] for i, p in enumerate(others)}}
-                cv_s, _ = eval_invariant(s_ho, _make_lin_fn(w_s), anchor_scale)
-                if math.isfinite(cv_s):
-                    surrogate_cvs.append(cv_s)
-    null_cv = statistics.median(surrogate_cvs) if surrogate_cvs else 1.0
+    null_cv = _invariant_surrogate_null(
+        cleaned, len(train), predictors, anchor, others, best, seed,
+        eval_invariant, _make_mono_fn, _make_lin_fn, anchor_scale,
+    )
     beats_null = bool(best["holdout_rmse"] < min(0.15, 0.2 * null_cv))
-
-    # N3: the falsifier tolerance is RELATIVE. The invariant metric is already a relative SD
-    # (sd/mean), so the floor is a documented relative-SD floor (1e-6), never a unitful absolute
-    # 1e-4. Warn when that tolerance is thinner than ~100 ULP of the invariant constant.
-    inv_warnings: list[str] = []
-    ho_rmse = float(best["holdout_rmse"])
-    explicit_tol = _validate_falsifier_tolerance(falsifier_tolerance)
-    if explicit_tol is not None:
-        falsifier_tol = explicit_tol
-        tolerance_source = "explicit"
-    else:
-        falsifier_tol = max(ho_rmse * 3.0, 1e-6)
-        tolerance_source = "auto"
-    const_abs = 1.0
-    best_params = best.get("parameters")
-    if isinstance(best_params, dict):
-        try:
-            c = float(best_params.get("constant", 0.0))
-        except (TypeError, ValueError):
-            c = 0.0
-        if c != 0.0 and math.isfinite(c):
-            const_abs = abs(c)
-    if const_abs > 0.0:
-        ulp_rel = 100.0 * math.ulp(const_abs) / const_abs
-        if falsifier_tol < ulp_rel:
-            inv_warnings.append(
-                f"Invariant falsifier tolerance {falsifier_tol:.3g} (relative SD) is below ~100 ULP of the "
-                f"invariant constant ({const_abs:.6g}); the tolerance is at machine precision."
-            )
-
-    # DIS-2: use the observed min/max of the sort column, not the input-ordered first/last rows.
-    sort_min = min(r[sort_col] for r in cleaned)
-    sort_max = max(r[sort_col] for r in cleaned)
-
-    # DIS-4: build a falsifier point for schema parity with discover; honor --falsifier-at when given.
-    falsifier_point: dict[str, float] = {
-        p: float(statistics.median(r[p] for r in train)) for p in predictors
-    }
-    falsifier_point[sort_col] = float(sort_max * 1.5 if sort_max > 0 else sort_max + 1.0)
-    if falsifier_at:
-        for fk, fv in falsifier_at.items():
-            if fk not in predictors:
-                raise ConjectureError(f"falsifier_at column {fk!r} is not in predictors {predictors!r}.")
-            falsifier_point[fk] = float(fv)
-    point_str = ", ".join(f"{p}={falsifier_point[p]:.4g}" for p in predictors)
-
-    return {
-        "target": "__invariant__",
-        "predictors": list(predictors),
-        "units": dict(units) if units is not None else None,
-        "source_ids": [str(s).strip() for s in (source_ids or []) if str(s).strip()],
-        "likelihood_scale": "invariant_relative_sd",
-        "n_candidates_evaluated": len(raw_candidates),
-        "sort_by": sort_col,
-        "holdout_mode": holdout_mode,
-        "train_count": len(train),
-        "holdout_count": len(holdout),
-        "null_holdout_rmse": _num(float(null_cv)),
-        "beats_null": beats_null,
-        "warnings": inv_warnings,
-        "candidates": candidates,
-        "all_candidates": all_candidates,
-        "pareto_frontier": _pareto_frontier_internal(candidates),
-        "falsifier_point": falsifier_point,
-        "falsifier_struct": {
-            "at": dict(falsifier_point),
-            "predicted": _invariant_constant(best),
-            "tolerance": _num(falsifier_tol),
-            "tolerance_source": tolerance_source,
-            "relative": True,
-        },
-        "falsifier_prediction": (
-            f"Along an independent trajectory outside {sort_col} in [{sort_min:.4g}, {sort_max:.4g}] "
-            f"(falsifier point: {point_str}), "
-            f"invariant '{best['expr']}' must hold within relative SD <= {falsifier_tol:.4g}."
-        ),
-    }
+    return _build_invariant_payload(
+        cleaned=cleaned,
+        train=train,
+        holdout=holdout,
+        predictors=predictors,
+        units=units,
+        source_ids=source_ids,
+        sort_col=sort_col,
+        holdout_mode=holdout_mode,
+        raw_candidates=raw_candidates,
+        candidates=candidates,
+        all_candidates=all_candidates,
+        best=best,
+        null_cv=null_cv,
+        beats_null=beats_null,
+        falsifier_at=falsifier_at,
+        falsifier_tolerance=falsifier_tolerance,
+    )
 
 
 def _is_candidate_dimensionally_consistent(
@@ -1301,289 +1377,22 @@ def _make_log_scale_mono_pred(
     return _pred
 
 
-def discover_laws(
-    rows: list[dict[str, float]],
+
+def _add_pi_candidates(
+    *,
+    pi_groups: list[dict[str, Any]] | None,
+    cleaned: list[dict[str, float]],
+    train: list[dict[str, float]],
+    y_tr: list[float],
     target: str,
     predictors: list[str],
-    *,
-    units: dict[str, str] | None = None,
-    holdout_mode: str = "tail",
-    holdout_fraction: float = 0.25,
-    sort_by: str | None = None,
-    snap_rationals: bool = True,
-    max_denom: int = 8,
-    seed: int = 0,
-    source_ids: list[str] | None = None,
-    falsifier_at: dict[str, float] | None = None,
-    scale: str = "linear",
-    falsifier_tolerance: float | None = None,
-) -> dict[str, Any]:
-    """Discover parsimonious candidate laws using internal validation inside train and a single sealed holdout check."""
-    if scale not in ("linear", "log"):
-        raise ConjectureError(f"Unsupported scale {scale!r}; use 'linear' or 'log'.")
-    explicit_tol = _validate_falsifier_tolerance(falsifier_tolerance)
-    if not predictors:
-        raise ConjectureError("predictors must contain at least one column name.")
-    if target == "__invariant__":
-        if scale != "linear":
-            raise ConjectureError("Cannot use --scale log with __invariant__ discovery.")
-        return _discover_invariants(
-            rows,
-            predictors,
-            holdout_mode=holdout_mode,
-            holdout_fraction=holdout_fraction,
-            sort_by=sort_by,
-            snap_rationals=snap_rationals,
-            max_denom=max_denom,
-            seed=seed,
-            units=units,
-            source_ids=source_ids,
-            falsifier_at=falsifier_at,
-            falsifier_tolerance=explicit_tol,
-        )
-    if target in predictors:
-        raise ConjectureError(f"target {target!r} cannot also appear in predictors.")
-
-    all_cols = list(predictors) + [target]
-    clean_cols = list(all_cols) + ([sort_by] if sort_by and sort_by not in all_cols else [])
-    cleaned = _clean_rows(rows, clean_cols)
-    is_log_scale = scale == "log"
-    if is_log_scale and not all(r[target] > 0.0 for r in cleaned):
-        raise ConjectureError("Cannot use --scale log when target contains non-positive values.")
-    y_all = [r[target] for r in cleaned]
-    # DIS-12: use the same RELATIVE zero-variance threshold as the predictor guard below.
-    if max(y_all) - min(y_all) <= 1e-15 * max(1.0, abs(y_all[0])):
-        raise ConjectureError(f"Target column {target!r} has zero variance.")
-
-    pi_groups: list[dict[str, Any]] | None = None
-    parsed_units: dict[str, tuple[Fraction, ...]] | None = None
-    if units is not None:
-        missing_u = [c for c in all_cols if c not in units]
-        if missing_u:
-            raise UnitError(f"Missing unit specification for column(s): {', '.join(missing_u)}.")
-        parsed_units = {c: parse_unit(units[c]) for c in all_cols}
-        pred_units = {p: units[p] for p in predictors}
-        pi_groups = buckingham_pi(pred_units, target=f"{target}={units[target]}")
-
-    train, holdout, sort_col = _split_train_holdout(
-        cleaned,
-        holdout_mode=holdout_mode,
-        holdout_fraction=holdout_fraction,
-        sort_by=sort_by,
-        default_sort=predictors[0],
-        seed=seed,
-    )
-    warnings_list: list[str] = []
-    if holdout_mode == "random" and sort_col in cleaned[0]:
-        sort_seq = [r[sort_col] for r in cleaned]
-        n_distinct_sort = len(set(sort_seq))
-        is_mono_inc = all(sort_seq[i] <= sort_seq[i + 1] for i in range(len(sort_seq) - 1))
-        is_mono_dec = all(sort_seq[i] >= sort_seq[i + 1] for i in range(len(sort_seq) - 1))
-        if (is_mono_inc or is_mono_dec) and n_distinct_sort >= 8:
-            warnings_list.append(
-                f"holdout_mode='random' on monotonically ordered data ('{sort_col}') "
-                "interpolates within the observed range and can accept wrong scaling laws; "
-                "use --holdout-mode tail to test extrapolation."
-            )
-    if len(train) < 10:
-        warnings_list.append(
-            f"Small training partition (train_count={len(train)}, fewer than 10 rows; holdout_count={len(holdout)}); "
-            f"cross-validation and holdout metrics have high sampling variance."
-        )
-
-    varying_predictors: list[str] = []
-    for p in predictors:
-        p_vals = [r[p] for r in train]
-        if max(p_vals) - min(p_vals) <= 1e-15 * max(1.0, abs(p_vals[0])):
-            warnings_list.append(
-                f"Predictor {p!r} has zero variance on the training partition; its exponent cannot be identified from data alone (only by dimensional constraint)."
-            )
-        else:
-            varying_predictors.append(p)
-    # DIS-3: never re-include constant predictors. If nothing varies, fit only the null model
-    # (and the dimensional Pi families when --units is given) instead of emitting spurious slopes.
-    if not varying_predictors:
-        warnings_list.append(
-            "All predictors have zero variance on the training partition; only the null model "
-            "(and dimensional Pi families, if --units is given) will be fitted."
-        )
-    free_predictors = list(varying_predictors)
-
-    n_folds = min(5, max(2, len(train) // 2))
-    folds: list[tuple[list[dict[str, float]], list[float], list[dict[str, float]], list[int]]] = []
-    for fi in range(n_folds):
-        lo = (fi * len(train)) // n_folds
-        hi = ((fi + 1) * len(train)) // n_folds
-        if hi <= lo:
-            continue
-        f_tr = train[:lo] + train[hi:]
-        f_va = train[lo:hi]
-        if len(f_tr) >= 3 and len(f_va) >= 1:
-            folds.append((f_tr, [r[target] for r in f_tr], f_va, list(range(lo, hi))))
-
-    y_tr = [r[target] for r in train]
-    y_ho = [r[target] for r in holdout]
-    score_y_all = [math.log10(v) for v in y_all] if is_log_scale else y_all
-    score_y_tr = [math.log10(v) for v in y_tr] if is_log_scale else y_tr
-    score_y_ho = [math.log10(v) for v in y_ho] if is_log_scale else y_ho
-    mean_tr_init = sum(score_y_tr) / len(score_y_tr)
-    ho_fallback_rmse = max(_rmse(score_y_ho, [mean_tr_init] * len(score_y_ho)) * 1e6, 1.0)
-
-    # DIS-1: with train_count 4-5 the k-fold loop above can silently skip folds (len(f_tr) < 3),
-    # leaving oof_preds at 0.0 sentinels for uncovered rows. Fall back to leave-one-out so every
-    # training row receives exactly one out-of-fold prediction; never rank against an all-zero vector.
-    covered = {idx for _, _, _, idxs in folds for idx in idxs}
-    if covered != set(range(len(train))):
-        warnings_list.append(
-            f"k-fold cross-validation could not cover all {len(train)} training rows "
-            f"(covered {len(covered)}); falling back to leave-one-out so out-of-fold metrics stay well-defined."
-        )
-        folds = [
-            (train[:i] + train[i + 1 :], y_tr[:i] + y_tr[i + 1 :], [train[i]], [i])
-            for i in range(len(train))
-        ]
-
-    raw_candidates: list[dict[str, Any]] = []
-
-    def evaluate_and_add(
-        family: str,
-        fit_fn: Callable[[list[dict[str, float]], list[float]], tuple[str, Callable[[dict[str, float]], float], dict[str, str], dict[str, float]] | None],
-        complexity_k: int,
-        k_eff: float,
-        *,
-        involved_predictors: list[str] | None = None,
-        denom_col: str | None = None,
-    ) -> None:
-        full_fit = fit_fn(train, y_tr)
-        if full_fit is None:
-            return
-        expr, pred_fn_full, exps, params = full_fit
-        oof_preds = [0.0] * len(train)
-        for f_tr, f_y, f_va, idxs in folds:
-            fold_fit = fit_fn(f_tr, f_y)
-            if fold_fit is None:
-                return
-            _, fn_fold, _, _ = fold_fit
-            try:
-                for idx_local, row_va in zip(idxs, f_va):
-                    oof_preds[idx_local] = fn_fold(row_va)
-            except (ValueError, ZeroDivisionError, OverflowError):
-                return
-        try:
-            pred_tr = [pred_fn_full(r) for r in train]
-        except (ValueError, ZeroDivisionError, OverflowError):
-            return
-        if any(isinstance(v, complex) or not math.isfinite(v) for v in oof_preds) or any(
-            isinstance(v, complex) or not math.isfinite(v) for v in pred_tr
-        ):
-            return
-        if is_log_scale and (any(v <= 0.0 for v in oof_preds) or any(v <= 0.0 for v in pred_tr)):
-            return
-        score_oof = [math.log10(v) for v in oof_preds] if is_log_scale else oof_preds
-        score_pred_tr = [math.log10(v) for v in pred_tr] if is_log_scale else pred_tr
-
-        # Holdout is evaluated AFTER candidate admissibility is decided solely on train/oof (never filters raw_candidates!)
-        holdout_valid = True
-        score_pred_ho: list[float] = []
-        try:
-            pred_ho = [pred_fn_full(r) for r in holdout]
-            if any(
-                isinstance(v, complex) or not math.isfinite(v) or (is_log_scale and v <= 0.0)
-                for v in pred_ho
-            ):
-                holdout_valid = False
-            elif is_log_scale:
-                score_pred_ho = [math.log10(v) for v in pred_ho]
-            else:
-                score_pred_ho = pred_ho
-        except (TypeError, ValueError, ZeroDivisionError, OverflowError):
-            holdout_valid = False
-
-        tr_bic = _bic(score_y_tr, score_pred_tr, k_eff)
-        val_bic = _bic(score_y_tr, score_oof, k_eff)
-        val_rmse = _rmse(score_y_tr, score_oof)
-        ho_r2_clipped = False
-        ho_r2_raw: float | None = None
-        if holdout_valid:
-            try:
-                ho_rmse = _rmse(score_y_ho, score_pred_ho)
-                ho_r2, raw_r2, ho_r2_clipped = _r2_detailed(score_y_ho, score_pred_ho)
-                if not math.isfinite(ho_rmse):
-                    holdout_valid = False
-                    ho_rmse = ho_fallback_rmse
-                    ho_r2 = -10.0
-                    ho_r2_clipped = False
-                    ho_r2_raw = None
-                else:
-                    ho_r2_raw = _num(raw_r2) if math.isfinite(raw_r2) else None
-            except OverflowError:
-                holdout_valid = False
-                ho_rmse = ho_fallback_rmse
-                ho_r2 = -10.0
-                ho_r2_clipped = False
-                ho_r2_raw = None
-        else:
-            ho_rmse = ho_fallback_rmse
-            ho_r2 = -10.0
-            ho_r2_clipped = False
-            ho_r2_raw = None
-
-        dim_ok = _is_candidate_dimensionally_consistent(
-            family,
-            exps,
-            target,
-            predictors,
-            parsed_units,
-            involved_predictors=involved_predictors,
-        )
-        cand_entry: dict[str, Any] = {
-            "family": family,
-            "expr": expr,
-            "exponents": exps,
-            "parameters": params,
-            "complexity_k": complexity_k,
-            "dimensionally_consistent": dim_ok,
-            "_k_eff": k_eff,
-            "_val_bic": val_bic,
-            "_pred_fn": pred_fn_full,
-            "_pred_tr": pred_tr,
-            "_denom_col": denom_col,
-            "_involved_predictors": list(involved_predictors) if involved_predictors else [],
-            "train_bic": _num(tr_bic),
-            "val_rmse": _num(val_rmse),
-            "holdout_valid": holdout_valid,
-            "holdout_rmse": _num(ho_rmse),
-            "holdout_r2": _num(ho_r2),
-            "holdout_r2_clipped": ho_r2_clipped,
-            "holdout_r2_raw": ho_r2_raw,
-        }
-        raw_candidates.append(cand_entry)
-
-    # Null constant model y = c0 (arithmetic mean for linear scale, geometric mean for log scale)
-    def _fit_null(
-        ds: list[dict[str, float]], ys: list[float]
-    ) -> tuple[str, Callable[[dict[str, float]], float], dict[str, str], dict[str, float]] | None:
-        if is_log_scale:
-            if any(y <= 0.0 for y in ys):
-                return None
-            m_log = sum(math.log10(y) for y in ys) / len(ys)
-            try:
-                m = 10.0 ** m_log
-            except OverflowError:
-                return None
-            if not (math.isfinite(m) and m > 0.0):
-                return None
-        else:
-            m = sum(ys) / len(ys)
-        return f"{target} = {_fmt_num(m)}", (lambda _r, c=m: c), {}, {"c0": _num(m)}
-
-    evaluate_and_add("null_constant", _fit_null, complexity_k=1, k_eff=1.0)
-    null_cand = raw_candidates[0]
-    null_train_bic = float(null_cand["train_bic"])
-    null_val_bic = float(null_cand["_val_bic"])
-    null_val_rmse = float(null_cand["val_rmse"])
-    null_holdout_rmse = float(null_cand["holdout_rmse"])
-
+    is_log_scale: bool,
+    snap_rationals: bool,
+    max_denom: int,
+    warnings_list: list[str],
+    _row_weights: Callable[[list[dict[str, float]]], list[float] | None],
+    evaluate_and_add: Callable[..., None],
+) -> None:
     if pi_groups is not None:
         g0 = pi_groups[0]
         base_exps = {p: -Fraction(g0["exponents"][p]) for p in predictors}
@@ -1650,7 +1459,7 @@ def discover_laws(
                         for r in ds
                     ]
                     rhs = [math.log(y / z) for y, z in zip(ys, z_base)]
-                    beta = _solve_linear(des, rhs)
+                    beta = _solve_linear(des, rhs, weights=_row_weights(ds))
                     if beta is None:
                         return None
                     tot: dict[str, Fraction] = dict(base_exps)
@@ -1687,12 +1496,27 @@ def discover_laws(
 
                 evaluate_and_add("buckingham_pi_power", _fit_pi_power, complexity_k=2, k_eff=2.0)
 
+
+
+def _add_linear_quad_power_candidates(
+    *,
+    train: list[dict[str, float]],
+    y_tr: list[float],
+    target: str,
+    predictors: list[str],
+    free_predictors: list[str],
+    is_log_scale: bool,
+    snap_rationals: bool,
+    max_denom: int,
+    _row_weights: Callable[[list[dict[str, float]]], list[float] | None],
+    evaluate_and_add: Callable[..., None],
+) -> None:
     # B1 fix: ALWAYS evaluate data-driven families on varying predictors alongside Buckingham Pi families
     # 1. Linear models
     for p_col in free_predictors:
         def _make_lin(col: str) -> Callable[[list[dict[str, float]], list[float]], Any]:
             def _fit(ds: list[dict[str, float]], ys: list[float]) -> Any:
-                b = _solve_linear([[1.0, r[col]] for r in ds], ys)
+                b = _solve_linear([[1.0, r[col]] for r in ds], ys, weights=_row_weights(ds))
                 if b is None:
                     return None
                 c0, c1 = b
@@ -1719,7 +1543,7 @@ def discover_laws(
 
                 def _make_lin2(c_a: str, c_b: str) -> Callable[[list[dict[str, float]], list[float]], Any]:
                     def _fit(ds: list[dict[str, float]], ys: list[float]) -> Any:
-                        b = _solve_linear([[1.0, r[c_a], r[c_b]] for r in ds], ys)
+                        b = _solve_linear([[1.0, r[c_a], r[c_b]] for r in ds], ys, weights=_row_weights(ds))
                         if b is None:
                             return None
                         b0, b1, b2 = b
@@ -1747,7 +1571,7 @@ def discover_laws(
                         design = [[1.0, r[col], r[col] ** 2] for r in ds]
                     except OverflowError:
                         return None
-                    b = _solve_linear(design, ys)
+                    b = _solve_linear(design, ys, weights=_row_weights(ds))
                     if b is None:
                         return None
                     c0, c1, c2 = b
@@ -1791,7 +1615,11 @@ def discover_laws(
         for sub_p in subsets:
             def _make_pl_free(cols: list[str]) -> Callable[[list[dict[str, float]], list[float]], Any]:
                 def _fit(ds: list[dict[str, float]], ys: list[float]) -> Any:
-                    b = _solve_linear([[1.0] + [math.log(r[p]) for p in cols] for r in ds], [math.log(y) for y in ys])
+                    b = _solve_linear(
+                        [[1.0] + [math.log(r[p]) for p in cols] for r in ds],
+                        [math.log(y) for y in ys],
+                        weights=_row_weights(ds),
+                    )
                     if b is None:
                         return None
                     alphas = [b[idx + 1] for idx in range(len(cols))]
@@ -1838,6 +1666,7 @@ def discover_laws(
                 b_tr_pl = _solve_linear(
                     [[1.0] + [math.log(r[p]) for p in sub_p] for r in train],
                     [math.log(y) for y in y_tr],
+                    weights=_row_weights(train),
                 )
                 if b_tr_pl is not None:
                     seen_q: set[tuple[Fraction, ...]] = set()
@@ -1897,6 +1726,20 @@ def discover_laws(
                             k_eff=2.0,
                         )
 
+
+
+def _add_asymptotic_and_rational_candidates(
+    *,
+    train: list[dict[str, float]],
+    target: str,
+    free_predictors: list[str],
+    pos_y: bool,
+    is_log_scale: bool,
+    snap_rationals: bool,
+    max_denom: int,
+    _row_weights: Callable[[list[dict[str, float]]], list[float] | None],
+    evaluate_and_add: Callable[..., None],
+) -> None:
     # 3. Shifted asymptotic, inverse-log, and exponential forms (checked on train/ds only!)
     for p_col in free_predictors:
         if all(r[p_col] > 0.0 for r in train):
@@ -1906,7 +1749,7 @@ def discover_laws(
                     lbl = f"-({aq})" if aq.denominator != 1 else f"-{aq.numerator}"
 
                     def _fit(ds: list[dict[str, float]], ys: list[float]) -> Any:
-                        b = _solve_linear([[1.0, r[col] ** (-af)] for r in ds], ys)
+                        b = _solve_linear([[1.0, r[col] ** (-af)] for r in ds], ys, weights=_row_weights(ds))
                         if b is None:
                             return None
                         c0, c1 = b
@@ -1956,7 +1799,7 @@ def discover_laws(
         if all(r[p_col] > 1.05 for r in train):
             def _make_invlog(col: str) -> Callable[[list[dict[str, float]], list[float]], Any]:
                 def _fit(ds: list[dict[str, float]], ys: list[float]) -> Any:
-                    b = _solve_linear([[1.0, 1.0 / math.log(r[col])] for r in ds], ys)
+                    b = _solve_linear([[1.0, 1.0 / math.log(r[col])] for r in ds], ys, weights=_row_weights(ds))
                     if b is None:
                         return None
                     c0, c1 = b
@@ -1987,7 +1830,7 @@ def discover_laws(
                         ml = sum(lvals) / len(lvals)
                         if sum((v - ml) ** 2 for v in lvals) / len(lvals) <= 1e-12:
                             return None
-                        b = _solve_linear([[1.0, lv] for lv in lvals], ys)
+                        b = _solve_linear([[1.0, lv] for lv in lvals], ys, weights=_row_weights(ds))
                         if b is None:
                             return None
                         c0, c1 = b
@@ -2024,7 +1867,7 @@ def discover_laws(
                         mll = sum(llvals) / len(llvals)
                         if sum((v - mll) ** 2 for v in llvals) / len(llvals) <= 1e-12:
                             return None
-                        b = _solve_linear([[1.0, llv] for llv in llvals], ys)
+                        b = _solve_linear([[1.0, llv] for llv in llvals], ys, weights=_row_weights(ds))
                         if b is None:
                             return None
                         c0, c1 = b
@@ -2047,7 +1890,7 @@ def discover_laws(
         if pos_y:
             def _make_exp(col: str) -> Callable[[list[dict[str, float]], list[float]], Any]:
                 def _fit(ds: list[dict[str, float]], ys: list[float]) -> Any:
-                    b = _solve_linear([[1.0, r[col]] for r in ds], [math.log(y) for y in ys])
+                    b = _solve_linear([[1.0, r[col]] for r in ds], [math.log(y) for y in ys], weights=_row_weights(ds))
                     if b is None:
                         return None
                     c1 = b[1]
@@ -2083,7 +1926,7 @@ def discover_laws(
         for p2 in free_predictors[:3]:
             def _make_rat(ca: str, cb: str) -> Callable[[list[dict[str, float]], list[float]], Any]:
                 def _fit(ds: list[dict[str, float]], ys: list[float]) -> Any:
-                    b = _solve_linear([[1.0, r[ca], -y * r[cb]] for r, y in zip(ds, ys)], ys)
+                    b = _solve_linear([[1.0, r[ca], -y * r[cb]] for r, y in zip(ds, ys)], ys, weights=_row_weights(ds))
                     if b is None:
                         return None
                     c0, c1, c2 = b
@@ -2103,6 +1946,25 @@ def discover_laws(
 
             evaluate_and_add("rational_ratio", _make_rat(p1, p2), complexity_k=3, k_eff=3.0, denom_col=p2)
 
+
+
+def _select_and_diagnose_candidates(
+    *,
+    raw_candidates: list[dict[str, Any]],
+    cleaned: list[dict[str, float]],
+    train: list[dict[str, float]],
+    target: str,
+    predictors: list[str],
+    sort_col: str,
+    holdout_mode: str,
+    is_log_scale: bool,
+    score_y_all: list[float],
+    null_val_bic: float,
+    null_val_rmse: float,
+    null_holdout_rmse: float,
+    falsifier_at: dict[str, float] | None,
+    warnings_list: list[str],
+) -> dict[str, Any]:
     raw_non_null = [c for c in raw_candidates if c["family"] != "null_constant"]
     n_candidates_evaluated = len(raw_non_null)
     if n_candidates_evaluated <= 1:
@@ -2273,6 +2135,60 @@ def discover_laws(
                 )
                 warnings_list.append(monotone_tail_baseline_note)
 
+    return {
+        "n_candidates_evaluated": n_candidates_evaluated,
+        "beats_null": beats_null,
+        "ordered_final": ordered_final,
+        "top_pred_fn": top_pred_fn,
+        "all_candidates": all_candidates,
+        "candidates": candidates,
+        "top": top,
+        "windowed_drift": windowed_drift,
+        "windowed_drift_log": windowed_drift_log,
+        "second_best_family": second_best_family,
+        "delta_bic_vs_second": delta_bic_vs_second,
+        "monotone_tail_baseline_note": monotone_tail_baseline_note,
+        "falsifier_point": falsifier_point,
+        "min_sort": min_sort,
+        "max_sort": max_sort,
+    }
+
+
+def _build_discovery_payload(
+    *,
+    sel: dict[str, Any],
+    train: list[dict[str, float]],
+    holdout: list[dict[str, float]],
+    target: str,
+    predictors: list[str],
+    units: dict[str, str] | None,
+    source_ids: list[str] | None,
+    sort_col: str,
+    holdout_mode: str,
+    is_log_scale: bool,
+    score_y_all: list[float],
+    null_train_bic: float,
+    null_val_rmse: float,
+    null_holdout_rmse: float,
+    explicit_tol: float | None,
+    se_col: str | None,
+    noise_floor_se: float | None,
+    warnings_list: list[str],
+) -> dict[str, Any]:
+    n_candidates_evaluated = sel["n_candidates_evaluated"]
+    beats_null = sel["beats_null"]
+    top_pred_fn = sel["top_pred_fn"]
+    all_candidates = sel["all_candidates"]
+    candidates = sel["candidates"]
+    top = sel["top"]
+    windowed_drift = sel["windowed_drift"]
+    windowed_drift_log = sel["windowed_drift_log"]
+    second_best_family = sel["second_best_family"]
+    delta_bic_vs_second = sel["delta_bic_vs_second"]
+    monotone_tail_baseline_note = sel["monotone_tail_baseline_note"]
+    falsifier_point = sel["falsifier_point"]
+    min_sort = sel["min_sort"]
+    max_sort = sel["max_sort"]
     point_str = ", ".join(f"{p}={falsifier_point[p]:.4g}" for p in predictors)
     pred_note = ""
     predicted: float | None = None
@@ -2337,7 +2253,7 @@ def discover_laws(
     if is_log_scale:
         falsifier_struct["scale"] = "log10"
     clean_source_ids = [str(s).strip() for s in (source_ids or []) if str(s).strip()]
-    return {
+    out_payload: dict[str, Any] = {
         "target": target,
         "predictors": list(predictors),
         "units": dict(units) if units is not None else None,
@@ -2365,6 +2281,393 @@ def discover_laws(
         "falsifier_prediction": falsifier,
         "falsifier_struct": falsifier_struct,
     }
+    if se_col is not None:
+        out_payload["se_col"] = se_col
+        out_payload["noise_floor_se"] = _num(noise_floor_se) if noise_floor_se is not None else None
+    return out_payload
+
+
+def discover_laws(
+    rows: list[dict[str, float]],
+    target: str,
+    predictors: list[str],
+    *,
+    units: dict[str, str] | None = None,
+    holdout_mode: str = "tail",
+    holdout_fraction: float = 0.25,
+    sort_by: str | None = None,
+    snap_rationals: bool = True,
+    max_denom: int = 8,
+    seed: int = 0,
+    source_ids: list[str] | None = None,
+    falsifier_at: dict[str, float] | None = None,
+    scale: str = "linear",
+    falsifier_tolerance: float | None = None,
+    se_col: str | None = None,
+) -> dict[str, Any]:
+    """Discover parsimonious candidate laws using internal validation inside train and a single sealed holdout check."""
+    if scale not in ("linear", "log"):
+        raise ConjectureError(f"Unsupported scale {scale!r}; use 'linear' or 'log'.")
+    explicit_tol = _validate_falsifier_tolerance(falsifier_tolerance)
+    if not predictors:
+        raise ConjectureError("predictors must contain at least one column name.")
+    if target == "__invariant__":
+        if scale != "linear":
+            raise ConjectureError("Cannot use --scale log with __invariant__ discovery.")
+        return _discover_invariants(
+            rows,
+            predictors,
+            holdout_mode=holdout_mode,
+            holdout_fraction=holdout_fraction,
+            sort_by=sort_by,
+            snap_rationals=snap_rationals,
+            max_denom=max_denom,
+            seed=seed,
+            units=units,
+            source_ids=source_ids,
+            falsifier_at=falsifier_at,
+            falsifier_tolerance=explicit_tol,
+        )
+    if target in predictors:
+        raise ConjectureError(f"target {target!r} cannot also appear in predictors.")
+    if se_col is not None:
+        if se_col == target or se_col in predictors:
+            raise ConjectureError(f"se_col {se_col!r} cannot equal target or appear in predictors.")
+
+    all_cols = list(predictors) + [target]
+    clean_cols = list(all_cols)
+    if sort_by and sort_by not in clean_cols:
+        clean_cols.append(sort_by)
+    if se_col and se_col not in clean_cols:
+        clean_cols.append(se_col)
+    cleaned = _clean_rows(rows, clean_cols)
+    noise_floor_se: float | None = None
+    if se_col is not None:
+        se_vals = [r[se_col] for r in cleaned]
+        if any(not math.isfinite(v) or v <= 0.0 for v in se_vals):
+            raise ConjectureError(f"se_col {se_col!r} must contain strictly positive finite standard errors.")
+        noise_floor_se = float(statistics.median(se_vals))
+
+    def _row_weights(ds: list[dict[str, float]]) -> list[float] | None:
+        if se_col is None:
+            return None
+        return [1.0 / (r[se_col] ** 2) for r in ds]
+    is_log_scale = scale == "log"
+    if is_log_scale and not all(r[target] > 0.0 for r in cleaned):
+        raise ConjectureError("Cannot use --scale log when target contains non-positive values.")
+    y_all = [r[target] for r in cleaned]
+    # DIS-12: use the same RELATIVE zero-variance threshold as the predictor guard below.
+    if max(y_all) - min(y_all) <= 1e-15 * max(1.0, abs(y_all[0])):
+        raise ConjectureError(f"Target column {target!r} has zero variance.")
+
+    pi_groups: list[dict[str, Any]] | None = None
+    parsed_units: dict[str, tuple[Fraction, ...]] | None = None
+    if units is not None:
+        missing_u = [c for c in all_cols if c not in units]
+        if missing_u:
+            raise UnitError(f"Missing unit specification for column(s): {', '.join(missing_u)}.")
+        parsed_units = {c: parse_unit(units[c]) for c in all_cols}
+        pred_units = {p: units[p] for p in predictors}
+        pi_groups = buckingham_pi(pred_units, target=f"{target}={units[target]}")
+
+    train, holdout, sort_col = _split_train_holdout(
+        cleaned,
+        holdout_mode=holdout_mode,
+        holdout_fraction=holdout_fraction,
+        sort_by=sort_by,
+        default_sort=predictors[0],
+        seed=seed,
+    )
+    warnings_list: list[str] = []
+    if holdout_mode == "random" and sort_col in cleaned[0]:
+        sort_seq = [r[sort_col] for r in cleaned]
+        n_distinct_sort = len(set(sort_seq))
+        is_mono_inc = all(sort_seq[i] <= sort_seq[i + 1] for i in range(len(sort_seq) - 1))
+        is_mono_dec = all(sort_seq[i] >= sort_seq[i + 1] for i in range(len(sort_seq) - 1))
+        if (is_mono_inc or is_mono_dec) and n_distinct_sort >= 8:
+            warnings_list.append(
+                f"holdout_mode='random' on monotonically ordered data ('{sort_col}') "
+                "interpolates within the observed range and can accept wrong scaling laws; "
+                "use --holdout-mode tail to test extrapolation."
+            )
+    if len(train) < 10:
+        warnings_list.append(
+            f"Small training partition (train_count={len(train)}, fewer than 10 rows; holdout_count={len(holdout)}); "
+            f"cross-validation and holdout metrics have high sampling variance."
+        )
+
+    varying_predictors: list[str] = []
+    for p in predictors:
+        p_vals = [r[p] for r in train]
+        if max(p_vals) - min(p_vals) <= 1e-15 * max(1.0, abs(p_vals[0])):
+            warnings_list.append(
+                f"Predictor {p!r} has zero variance on the training partition; its exponent cannot be identified from data alone (only by dimensional constraint)."
+            )
+        else:
+            varying_predictors.append(p)
+    # DIS-3: never re-include constant predictors. If nothing varies, fit only the null model
+    # (and the dimensional Pi families when --units is given) instead of emitting spurious slopes.
+    if not varying_predictors:
+        warnings_list.append(
+            "All predictors have zero variance on the training partition; only the null model "
+            "(and dimensional Pi families, if --units is given) will be fitted."
+        )
+    free_predictors = list(varying_predictors)
+
+    n_folds = min(5, max(2, len(train) // 2))
+    folds: list[tuple[list[dict[str, float]], list[float], list[dict[str, float]], list[int]]] = []
+    for fi in range(n_folds):
+        lo = (fi * len(train)) // n_folds
+        hi = ((fi + 1) * len(train)) // n_folds
+        if hi <= lo:
+            continue
+        f_tr = train[:lo] + train[hi:]
+        f_va = train[lo:hi]
+        if len(f_tr) >= 3 and len(f_va) >= 1:
+            folds.append((f_tr, [r[target] for r in f_tr], f_va, list(range(lo, hi))))
+
+    y_tr = [r[target] for r in train]
+    y_ho = [r[target] for r in holdout]
+    score_y_all = [math.log10(v) for v in y_all] if is_log_scale else y_all
+    score_y_tr = [math.log10(v) for v in y_tr] if is_log_scale else y_tr
+    score_y_ho = [math.log10(v) for v in y_ho] if is_log_scale else y_ho
+    mean_tr_init = sum(score_y_tr) / len(score_y_tr)
+    ho_fallback_rmse = max(_rmse(score_y_ho, [mean_tr_init] * len(score_y_ho)) * 1e6, 1.0)
+
+    # DIS-1: with train_count 4-5 the k-fold loop above can silently skip folds (len(f_tr) < 3),
+    # leaving oof_preds at 0.0 sentinels for uncovered rows. Fall back to leave-one-out so every
+    # training row receives exactly one out-of-fold prediction; never rank against an all-zero vector.
+    covered = {idx for _, _, _, idxs in folds for idx in idxs}
+    if covered != set(range(len(train))):
+        warnings_list.append(
+            f"k-fold cross-validation could not cover all {len(train)} training rows "
+            f"(covered {len(covered)}); falling back to leave-one-out so out-of-fold metrics stay well-defined."
+        )
+        folds = [
+            (train[:i] + train[i + 1 :], y_tr[:i] + y_tr[i + 1 :], [train[i]], [i])
+            for i in range(len(train))
+        ]
+
+    raw_candidates: list[dict[str, Any]] = []
+
+    def evaluate_and_add(
+        family: str,
+        fit_fn: Callable[[list[dict[str, float]], list[float]], tuple[str, Callable[[dict[str, float]], float], dict[str, str], dict[str, float]] | None],
+        complexity_k: int,
+        k_eff: float,
+        *,
+        involved_predictors: list[str] | None = None,
+        denom_col: str | None = None,
+    ) -> None:
+        full_fit = fit_fn(train, y_tr)
+        if full_fit is None:
+            return
+        expr, pred_fn_full, exps, params = full_fit
+        oof_preds = [0.0] * len(train)
+        for f_tr, f_y, f_va, idxs in folds:
+            fold_fit = fit_fn(f_tr, f_y)
+            if fold_fit is None:
+                return
+            _, fn_fold, _, _ = fold_fit
+            try:
+                for idx_local, row_va in zip(idxs, f_va):
+                    oof_preds[idx_local] = fn_fold(row_va)
+            except (ValueError, ZeroDivisionError, OverflowError):
+                return
+        try:
+            pred_tr = [pred_fn_full(r) for r in train]
+        except (ValueError, ZeroDivisionError, OverflowError):
+            return
+        if any(isinstance(v, complex) or not math.isfinite(v) for v in oof_preds) or any(
+            isinstance(v, complex) or not math.isfinite(v) for v in pred_tr
+        ):
+            return
+        if is_log_scale and (any(v <= 0.0 for v in oof_preds) or any(v <= 0.0 for v in pred_tr)):
+            return
+        score_oof = [math.log10(v) for v in oof_preds] if is_log_scale else oof_preds
+        score_pred_tr = [math.log10(v) for v in pred_tr] if is_log_scale else pred_tr
+
+        # Holdout is evaluated AFTER candidate admissibility is decided solely on train/oof (never filters raw_candidates!)
+        holdout_valid = True
+        score_pred_ho: list[float] = []
+        try:
+            pred_ho = [pred_fn_full(r) for r in holdout]
+            if any(
+                isinstance(v, complex) or not math.isfinite(v) or (is_log_scale and v <= 0.0)
+                for v in pred_ho
+            ):
+                holdout_valid = False
+            elif is_log_scale:
+                score_pred_ho = [math.log10(v) for v in pred_ho]
+            else:
+                score_pred_ho = pred_ho
+        except (TypeError, ValueError, ZeroDivisionError, OverflowError):
+            holdout_valid = False
+
+        tr_w = _row_weights(train)
+        ho_w = _row_weights(holdout)
+        tr_bic = _bic(score_y_tr, score_pred_tr, k_eff, weights=tr_w)
+        val_bic = _bic(score_y_tr, score_oof, k_eff, weights=tr_w)
+        val_rmse = _rmse(score_y_tr, score_oof, weights=tr_w)
+        ho_r2_clipped = False
+        ho_r2_raw: float | None = None
+        if holdout_valid:
+            try:
+                ho_rmse = _rmse(score_y_ho, score_pred_ho, weights=ho_w)
+                ho_r2, raw_r2, ho_r2_clipped = _r2_detailed(score_y_ho, score_pred_ho)
+                if not math.isfinite(ho_rmse):
+                    holdout_valid = False
+                    ho_rmse = ho_fallback_rmse
+                    ho_r2 = -10.0
+                    ho_r2_clipped = False
+                    ho_r2_raw = None
+                else:
+                    ho_r2_raw = _num(raw_r2) if math.isfinite(raw_r2) else None
+            except OverflowError:
+                holdout_valid = False
+                ho_rmse = ho_fallback_rmse
+                ho_r2 = -10.0
+                ho_r2_clipped = False
+                ho_r2_raw = None
+        else:
+            ho_rmse = ho_fallback_rmse
+            ho_r2 = -10.0
+            ho_r2_clipped = False
+            ho_r2_raw = None
+
+        dim_ok = _is_candidate_dimensionally_consistent(
+            family,
+            exps,
+            target,
+            predictors,
+            parsed_units,
+            involved_predictors=involved_predictors,
+        )
+        cand_entry: dict[str, Any] = {
+            "family": family,
+            "expr": expr,
+            "exponents": exps,
+            "parameters": params,
+            "complexity_k": complexity_k,
+            "dimensionally_consistent": dim_ok,
+            "_k_eff": k_eff,
+            "_val_bic": val_bic,
+            "_pred_fn": pred_fn_full,
+            "_pred_tr": pred_tr,
+            "_denom_col": denom_col,
+            "_involved_predictors": list(involved_predictors) if involved_predictors else [],
+            "train_bic": _num(tr_bic),
+            "val_rmse": _num(val_rmse),
+            "holdout_valid": holdout_valid,
+            "holdout_rmse": _num(ho_rmse),
+            "holdout_r2": _num(ho_r2),
+            "holdout_r2_clipped": ho_r2_clipped,
+            "holdout_r2_raw": ho_r2_raw,
+        }
+        raw_candidates.append(cand_entry)
+
+    # Null constant model y = c0 (arithmetic mean for linear scale, geometric mean for log scale)
+    def _fit_null(
+        ds: list[dict[str, float]], ys: list[float]
+    ) -> tuple[str, Callable[[dict[str, float]], float], dict[str, str], dict[str, float]] | None:
+        if is_log_scale:
+            if any(y <= 0.0 for y in ys):
+                return None
+            m_log = sum(math.log10(y) for y in ys) / len(ys)
+            try:
+                m = 10.0 ** m_log
+            except OverflowError:
+                return None
+            if not (math.isfinite(m) and m > 0.0):
+                return None
+        else:
+            w_ds = _row_weights(ds)
+            if w_ds is None:
+                m = sum(ys) / len(ys)
+            else:
+                m = sum(w * y for w, y in zip(w_ds, ys)) / max(sum(w_ds), 1e-30)
+        return f"{target} = {_fmt_num(m)}", (lambda _r, c=m: c), {}, {"c0": _num(m)}
+
+    evaluate_and_add("null_constant", _fit_null, complexity_k=1, k_eff=1.0)
+    null_cand = raw_candidates[0]
+    null_train_bic = float(null_cand["train_bic"])
+    null_val_bic = float(null_cand["_val_bic"])
+    null_val_rmse = float(null_cand["val_rmse"])
+    null_holdout_rmse = float(null_cand["holdout_rmse"])
+
+    _add_pi_candidates(
+        pi_groups=pi_groups,
+        cleaned=cleaned,
+        train=train,
+        y_tr=y_tr,
+        target=target,
+        predictors=predictors,
+        is_log_scale=is_log_scale,
+        snap_rationals=snap_rationals,
+        max_denom=max_denom,
+        warnings_list=warnings_list,
+        _row_weights=_row_weights,
+        evaluate_and_add=evaluate_and_add,
+    )
+    _add_linear_quad_power_candidates(
+        train=train,
+        y_tr=y_tr,
+        target=target,
+        predictors=predictors,
+        free_predictors=free_predictors,
+        is_log_scale=is_log_scale,
+        snap_rationals=snap_rationals,
+        max_denom=max_denom,
+        _row_weights=_row_weights,
+        evaluate_and_add=evaluate_and_add,
+    )
+    _add_asymptotic_and_rational_candidates(
+        train=train,
+        target=target,
+        free_predictors=free_predictors,
+        pos_y=all(y > 0.0 for y in y_tr),
+        is_log_scale=is_log_scale,
+        snap_rationals=snap_rationals,
+        max_denom=max_denom,
+        _row_weights=_row_weights,
+        evaluate_and_add=evaluate_and_add,
+    )
+    sel = _select_and_diagnose_candidates(
+        raw_candidates=raw_candidates,
+        cleaned=cleaned,
+        train=train,
+        target=target,
+        predictors=predictors,
+        sort_col=sort_col,
+        holdout_mode=holdout_mode,
+        is_log_scale=is_log_scale,
+        score_y_all=score_y_all,
+        null_val_bic=null_val_bic,
+        null_val_rmse=null_val_rmse,
+        null_holdout_rmse=null_holdout_rmse,
+        falsifier_at=falsifier_at,
+        warnings_list=warnings_list,
+    )
+    return _build_discovery_payload(
+        sel=sel,
+        train=train,
+        holdout=holdout,
+        target=target,
+        predictors=predictors,
+        units=units,
+        source_ids=source_ids,
+        sort_col=sort_col,
+        holdout_mode=holdout_mode,
+        is_log_scale=is_log_scale,
+        score_y_all=score_y_all,
+        null_train_bic=null_train_bic,
+        null_val_rmse=null_val_rmse,
+        null_holdout_rmse=null_holdout_rmse,
+        explicit_tol=explicit_tol,
+        se_col=se_col,
+        noise_floor_se=noise_floor_se,
+        warnings_list=warnings_list,
+    )
 
 
 def compute_conjectures_sha256(payload: dict[str, Any]) -> str:
@@ -2520,7 +2823,15 @@ def _cmd_evaluate(args: argparse.Namespace) -> int:
             kind = "relative error"
         else:
             kind = "absolute error"
-    passes = error <= tolerance
+    eff_tolerance = tolerance
+    if (
+        args.se is not None
+        and scale_mode != "log10"
+        and not struct.get("relative")
+        and struct.get("tolerance_source") != "explicit"
+    ):
+        eff_tolerance = max(tolerance, 2.0 * args.se)
+    passes = error <= eff_tolerance
     null_not_beaten = payload.get("beats_null") is False
     verdict = "inconclusive_null_not_beaten" if null_not_beaten else ("passes" if passes else "fails")
     record: dict[str, Any] = {
@@ -2535,6 +2846,8 @@ def _cmd_evaluate(args: argparse.Namespace) -> int:
         "error": _num(error),
         "verdict": verdict,
     }
+    if eff_tolerance != tolerance:
+        record["effective_tolerance"] = _num(eff_tolerance)
     if scale_mode == "log10":
         record["scale"] = "log10"
     if args.se is not None:
@@ -2622,6 +2935,7 @@ def _cmd_discover(args: argparse.Namespace) -> int:
             falsifier_at=falsifier_at,
             scale=getattr(args, "scale", "linear"),
             falsifier_tolerance=getattr(args, "tolerance", None),
+            se_col=getattr(args, "se_col", None),
         )
         # DIS-11: store data_file as a report-relative path (relative to cwd, the report_dir used
         # by seal_conjectures) instead of an absolute path, to avoid leaking local paths and to keep
@@ -2704,6 +3018,11 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Optional finite positive falsifier tolerance overriding the auto 3*holdout_rmse threshold.",
     )
+    p_disc.add_argument(
+        "--se-col",
+        default=None,
+        help="Optional column name of positive observation standard errors for WLS weighting (w_i = 1/se_i^2).",
+    )
     p_disc.add_argument("--max-denom", type=int, default=8, help="Maximum denominator when snapping rational exponents.")
     p_disc.add_argument("--no-snap", action="store_true", help="Disable rational exponent snapping.")
     p_disc.add_argument("--seed", type=int, default=0, help="Deterministic PRNG seed.")
@@ -2718,7 +3037,7 @@ def main(argv: list[str] | None = None) -> int:
     p_eval = sub.add_parser("evaluate", help="Check an observed value against a sealed falsifier (exit 0 passes, 3 fails).")
     p_eval.add_argument("sealed", type=Path, help="Sealed conjectures*.json file.")
     p_eval.add_argument("--observed", type=float, required=True, help="Observed target value at the sealed point.")
-    p_eval.add_argument("--se", type=float, default=None, help="Standard error of the observation (reported, not used in the verdict).")
+    p_eval.add_argument("--se", type=float, default=None, help="Standard error of the observation (widens auto linear tolerance to max(tolerance, 2*se)).")
 
     args = parser.parse_args(argv)
     if args.subcommand == "evaluate":

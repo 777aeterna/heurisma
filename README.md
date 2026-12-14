@@ -10,7 +10,7 @@
   <a href="https://github.com/777aeterna/heurisma/actions/workflows/validate-skill.yml">
     <img src="https://github.com/777aeterna/heurisma/actions/workflows/validate-skill.yml/badge.svg" alt="CI Validation" />
   </a>
-  <img src="https://img.shields.io/badge/Version-v0.11.3-0072B2?style=flat-square" alt="Version v0.11.3" />
+  <img src="https://img.shields.io/badge/Version-v0.12.0-0072B2?style=flat-square" alt="Version v0.12.0" />
   <img src="https://img.shields.io/badge/Python-%E2%89%A53.9_stdlib_only-009E73?style=flat-square" alt="Python >= 3.9 stdlib only" />
   <img src="https://img.shields.io/badge/OS-Linux_%7C_macOS_%7C_Windows-334155?style=flat-square" alt="OS: Linux | macOS | Windows" />
   <img src="https://img.shields.io/badge/License-MIT-3B82F6?style=flat-square" alt="License: MIT" />
@@ -21,6 +21,24 @@
 ---
 
 ## See It in Action
+
+### Terminal Session Banner (`ui.py`, stdlib-only, TTY / `NO_COLOR` / `--json`-safe)
+
+```text
+$ python3 -B skills/heurisma/scripts/ui.py --level 3 --topic "Remote Work & Labor Productivity"
+
+ _   _ _____ _   _ ____  ___ ____  __  __    _   
+| | | | ____| | | |  _ \|_ _/ ___||  \/  |  / \  
+| |_| |  _| | | | | |_) || |\___ \| |\/| | / _ \ 
+|  _  | |___| |_| |  _ < | | ___) | |  | |/ ___ \
+|_| |_|_____|\___/|_| \_\___|____/|_|  |_/_/   \_\
+─────────────────────────────────────────────────
+v0.12.0 · Scientific-Method Protocol · Level 3
+Topic: Remote Work & Labor Productivity
+─────────────────────────────────────────────────
+```
+
+For non-interactive API hosts or CI pipelines, pass `--json` to emit a structured session header without ANSI escapes.
 
 <p align="center">
   <img src="assets/cli-demo.svg" alt="Heurisma CLI demo: preprint Tier 1 refusal, HARKing and untraced number detection, and strict reproducible validation passing" width="96%" />
@@ -36,7 +54,7 @@
 
 ---
 
-## Known limitations (v0.11.3)
+## Known limitations (v0.12.0)
 
 - `own-computation` sources: their file hashes are not recomputed unless `--reproduce` is used, so an edited derived table can pass `--strict`.
 - No check compares the preregistered refutation criteria with the tests that were computed; a report can describe a refuted claim as supported and the reviewer may miss it.
@@ -49,7 +67,7 @@
 - The validator accepts an HTML page that still links to a full text withheld through `EXCLUDED.csv` unless it is re-rendered.
 - QA can take several minutes, and it can report `PASS` although the Lean replay did not run because the toolchain was not found.
 - Gate files written by earlier versions must be re-run (gate hash format v2).
-- Security limitations (`--reproduce` is not a sandbox, link handling is partial, sandbox behaviour unverified) are listed in [`CHANGELOG.md`](CHANGELOG.md) under 0.11.3.
+- Security limitations (`--reproduce` is not a sandbox, sandbox behaviour unverified) are listed in [`CHANGELOG.md`](CHANGELOG.md) under 0.12.0.
 
 ## What Heurisma Checks — and What It Does Not
 
@@ -69,7 +87,7 @@ A passing `--strict` check proves **structural traceability and computational re
 Pick the path that fits what you want to do:
 
 ### Path A — Install as an Agent Skill (Antigravity, Claude Code, Codex, Gemini CLI)
-Download `heurisma-skill-v0.11.3.zip` from the [latest release](https://github.com/777aeterna/heurisma/releases/latest) (contains `heurisma/` and `claude-agents/`), or clone and copy:
+Download `heurisma-skill-v0.12.0.zip` from the [latest release](https://github.com/777aeterna/heurisma/releases/latest) (contains `heurisma/` and `claude-agents/`), or clone and copy:
 
 ```bash
 git clone https://github.com/777aeterna/heurisma.git
@@ -100,7 +118,7 @@ Conventional **Deep Research** tools are primarily *retrieval and summarization 
 
 **Heurisma** (from Greek *heuriskein*, "to discover") pairs a **scientific-method protocol** with a deterministic **epistemic linter**:
 
-| Dimension | Conventional Deep Research | Heurisma (`v0.11.3`) |
+| Dimension | Conventional Deep Research | Heurisma (`v0.12.0`) |
 | :--- | :--- | :--- |
 | **Before Searching** | Launches queries immediately | **Pre-Search Gate:** classifies scientific branch(es), `As-Of Date`, evidence standards, depth level (`Level 0–3`), seals `appendix/run.json`, and offers one non-blocking pre-flight data intake (Stage 0 step 9, idempotent multi-channel `appendix/intake.md`) |
 | **Hypotheses & Forecasts** | Implicit narrative confirmation | Explicit **$H_0$ / $H_1$ falsifiable hypotheses** sealed in `appendix/preregistration.json` before `analysis.py` (anti-post-hoc & anti-HARKing checks), multi-scenario forecasting (*identities ≠ forecasts*), plus **opt-in Buckingham $\Pi$ dimensional analysis & symbolic theory discovery** (`conjecture.py` → `appendix/conjectures.json`) |
@@ -108,7 +126,7 @@ Conventional **Deep Research** tools are primarily *retrieval and summarization 
 | **Numbers in the Text** | Retyped by hand, drift from the analysis | `{{num:key}}` placeholders filled from `appendix/numbers.json` + **numeric closure (`P1-UNTRACED-NUM`)** verifying Section 4 table statistics against `output.txt` / `numbers.json` |
 | **Confirmation Bias** | Summarizes consensus narrative | Mandatory **Counter-Evidence** (`Tier 1/2` `agent-fetched` outside user-curated corpora) + **three gates** (source-verifier, Reviewer #2 with blind back-translation of `Challenge.lean`, QA) with `--gate-header` artifact binding (`REVIEWED-SHA256`, `ANALYSIS-SHA256`, `FORMAL-SHA256`, `REVIEWED-UTC`, literal `QUOTE:` lines, and closed-loop Disposition Table support); independence requires subagents — the inline fallback is self-review and is labelled as such |
 | **Deliverables & Figures** | Wall of text or bloated code dumps | Auditable template source `report.md` (with `{{num:key}}` and `{{fig:id}}` placeholders for deterministic verification) rendered into a lightweight, print-ready **working-paper `report.html`** (zero JS, URL scheme allowlist) with **inline SVG charts** and temporal/fan-anchor schema validation; **byte-for-byte reproducible rendering; `--reproduce` re-runs the analysis and diffs artifacts** |
-| **Verification** | Unchecked prose | Zero-dependency (**Python ≥ 3.9, standard library only**) bilingual (EN/ES) **epistemic linter** (`--strict`, `--json`, `--reproduce`, `--reproduce-lean`, `--diff`, `--gate-hash`, `--gate-header`) + opt-in paper-connector (`P3-PAPER`, `PRIV-CRED`, offline `replay`), symbolic conjecture (`P4-CONJECTURE`), and Lean 4 / Lake formal-proof (`P4-LEAN`) checks; **64/64** known violations caught in `tests/mutation_report.py` |
+| **Verification** | Unchecked prose | Zero-dependency (**Python ≥ 3.9, standard library only**) bilingual (EN/ES) **epistemic linter** (`--strict`, `--json`, `--reproduce`, `--reproduce-lean`, `--diff`, `--gate-hash`, `--gate-header`) + unified symlink/junction confinement (`P0-SYMLINK`), multi-file manifests (`P0-MANIFEST`), preregistered refutation criteria (`P4-PREREG-VERDICT`), offline paginated-document checks (`P3-PAGE`), paper-connector (`P3-PAPER`, `PRIV-CRED`, offline `replay`), WLS symbolic conjecture (`P4-CONJECTURE`), and Lean 4 / Lake formal-proof (`P4-LEAN`) checks; **67/67** known violations caught in `tests/mutation_report.py` |
 
 **Bring your own data (optional, recommended for Level 2+).** Before searching, Heurisma tells you exactly which series/period/granularity would change the answer and invites you to drop them into `datos/` (or documents into `inbox/sources/`). Ingestion is hash-registered and offline-rehearsable (`local_data.py intake`). A corpus you curated yourself is never treated as sufficient: independent counter-evidence is still fetched, and claims resting only on it are capped and labelled for selection bias.
 
@@ -116,10 +134,10 @@ Conventional **Deep Research** tools are primarily *retrieval and summarization 
 
 ---
 
-## Architecture & 7-Stage Epistemic Pipeline (`v0.11.3`)
+## Architecture & 7-Stage Epistemic Pipeline (`v0.12.0`)
 
 <p align="center">
-  <img src="assets/architecture.svg" alt="Heurisma v0.11.3 architecture diagram: Host Agent, stdlib-only scripts (local_data, fetch_lib, papers, conjecture, formal_math, render_report, svg_charts, validate_report, checks, contracts), Gate Subagents, sealed appendix/, and standalone report.html" width="100%" />
+  <img src="assets/architecture.svg" alt="Heurisma v0.12.0 architecture diagram: Host Agent, stdlib-only scripts (local_data, fetch_lib, papers, conjecture, formal_math, render_report, svg_charts, validate_report, checks, contracts, ui), Gate Subagents, sealed appendix/, and standalone report.html" width="100%" />
 </p>
 
 Every inquiry runs adaptively across **Levels 0–3** (Level 0 light check → Level 1 rigorous brief → Level 2 empirical study → Level 3 multi-disciplinary paper with independent subagent gates). See [`docs/design.md`](docs/design.md) for the full 7-stage protocol and artifact layout, and [`SECURITY.md`](SECURITY.md) for the threat model and safety limits.

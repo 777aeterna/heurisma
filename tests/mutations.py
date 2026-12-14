@@ -11,6 +11,7 @@ marks those as expected failures and ``tests/mutation_report.py`` publishes the 
 from __future__ import annotations
 
 import csv
+import hashlib
 import json
 import re
 import shutil
@@ -1066,6 +1067,99 @@ def m64_blank_row_in_sources_csv(ws: Path) -> None:
     s_path.write_text("\n".join(lines[:2] + [""] + lines[2:]) + "\n", encoding="utf-8")
 
 
+def m65_prereg_refutation_criterion_unfalsified(ws: Path) -> None:
+    """Preregistered refutation criterion triggers against numbers.json, but report keeps non-falsified verdict."""
+    import local_data
+
+    app = ws / "appendix"
+    nums_p = app / "numbers.json"
+    nums = json.loads(nums_p.read_text(encoding="utf-8")) if nums_p.is_file() else {}
+    nums["test_metric_m65"] = 0.01
+    nums_p.write_text(json.dumps(nums, indent=2), encoding="utf-8")
+    rec = local_data.preregister(
+        app,
+        {"H0": "No effect", "H1": "Positive effect"},
+        "Compare outcome metric against preregistered threshold.",
+        allow_post_hoc=True,
+        refutation_criteria=[
+            {
+                "hypothesis_id": "H1",
+                "metric": "test_metric_m65",
+                "op": "<",
+                "threshold": 0.5,
+                "meaning": "refutes",
+            }
+        ],
+    )
+    # Pin sealed_utc so validator_snapshot.json stays deterministic across runs.
+    rec["sealed_utc"] = "2026-04-01T00:00:00Z"
+    body = {k: v for k, v in rec.items() if k != "sha256"}
+    rec["sha256"] = hashlib.sha256(
+        json.dumps(body, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    ).hexdigest()
+    (app / "preregistration.json").write_text(json.dumps(rec, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+
+def m66_own_computation_sha256_tampered(ws: Path) -> None:
+    """Hash-declared own-computation row in sources.csv has a tampered sha256 (caught without --reproduce)."""
+    s_path = ws / "appendix" / "sources.csv"
+    with s_path.open(encoding="utf-8-sig", newline="") as fh:
+        reader = csv.DictReader(fh)
+        cols = list(reader.fieldnames or [])
+        rows = list(reader)
+    if "sha256" not in cols:
+        cols.append("sha256")
+    for r in rows:
+        if (r.get("kind") or "").strip().lower() == "own-computation":
+            r["url"] = "appendix/analysis.py"
+            r["sha256"] = "0" * 64
+            break
+    with s_path.open("w", encoding="utf-8", newline="") as fh:
+        w = csv.DictWriter(fh, fieldnames=cols, extrasaction="ignore")
+        w.writeheader()
+        w.writerows(rows)
+
+
+def m67_documents_out_of_bounds_page(ws: Path) -> None:
+    """Report cites an out-of-bounds page [@C1, p. 999] against an indexed document in appendix/documents.csv."""
+    app = ws / "appendix"
+    tdir = app / "data" / "texts" / "doc_m67"
+    tdir.mkdir(parents=True, exist_ok=True)
+    p1 = tdir / "p0001.txt"
+    p1.write_text("First page of indexed source.", encoding="utf-8")
+    p1_sha = hashlib.sha256(p1.read_bytes()).hexdigest()
+    (tdir / "index.json").write_text(
+        json.dumps(
+            {
+                "doc_id": "doc_m67",
+                "pages": [{"pdf_page": 1, "printed_label": "1", "file": "p0001.txt", "sha256": p1_sha}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    with (app / "documents.csv").open("w", encoding="utf-8", newline="") as fh:
+        cols = ["doc_id", "source_claim_id", "title", "sha256", "pages_dir", "page_count", "extractor", "extracted_utc"]
+        w = csv.DictWriter(fh, fieldnames=cols)
+        w.writeheader()
+        w.writerow(
+            {
+                "doc_id": "doc_m67",
+                "source_claim_id": "C1",
+                "title": "Indexed Doc",
+                "sha256": "",
+                "pages_dir": "appendix/data/texts/doc_m67",
+                "page_count": "1",
+                "extractor": "pypdf",
+                "extracted_utc": "2026-04-01T00:00:00Z",
+            }
+        )
+    rep_p = ws / "report.md"
+    rep_p.write_text(
+        rep_p.read_text(encoding="utf-8") + "\nSee also [@C1, p. 999].\n",
+        encoding="utf-8",
+    )
+
+
 MUTATIONS: dict[str, tuple[str, Mutation, bool]] = {
     # name: (description, function, re-render after applying)
     "M01": ("data value changed, HTML re-rendered", m01_data_value_changed, True),
@@ -1132,6 +1226,9 @@ MUTATIONS: dict[str, tuple[str, Mutation, bool]] = {
     "M62": ("a [Strong] matrix row stating the discovered formula without the word 'conjecture'", m62_conjecture_strong_non_lexical_formula_row, True),
     "M63": ("a source-verifier FAIL linked in Section 3 instead of justified in Section 7", m63_source_verifier_fail_linked_outside_section7, True),
     "M64": ("an empty blank line inside appendix/sources.csv", m64_blank_row_in_sources_csv, True),
+    "M65": ("preregistered refutation criterion triggered without falsified verdict", m65_prereg_refutation_criterion_unfalsified, True),
+    "M66": ("own-computation sources.csv row with tampered sha256 (without --reproduce)", m66_own_computation_sha256_tampered, True),
+    "M67": ("located citation to an out-of-bounds page in appendix/documents.csv", m67_documents_out_of_bounds_page, True),
 }
 
 # Mutations the validator does not yet catch -> the v0.8.0 phase that will. Remove an entry when its phase lands.
@@ -1205,6 +1302,9 @@ EXPECT: dict[str, str] = {
     "M62": r"(?i)conjecture.*\[Strong\]|\[Strong\].*conjecture",
     "M63": r"SOURCE-VERIFIER: FAIL.*Section 7",
     "M64": r"sources\.csv contains a blank row",
+    "M65": r"Preregistered refutation criterion triggered",
+    "M66": r"changed since it was registered",
+    "M67": r"documents\.csv: cited page\(s\) 999",
 }
 # Mutations about the gates themselves keep the gates as the mutation left them; every other mutation re-stamps
 # REVIEWED-SHA256 afterwards, as an agent covering its tracks would.

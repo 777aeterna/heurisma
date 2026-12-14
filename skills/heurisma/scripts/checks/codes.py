@@ -10,6 +10,36 @@ import re
 # (message regex, code, file template: \1 = first group of the regex). The first matching rule wins.
 CODE_RULES: list[tuple[str, str, str]] = [
     (
+        r"^(?:reproduce:\s+)?appendix(?:\s+is a symlink|\s+resolves outside the report directory)\b",
+        "P0-SYMLINK",
+        "appendix/",
+    ),
+    (
+        r"^(?:reproduce:\s+|Confinement violation:\s+)?((?:appendix/\S+|charts\.json|report\.html|report\.md))\s+(?:is a symlink|cannot be a symlink|traverses a symlink|resolves outside)",
+        "P0-SYMLINK",
+        "\\1",
+    ),
+    (
+        r"^(\S+)\s+(?:is a symlink|resolves outside the confined root directory);\s*--reproduce refuses it\.",
+        "P0-SYMLINK",
+        "\\1",
+    ),
+    (
+        r"^(?:reproduce:\s+)?(?:redirect path|declared output)\b.*\bcannot be a symlink|\b(?:symlink component|directory junction|confined root)\b",
+        "P0-SYMLINK",
+        "appendix/",
+    ),
+    (
+        r"^(appendix/data/\S+\.manifest\.json):",
+        "P0-MANIFEST",
+        "\\1",
+    ),
+    (
+        r"\.manifest\.json\b|manifest_sha256",
+        "P0-MANIFEST",
+        "appendix/data/",
+    ),
+    (
         r"^appendix/formal_proofs\.csv: |^appendix/formal/\S+: |^Source '[^']*' \(kind=formal-proof\)|^Claim-Evidence Matrix row \d+ rests solely on formal-proof|^reproduce: formal_math",
         "P4-LEAN",
         "appendix/formal_proofs.csv",
@@ -20,6 +50,7 @@ CODE_RULES: list[tuple[str, str, str]] = [
         "appendix/conjectures.json",
     ),
     (r"^appendix/papers\.csv: ", "P3-PAPER", "appendix/papers.csv"),
+    (r"^appendix/documents\.csv: ", "P3-PAGE", "appendix/documents.csv"),
     (r"^Source '[^']*' \(\S+\) (?:is not in appendix/papers\.csv|was retrieved by the connector|is a (?:preprint|report) in appendix/papers\.csv|is retracted according to appendix/papers\.csv|is Tier 1 but its record was imported|is marked '\(abstract only\)' despite open-access arXiv/PMC availability)", "P3-PAPER", "appendix/papers.csv"),
     (r"^Source '[^']*' \(\S+\): the title in sources\.csv does not match the title papers\.csv records", "P3-PAPER", "appendix/papers.csv"),
     (r"^Data attempt for '.+' in appendix/data_attempts\.csv was logged after output\.txt", "P0-DATA", "appendix/data_attempts.csv"),
@@ -52,6 +83,7 @@ CODE_RULES: list[tuple[str, str, str]] = [
     (r"^appendix/data/papers/EXCLUDED\.csv: ", "P3-PAPER", "appendix/data/papers/EXCLUDED.csv"),
     (r"appendix/gates/source_verifier\.md (?:ends in SOURCE-VERIFIER: FAIL|contradicts itself)", "GATE-SV", "appendix/gates/source_verifier.md"),
     (r"^Reviewer #2 (?:raised \d+ item\(s\)|Disposition Table)", "GATE-DISP", "report.md"),
+    (r"^\[accepted\] Legacy GATE_HASH_VERSION=2 source_verifier hash", "GATE-BINDING", "appendix/gates/source_verifier.md"),
     (r"appendix/gates/([a-z_]+)\.md (?:is missing header|reviewed an earlier version|quotes |is a self-review|records (?:ANALYSIS|FORMAL)-SHA256|records (?:a legacy ANALYSIS-SHA256|code anchor)|uses gate hash format v1|has \d+ REVIEWED-SHA256 lines)", "GATE-BINDING", "appendix/gates/\\1.md"),
     (r"^Level \d report requires charts\.json|^Invalid JSON in .*charts|is not strict JSON", "FIG-JSON", "charts.json"),
     (r"^Chart '[^']*': (?:near-identical|fan chart|rendered height)", "FIG-DESIGN", "charts.json"),
@@ -84,7 +116,9 @@ CODE_RULES: list[tuple[str, str, str]] = [
     (r"^Spanish HTML report", "HTML-LANG", "report.html"),
     (r"^Rendered HTML contains unresolved", "HTML-MARKER", "report.html"),
     (r"^Unconverted LaTeX", "HTML-LATEX", "report.html"),
+    (r"^report\.html links to withheld file\b", "HTML-WITHHELD", "report.html"),
     (r"^reproduce:", "REPRO", "appendix/analysis.py"),
+    (r"^Preregistered refutation criterion triggered\b", "P4-PREREG-VERDICT", "report.md"),
     (r"preregistration\.json", "P2-PREREG", "appendix/preregistration.json"),
     (r"user-curated|selection '|retrieved_utc|days before the As-Of|agent-fetched|^inbox/", "P2-SELECTION", "appendix/sources.csv"),
 ]

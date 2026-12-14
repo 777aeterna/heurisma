@@ -527,10 +527,40 @@ def cite(ctx: Context, doi: str, *, tier: str, claim_id: str | None = None, full
                     f"edit appendix/sources.csv and explain the change in Section 3"
                 )
             if fulltext and not has_text:
-                raise CiteError(
-                    f"{rec['doi']} is already registered as {row.get('claim_id')} without its full text; delete that row from "
-                    f"appendix/sources.csv and cite it again with --fulltext"
-                )
+                saved = fulltext_for(ctx, rec)
+                if saved is None:
+                    if not rec["abstract_sha256"]:
+                        raise CiteError(f"no open-access full text could be saved for {rec['doi']}, and it has no abstract, so it cannot be cited as a finding")
+                    raise CiteError(f"no open-access full text could be saved for {rec['doi']}; cite it without --fulltext (it is then marked abstract only)")
+                rec = _find(ctx.appendix, doi) or rec
+                has_text = True
+                labels = [f"({rec['work_type']})"] if rec["work_type"] in NON_PEER_REVIEWED else []
+                if rec["work_type"] not in NON_PEER_REVIEWED and _fulltext_from_arxiv(ctx, rec["fulltext_file"]):
+                    labels.append("(arXiv preprint full text)")
+                existing_cid = row["claim_id"]
+                with _locked(ctx.appendix):
+                    cur_rows = _read(sources_csv)
+                    updated_row: dict[str, str] | None = None
+                    for cur in cur_rows:
+                        if cur.get("claim_id") == existing_cid and cur.get("url") == url:
+                            cur["source_title"] = " ".join([rec["title"], *labels])
+                            cur["accessed_date"] = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+                            cur["sha256"] = rec["fulltext_sha256"]
+                            cur["retrieved_utc"] = rec["retrieved_utc"]
+                            cur["tier"] = tier
+                            updated_row = dict(cur)
+                            break
+                    if updated_row is not None:
+                        _write_atomic(sources_csv, SOURCE_COLS, cur_rows)
+                        local_data.append_attempt(
+                            ctx.appendix / "data_attempts.csv",
+                            f"{existing_cid} {rec['title'][:60]}",
+                            rec["providers"].replace(";", "+"),
+                            f"lookup doi:{rec['doi']}",
+                            "used",
+                            fallback=f"full text upgrade; query {rec['query_id'] or 'lookup'}",
+                        )
+                        return updated_row
             return row
     if fulltext and not has_text:
         saved = fulltext_for(ctx, rec)

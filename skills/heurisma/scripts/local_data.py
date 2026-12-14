@@ -4,9 +4,9 @@
 Usage:
   python3 -B local_data.py inventory [dir ...]
   python3 -B local_data.py preview <file> [--n 10] [--sheet NAME]
-  python3 -B local_data.py register <file> --sources appendix/sources.csv --tier "Tier 3" --title "..." [--claim L1] [--as-of YYYY-MM-DD] [--lang en|es] [--from-download]
+  python3 -B local_data.py register <file> --sources appendix/sources.csv --tier "Tier 3" --title "..." [--claim L1] [--as-of YYYY-MM-DD] [--lang en|es] [--from-download] [--download-log PATH] [--report-dir DIR]
   python3 -B local_data.py register-manifest --sources appendix/sources.csv --download-log appendix/download_log.csv --claim C1 --title "..." --url "https://..." --tier "Tier 1" --pattern "prefix_*.json"
-  python3 -B local_data.py sources-update --sources appendix/sources.csv --claim C1 [--tier "Tier 2"] [--title "..."] [--kind ...] [--selection ...] [--as-of ...] [--retrieved-utc ...] [--url ...] [--refresh-sha]
+  python3 -B local_data.py sources-update --sources appendix/sources.csv --claim C1 [--tier "Tier 2"] [--title "..."] [--kind ...] [--selection ...] [--as-of ...] [--retrieved-utc ...] [--url ...] [--refresh-sha] [--report-dir DIR]
   python3 -B local_data.py import <file> --into appendix/data --sources appendix/sources.csv --tier "Tier 3" --title "..." [--lang en|es]
   python3 -B local_data.py run-start --appendix appendix
   python3 -B local_data.py attempt --csv appendix/data_attempts.csv --target "..." --source "..." --query "..." --outcome "..." [--failure-reason "..."] [--fallback "..."]
@@ -27,6 +27,7 @@ import errno
 import hashlib
 import io
 import json
+import math
 import os
 import re
 import shutil
@@ -42,6 +43,7 @@ from pathlib import Path, PurePosixPath
 _SCRIPTS_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
+from checks.common import _lexically_under, is_confined  # noqa: E402
 from contracts import (  # noqa: E402
     ATTEMPT_COLS,
     SOURCE_COLS,
@@ -49,6 +51,9 @@ from contracts import (  # noqa: E402
     VALID_SELECTIONS,
     VALID_TIERS,
     __version__,
+    compute_manifest_sha256,
+    manifest_filename,
+    normalize_data_rel,
 )
 from textsafe import safe_cell, safe_path_cell  # noqa: E402
 from typing import Any
@@ -929,6 +934,27 @@ def _write_csv_atomic(csv_path: Path, fieldnames: list[str], rows: list[dict[str
         raise
 
 
+def _write_bytes_atomic(dest: Path, payload: bytes) -> None:
+    """Write ``payload`` to ``dest`` via an unpredictable temp file and ``os.replace`` without following symlinks."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=dest.parent, prefix=dest.name[:60] + ".", suffix=".part")
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(payload)
+        os.chmod(tmp_name, 0o644)
+        os.replace(tmp_name, dest)
+    finally:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+
+
+def _sanitize_source_url(url: str) -> str:
+    """Neutralize spreadsheet formulas/controls in a ``sources.csv`` ``url`` cell while keeping paths resolvable."""
+    if "://" not in url:
+        return safe_path_cell(url)
+    return str(safe_cell(url))
+
+
 def update_source_row(
     sources_csv: str | Path,
     claim_id: str,
@@ -979,17 +1005,17 @@ def update_source_row(
     if tier is not None:
         updates["tier"] = tier
     if title is not None:
-        updates["source_title"] = title
+        updates["source_title"] = str(safe_cell(title))
     if kind is not None:
         updates["kind"] = kind
     if selection is not None:
         updates["selection"] = selection
     if data_as_of is not None:
-        updates["data_as_of"] = data_as_of
+        updates["data_as_of"] = str(safe_cell(data_as_of))
     if retrieved_utc is not None:
-        updates["retrieved_utc"] = retrieved_utc
+        updates["retrieved_utc"] = str(safe_cell(retrieved_utc))
     if url is not None:
-        updates["url"] = url
+        updates["url"] = _sanitize_source_url(url)
 
     for key, val in updates.items():
         target_row[key] = val
@@ -1008,11 +1034,12 @@ def update_source_row(
             fieldnames.append("sha256")
         cur_title = target_row.get("source_title") or ""
         if cur_title:
-            target_row["source_title"] = re.sub(
+            updated_title = re.sub(
                 r"(?i)(\bsha256[\s:=]+)[0-9a-f]{12,64}\b",
                 lambda m: m.group(1) + new_sha,
                 cur_title,
             )
+            target_row["source_title"] = str(safe_cell(updated_title))
 
     _write_csv_atomic(sp, fieldnames, rows)
     return dict(target_row)
@@ -1087,17 +1114,7 @@ def register_local(
 
 def _normalize_data_rel(raw_rel: str) -> str:
     """Normalize and validate a relative path under ``appendix/data/`` (rejecting traversal/absolute paths)."""
-    stripped = raw_rel.strip()
-    if not stripped or chr(0) in stripped or stripped.startswith(("/", "\\")) or re.match(r"^[A-Za-z]:", stripped):
-        raise ValueError(f"Invalid relative data path: {raw_rel!r}")
-    norm = stripped.replace("\\", "/")
-    if ".." in PurePosixPath(norm).parts:
-        raise ValueError(f"Path traversal ('..') is not allowed in data file path: {raw_rel!r}")
-    norm = re.sub(r"^(?:\./)+", "", norm)
-    clean = PurePosixPath(norm).as_posix()
-    if not clean or clean == ".":
-        raise ValueError(f"Invalid relative data path: {raw_rel!r}")
-    return clean
+    return normalize_data_rel(raw_rel)
 
 
 def _expand_manifest_files(download_log: Path, patterns: list[str], explicit_files: list[str]) -> list[str]:
@@ -1180,6 +1197,15 @@ def register_manifest(
     if not data_root.is_dir():
         raise ValueError(f"Data directory not found: {data_root}")
     data_dir = data_root.resolve()
+    if data_dir != (dl_path.parent.resolve() / "data"):
+        raise ValueError(f"Data directory resolves outside {dl_path.parent}: {data_root}")
+
+    manifest_path = data_root / manifest_filename(cid)
+    refuse_symlink(manifest_path)
+    if manifest_path.exists() and manifest_path.is_dir():
+        raise ValueError(f"Manifest destination is a directory: {manifest_path}")
+    if manifest_path.resolve().parent != data_dir:
+        raise ValueError(f"Manifest path resolves outside {data_dir}: {manifest_path}")
 
     pairs_by_name: dict[str, str] = {}
     for raw_rel in files:
@@ -1207,9 +1233,16 @@ def register_manifest(
         pairs_by_name[rel] = actual_sha
 
     pairs = sorted(pairs_by_name.items())
-    manifest_sha = hashlib.sha256(
-        "\n".join(f"{name}:{sha}" for name, sha in pairs).encode("utf-8")
-    ).hexdigest()
+    manifest_sha = compute_manifest_sha256(pairs)
+    manifest_payload = {
+        "claim_id": cid,
+        "manifest_sha256": manifest_sha,
+        "files": [{"file": name, "sha256": sha} for name, sha in pairs],
+    }
+    _write_bytes_atomic(
+        manifest_path,
+        (json.dumps(manifest_payload, indent=2, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8"),
+    )
     source_title = (
         clean_title
         if "sha256" in clean_title.lower()
@@ -1356,6 +1389,33 @@ def _wishlist(path: str | Path | None) -> list[tuple[str, list[str]]]:
     return items
 
 
+def _copy_intake_file(f: Path, dest_dir: Path, sha: str) -> tuple[Path | None, str | None]:
+    """Copy ``f`` into ``dest_dir``, disambiguating name collisions with ``-<sha8>``; return ``(dest, error)``."""
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest_dir_res = dest_dir.resolve()
+    dest = dest_dir / f.name
+    try:
+        if not dest.is_symlink() and dest.exists() and dest.resolve() == dest_dir_res / dest.name and sha256_file(dest) != sha:
+            dest = dest_dir / f"{f.stem}-{sha[:8]}{f.suffix}"
+        if dest.is_symlink() or (dest.exists() and dest.resolve() != dest_dir_res / dest.name):
+            return None, f"symlink at the destination ({dest.name}); remove it and re-run"
+        if dest.exists() and sha256_file(dest) != sha:
+            return None, f"{dest} already exists with different content"
+        if not dest.exists():
+            shutil.copy2(f, dest)
+    except OSError as exc:
+        # Windows reports an over-long name as winerror 123 or 206, and Python 3.9 there as a bare EINVAL
+        too_long = (
+            exc.errno == errno.ENAMETOOLONG
+            or getattr(exc, "winerror", None) in (123, 206)
+            or (exc.errno == errno.EINVAL and len(dest.name) > 200)
+        )
+        if not too_long:
+            raise
+        return None, "name too long for the destination filesystem; shorten it and re-run"
+    return dest.resolve(), None
+
+
 def intake(
     folder: str | Path,
     appendix: str | Path = "appendix",
@@ -1417,37 +1477,32 @@ def intake(
             except (ValueError, KeyError, OSError, json.JSONDecodeError, zipfile.BadZipFile) as exc:
                 rejected.append((rel, str(exc)))
                 continue
-            if (appendix / "data" / f.name).is_symlink():
-                rejected.append((rel, f"symlink at the destination ({f.name}); remove it and re-run"))
-                continue
-            row = import_local(f, appendix / "data", sources_csv, tier, f.stem, lang=lang,
-                               selection=selection, retrieved_utc=retrieved_utc)
-        else:
-            dest_dir = appendix / "corpus"
-            dest_dir.mkdir(parents=True, exist_ok=True)
             sha = sha256_file(f)
-            dest = dest_dir / f.name
-            try:
-                if not dest.is_symlink() and dest.exists() and sha256_file(dest) != sha:
-                    dest = dest_dir / f"{f.stem}-{sha[:8]}{f.suffix}"
-                if dest.is_symlink():
-                    rejected.append((rel, f"symlink at the destination ({dest.name}); remove it and re-run"))
-                    continue
-                if dest.exists() and sha256_file(dest) != sha:
-                    rejected.append((rel, f"{dest} already exists with different content"))
-                    continue
-                if not dest.exists():
-                    shutil.copy2(f, dest)
-            except OSError as exc:
-                # Windows reports an over-long name as winerror 123 or 206, and Python 3.9 there as a bare EINVAL
-                too_long = (
-                    exc.errno == errno.ENAMETOOLONG
-                    or getattr(exc, "winerror", None) in (123, 206)
-                    or (exc.errno == errno.EINVAL and len(dest.name) > 200)
+            dest, copy_err = _copy_intake_file(f, appendix / "data", sha)
+            if dest is None:
+                rejected.append((rel, copy_err or "unable to copy file"))
+                continue
+            report_root = sources_csv.resolve().parent.parent
+            rel_url = _relative_or_uri(dest, report_root)
+            already = _find_registered(sources_csv, rel_url, sha) is not None
+            row = register_local(
+                dest, sources_csv, tier, f.stem, lang=lang, relative_to=report_root,
+                kind="data", selection=selection, retrieved_utc=retrieved_utc,
+            )
+            if not already:
+                append_attempt(
+                    sources_csv.parent / "data_attempts.csv",
+                    f.stem,
+                    f"{_LOCAL_LABEL.get(lang, _LOCAL_LABEL['en'])} ({f.name})",
+                    rel_url,
+                    "used",
+                    fallback=f"local:{rel_url} sha256:{sha}",
                 )
-                if not too_long:
-                    raise
-                rejected.append((rel, "name too long for the destination filesystem; shorten it and re-run"))
+        else:
+            sha = sha256_file(f)
+            dest, copy_err = _copy_intake_file(f, appendix / "corpus", sha)
+            if dest is None:
+                rejected.append((rel, copy_err or "unable to copy file"))
                 continue
             row = register_local(dest, sources_csv, tier, f.stem, lang=lang, relative_to=appendix.resolve().parent,
                                  kind="literature", selection=selection, retrieved_utc=retrieved_utc)
@@ -1505,8 +1560,87 @@ def intake(
     return {"accepted": accepted, "rejected": rejected, "gaps": gaps}
 
 
+REFUTATION_OPS: frozenset[str] = frozenset({"<", "<=", ">", ">=", "==", "!="})
+_REFUTATION_KEYS: tuple[str, ...] = ("hypothesis_id", "metric", "op", "threshold", "meaning")
+
+
+def _validate_refutation_criteria(criteria: Any) -> list[dict[str, Any]]:
+    """Validate ``refutation_criteria`` against the strict preregistration criterion schema."""
+    if not isinstance(criteria, list):
+        raise ValueError("refutation_criteria must be a JSON list of criterion objects.")
+    cleaned: list[dict[str, Any]] = []
+    for idx, item in enumerate(criteria, start=1):
+        if not isinstance(item, dict):
+            raise ValueError(f"refutation_criteria[{idx}] must be a JSON object.")
+        missing = [k for k in _REFUTATION_KEYS if k not in item]
+        extra = sorted(set(item) - set(_REFUTATION_KEYS))
+        if missing or extra:
+            parts: list[str] = []
+            if missing:
+                parts.append(f"missing {', '.join(missing)}")
+            if extra:
+                parts.append(f"unexpected {', '.join(extra)}")
+            raise ValueError(f"refutation_criteria[{idx}] schema error ({'; '.join(parts)}).")
+        hid = item["hypothesis_id"]
+        if not isinstance(hid, str) or not hid.strip():
+            raise ValueError(f"refutation_criteria[{idx}].hypothesis_id must be a non-empty string.")
+        metric = item["metric"]
+        if not isinstance(metric, str) or not metric.strip():
+            raise ValueError(f"refutation_criteria[{idx}].metric must be a non-empty string.")
+        op = item["op"]
+        if not isinstance(op, str) or op not in REFUTATION_OPS:
+            raise ValueError(f"refutation_criteria[{idx}].op must be one of {sorted(REFUTATION_OPS)}.")
+        threshold = item["threshold"]
+        if isinstance(threshold, bool) or not isinstance(threshold, (int, float)) or not math.isfinite(float(threshold)):
+            raise ValueError(f"refutation_criteria[{idx}].threshold must be a finite number.")
+        meaning = item["meaning"]
+        if meaning != "refutes":
+            raise ValueError(f"refutation_criteria[{idx}].meaning must be 'refutes'.")
+        cleaned.append(
+            {
+                "hypothesis_id": hid.strip(),
+                "metric": metric.strip(),
+                "op": op,
+                "threshold": float(threshold),
+                "meaning": "refutes",
+            }
+        )
+    return cleaned
+
+
+def _parse_refutation_criteria_arg(raw: str, appendix: str | Path) -> list[dict[str, Any]]:
+    """Parse ``--refutation-criteria`` from an inline JSON string or a confined ``@path`` file."""
+    text = raw.strip()
+    if text.startswith("@"):
+        raw_path = text[1:].strip()
+        if not raw_path:
+            raise ValueError("Empty path after '@' in --refutation-criteria.")
+        crit_path = Path(raw_path)
+        refuse_symlink(crit_path)
+        report_root = Path(appendix).parent
+        in_report = _lexically_under(crit_path, report_root) or (
+            not report_root.is_symlink() and report_root.exists() and _lexically_under(crit_path, report_root.resolve())
+        )
+        if in_report and not is_confined(crit_path, report_root):
+            raise ValueError(f"Refusing --refutation-criteria path outside report confinement: {raw_path}")
+        is_abs = crit_path.is_absolute() or raw_path.startswith(("/", "\\"))
+        if not is_abs and not is_confined(crit_path, Path.cwd()):
+            raise ValueError(f"Refusing relative --refutation-criteria path escaping working directory: {raw_path}")
+        if not crit_path.is_file():
+            raise ValueError(f"Refutation criteria file not found: {raw_path}")
+        _check_file_size(crit_path)
+        payload = crit_path.read_text(encoding="utf-8")
+    else:
+        payload = text
+    try:
+        loaded = json.loads(payload)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Invalid JSON in --refutation-criteria: {exc}") from exc
+    return _validate_refutation_criteria(loaded)
+
+
 def _prereg_digest(record: dict[str, Any]) -> str:
-    keys = ("sealed_utc", "hypotheses", "plan", "known_artifacts", "post_hoc")
+    keys = ("sealed_utc", "hypotheses", "plan", "known_artifacts", "post_hoc", "refutation_criteria")
     body = {k: record[k] for k in keys if k in record}
     return hashlib.sha256(json.dumps(body, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
 
@@ -1516,12 +1650,14 @@ def preregister(
     hypotheses: dict[str, str],
     plan: str,
     allow_post_hoc: bool = False,
+    refutation_criteria: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Seal H0/H1/... and the analysis plan in ``appendix/preregistration.json`` before looking at the data.
 
     Refuses to overwrite an existing seal, records ``known_artifacts`` present in ``appendix/``, and refuses
     post-hoc sealing if ``output.txt`` or ``numbers.json`` already exist unless ``allow_post_hoc=True``.
     """
+    validated_criteria = _validate_refutation_criteria(refutation_criteria) if refutation_criteria is not None else None
     app = Path(appendix)
     path = app / "preregistration.json"
     if path.exists():
@@ -1562,9 +1698,11 @@ def preregister(
     }
     if post_hoc_files:
         record["post_hoc"] = True
+    if validated_criteria is not None:
+        record["refutation_criteria"] = validated_criteria
     record["sha256"] = _prereg_digest(record)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(record, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+    path.write_text(json.dumps(record, ensure_ascii=False, indent=1, allow_nan=False) + "\n", encoding="utf-8")
     return record
 
 
@@ -1618,6 +1756,7 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Optional path to download_log.csv used with --from-download (default: <sources dir>/download_log.csv).",
     )
+    c.add_argument("--report-dir", default=None, help="Optional report root directory for computing project-relative URLs.")
 
     u = sub.add_parser(
         "sources-update",
@@ -1687,6 +1826,11 @@ def main(argv: list[str] | None = None) -> int:
     h.add_argument("--h2", default="")
     h.add_argument("--plan", required=True)
     h.add_argument("--allow-post-hoc", action="store_true", help="Allow sealing after output.txt/numbers.json exist (marks post_hoc=true).")
+    h.add_argument(
+        "--refutation-criteria",
+        default=None,
+        help="Optional JSON array of refutation criteria or @path/to/criteria.json.",
+    )
 
     f = sub.add_parser("run-start", help="Stamp appendix/run.json with the run start (Stage 0); idempotent.")
     f.add_argument("--appendix", default="appendix", help="Appendix directory (default: appendix).")
@@ -1739,7 +1883,11 @@ def main(argv: list[str] | None = None) -> int:
         elif args.cmd == "preview":
             print(preview(args.path, args.n, args.sheet, keep_strings=[c for c in args.keep_strings.split(",") if c]))
         elif args.cmd == "register":
-            report_root = Path(args.sources).resolve().parent.parent  # appendix/sources.csv -> report folder
+            report_root = (
+                Path(args.report_dir).resolve()
+                if args.report_dir
+                else Path(args.sources).resolve().parent.parent  # appendix/sources.csv -> report folder
+            )
             print(
                 register_local(
                     args.path, args.sources, args.tier, args.title, args.claim, args.as_of,
@@ -1775,7 +1923,20 @@ def main(argv: list[str] | None = None) -> int:
             hyp = {"H0": args.h0, "H1": args.h1}
             if args.h2:
                 hyp["H2"] = args.h2
-            print(preregister(args.appendix, hyp, args.plan, allow_post_hoc=args.allow_post_hoc))
+            criteria = (
+                _parse_refutation_criteria_arg(args.refutation_criteria, args.appendix)
+                if args.refutation_criteria is not None
+                else None
+            )
+            print(
+                preregister(
+                    args.appendix,
+                    hyp,
+                    args.plan,
+                    allow_post_hoc=args.allow_post_hoc,
+                    refutation_criteria=criteria,
+                )
+            )
         elif args.cmd == "run-start":
             print(run_start(args.appendix, force=args.force))
         elif args.cmd == "register-manifest":

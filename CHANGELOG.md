@@ -4,6 +4,31 @@ All notable changes to **Heurisma** will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.12.0] - 2026-12-14
+
+Security confinement hardening, multi-file dataset manifests, epistemic/formal/discovery/HTML fixes (`B1`–`B20`, `U1`–`U7`, `M1`, `M3`), REA-guided monolith decomposition, offline paginated-document verification (`P3-PAGE`), terminal UIX banner, and ZIP packaging parity verification.
+
+### Security & Confinement
+- **Unified symlink & Windows junction confinement (`checks/common.py`, `validate_report.py`, `qa_checks.py`, `render_report.py`, `formal_math.py`, `checks/*`):** added `is_confined`, `assert_confined`, and `walk_confined` across every validator, QA, renderer, and Lean replay path; emits `P0-SYMLINK` and refuses Windows directory junctions and broken symlinks before reading or cleaning trees.
+- **Multi-file dataset manifest provenance (`contracts.py`, `local_data.py`, `checks/provenance.py`, `checks/prereg.py`):** `local_data.py register-manifest` writes `<claim_id>.manifest.json` verified by `verify_manifest_row` (`P0-MANIFEST`), fixing false `P2-SELECTION` on portal-vs-CDN URLs while catching tampered members.
+- **CSV & URL hygiene (`local_data.py`, `fetch_lib.py`):** `sources-update` neutralizes spreadsheet formulas via `textsafe.safe_cell()`; `intake --channel data` disambiguates cross-subfolder name collisions with `-<sha8>` and deduplicates identical bytes; `fetch_lib.QUERY_SECRET` redacts `key=`, `auth=`, and `pageToken=`.
+- **Withheld HTML link guard (`checks/html.py`, `B11`):** rejects `report.html` links pointing to files listed in `EXCLUDED.csv` (`HTML-WITHHELD`).
+
+### Epistemic, Formal & Discovery Fixes
+- **Lean 4 & formal checks (`formal_math.py`, `qa_checks.py`, `validate_report.py`):** `B1` combines `stderr`+`stdout` on build failure; `B4` returns `REVIEW` when `lake` is absent in `qa_checks.py` Check 4; `B14` scopes `trivial_true_target` to `theorem`/`lemma` declarations; `B15` admits `def ... : Prop := ... sorry` in `Challenge.lean`; `B18` adds `HEURISMA_LEAN_TIMEOUT` (`[30, 1800]`, default `300`).
+- **Preregistered refutation criteria (`local_data.py`, `checks/prereg.py`, `B2`):** `preregister(..., refutation_criteria=...)` and `evaluate_refutation_criteria()` enforce `P4-PREREG-VERDICT` when a preregistered falsifier triggers.
+- **Hash verification & numeric rules (`validate_report.py`, `checks/numeric.py`, `checks/gates.py`):** `B3` verifies `own-computation` SHA-256 without `--reproduce`; `B5` handles multi-comma millions; `B6` adds last-digit rounding tolerance; `B12` excludes `Lean 4` / constants from verdict number counts; `B17` bumps `GATE_HASH_VERSION = 3` stripping both `<!-- qa-disclosure -->` and `<!-- sv-disclosure -->` from Section 7 (with non-blocking `[accepted]` notice for v2).
+- **Symbolic discovery & papers (`conjecture.py`, `checks/conjecture.py`, `papers.py`):** `B8` adds WLS `--se-col` weighting (`noise_floor_se`); `B9` widens auto linear tolerance to `max(tolerance, 2*se)` in `evaluate --se`; `B16` tightens `formula_re` against long English prose; `B10` upgrades existing abstract-only rows in-place on `papers.py cite --fulltext`.
+
+### HTML, SVG, Accessibility & UIX
+- **Working-paper & SVG polish (`render_report.py`, `svg_charts.py`, `B13`, `U1`–`U7`, `M1`, `M3`):** removes duplicate `What Would Change This Conclusion` in Section 1 (`U1`), adds `<ol><li>` ordered lists (`U2`), expands `_chart_data_table` for multi-series and `fan` charts (`U3`), moves `break-inside: avoid` to `table.booktabs tr` (`U4`), adds responsive `@media (max-width: 720px)`, `:focus-visible`, solid-tint `.ep-tag` pills (`M1`, `M3`), suppresses false near-identical bar warnings on near-zero tails (`B13`), uses explicit sans-serif SVG font stack with `aria-labelledby` (`U5`, `M3`), dynamic right padding (`U6`), and typographic minus `−` (`U7`).
+- **Terminal UIX banner (`skills/heurisma/scripts/ui.py`):** stdlib-only ASCII session banner (`--level`, `--topic`, `--json`, `NO_COLOR`-aware, stderr/TTY-safe).
+
+### Architecture & Offline Paginated-Document Contract
+- **REA-guided monolith decomposition (`checks/context.py`, `validate_report.py`, `conjecture.py`, `svg_charts.py`):** decomposed `validate_report_full` (`238→10` locals), `discover_laws` (`160→59` locals), `_discover_invariants` (`90→63` locals), and `_render_line_or_scatter` (`110→57` locals) with zero snapshot drift.
+- **Offline `P3-PAGE` contract (`contracts.py`, `checks/documents.py`):** validates `[@ID, p. N]`, `pp. N–M`, `ch. N`/`cap. N` and preceding quotes against `appendix/documents.csv` + `index.json` + per-page `sha256` (supporting withheld source PDFs in `EXCLUDED.csv`).
+- **ZIP packaging parity (`tests/test_zip_parity.py`):** deterministic ZIP builder and SHA-256 parity guard against `skills/heurisma/` + `agents/`.
+
 ## [0.11.3] - 2026-12-01
 
 Security hardening from a review of v0.11.2, plus Run 009 empirical-pipeline, formal-verification, rendering, and provenance improvements (`R1`–`R7`).

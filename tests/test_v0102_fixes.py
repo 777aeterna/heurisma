@@ -117,7 +117,8 @@ class TestNumbersAreComparedByValue(unittest.TestCase):
 
     def test_a_rounded_or_different_value_is_still_untraced(self) -> None:
         output = "n_sites 1024\nexponent 2.0000\nr 0.513\n"
-        self.assertEqual(self.untraced("| 0.51 | 2.01 | 1,025 |", output), ["0.51", "2.01", "1,025"])
+        self.assertEqual(self.untraced("| 0.51 | 2.01 | 1,025 |", output), ["2.01", "1,025"])
+        self.assertEqual(self.untraced("| 0.510 | 0.52 | 2.01 | 1,025 |", output), ["0.510", "0.52", "2.01", "1,025"])
 
     def test_values_from_numbers_json_count_too(self) -> None:
         raw, norm = numeric._closure_haystack("", {"chi_max": 12.50, "n": 1024})

@@ -16,6 +16,8 @@ from checks.common import (
     _is_separator_row,
     _parse_utc,
     _split_md_table_row,
+    is_confined,
+    walk_confined,
 )
 from contracts import (
     FORMAL_PROOFS_CSV,
@@ -163,17 +165,22 @@ def _audit_formal_project_row(
         errors.append(f"appendix/{FORMAL_PROOFS_CSV}: proof '{pid}' has invalid slug {slug!r}.")
         return
 
-    root = report_dir.resolve()
-    proj = (report_dir / "appendix" / "formal" / slug).resolve()
-    try:
-        proj.relative_to(root)
-    except ValueError:
-        errors.append(f"appendix/{FORMAL_PROOFS_CSV}: proof '{pid}' slug {slug!r} escapes report directory.")
+    proj_raw = report_dir / "appendix" / "formal" / slug
+    if not is_confined(proj_raw, report_dir):
+        errors.append(
+            f"appendix/formal/{slug} is a symlink or resolves outside the report directory."
+        )
         return
 
-    ch_path = proj / "Challenge.lean"
-    sol_path = proj / "Solution.lean"
-    verify_path = proj / "verify.json"
+    ch_path = proj_raw / "Challenge.lean"
+    sol_path = proj_raw / "Solution.lean"
+    verify_path = proj_raw / "verify.json"
+    for fpath in (ch_path, sol_path, verify_path):
+        if not is_confined(fpath, report_dir):
+            errors.append(
+                f"appendix/formal/{slug}/{fpath.name} is a symlink or resolves outside the report directory."
+            )
+            return
 
     if not ch_path.is_file() or not sol_path.is_file():
         errors.append(
@@ -300,7 +307,14 @@ def _audit_formal_project_row(
                                     f"({decl_sig_sha[:12]} != {expected_sig_sha[:12]})."
                                 )
 
-    hazards = formal_math.scan_project_hazards(proj)
+    _, unconfined_proj = walk_confined(proj_raw, report_dir)
+    if unconfined_proj:
+        for bad in unconfined_proj:
+            rel_bad = f"appendix/formal/{slug}/{bad.relative_to(proj_raw).as_posix()}"
+            errors.append(f"{rel_bad} is a symlink or resolves outside the report directory and is ignored.")
+        return
+
+    hazards = formal_math.scan_project_hazards(proj_raw)
     if hazards["solution_hazards"]:
         errors.append(
             f"appendix/formal/{slug}/Solution.lean: contains forbidden Lean escape hazard(s): "
@@ -377,7 +391,17 @@ def check_formal_proofs(
     if report_dir is None:
         return errors, warnings
 
-    reg_path = report_dir / "appendix" / FORMAL_PROOFS_CSV
+    app_dir = report_dir / "appendix"
+    if not is_confined(app_dir, report_dir):
+        if app_dir.is_symlink() or app_dir.exists():
+            return ["appendix is a symlink or resolves outside the report directory and is ignored."], []
+        return errors, warnings
+
+    reg_path = app_dir / FORMAL_PROOFS_CSV
+    if not is_confined(reg_path, report_dir):
+        if reg_path.is_symlink() or reg_path.exists():
+            return [f"appendix/{FORMAL_PROOFS_CSV} is a symlink or resolves outside the report directory."], []
+        return errors, warnings
     formal_sources = [r for r in sources_rows if (r.get("kind") or "").strip().lower() == "formal-proof"]
     if not reg_path.is_file() and not formal_sources:
         return errors, warnings

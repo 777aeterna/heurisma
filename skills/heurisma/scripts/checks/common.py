@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import json
+import os
 import re
 import unicodedata
 from pathlib import Path
@@ -25,7 +26,13 @@ FENCED_CODE_RE = re.compile(r"^```.*?^```[ \t]*$", flags=re.MULTILINE | re.DOTAL
 FIG_MARKER_RE = re.compile(r"\{\{fig:([A-Za-z0-9_-]+)\}\}")
 NUM_MARKER_RE = re.compile(r"\{\{num:([A-Za-z0-9_.-]+)\}\}")
 LEFTOVER_BRACES_RE = re.compile(r"\{\{[^{}\n]{1,80}\}\}")
-CITE_GROUP_RE = re.compile(r"\[(@[A-Za-z0-9_.-]+(?:\s*[;,]\s*@[A-Za-z0-9_.-]+)*)\]")
+_CITE_LOCATOR_OPT = (
+    r"(?:\s*,\s*(?:pp?\.\s*[A-Za-z0-9]+(?:\s*[-–—]\s*[A-Za-z0-9]+)?"
+    r"|(?:ch|cap)\.\s*[A-Za-z0-9]+))?"
+)
+CITE_GROUP_RE = re.compile(
+    rf"\[(@[A-Za-z0-9_.-]+{_CITE_LOCATOR_OPT}(?:\s*[;,]\s*@[A-Za-z0-9_.-]+{_CITE_LOCATOR_OPT})*)\]"
+)
 NUMERIC_CITE_RE = re.compile(r"\[[0-9]+\]")
 UNCONVERTED_LATEX_RE = re.compile(r"(?<!\\)\$(?!\s)(?!\d[\d.,]*(?:\s|$|[^\\_^=a-zA-Z]))([^$\n]+?)(?<!\s)\$")
 SHA_HEX_RE = re.compile(r"\b[0-9a-fA-F]{64}\b")
@@ -67,11 +74,156 @@ def _extract_section_slice(clean_text: str, section_positions: dict[str, int], t
     return clean_text[start:end]
 
 
+def _split_confined_base(
+    anchor_path: Path, root: Path, root_res: Path, cwd: Path
+) -> tuple[Path, tuple[str, ...]] | None:
+    """Split ``anchor_path`` into ``(walk_base, tail_parts)`` relative to ``root`` without collapsing '..'."""
+    root_str = str(root)
+    anchor_root = root if (root.is_absolute() or root_str.startswith(("/", "\\"))) else (cwd / root)
+    root_abs = Path(os.path.abspath(root))
+    candidates: list[Path] = []
+    for base in (anchor_root, root_abs, root_res):
+        if base not in candidates:
+            candidates.append(base)
+    for base in candidates:
+        n = len(base.parts)
+        if len(anchor_path.parts) >= n:
+            head = Path(*anchor_path.parts[:n])
+            try:
+                if head.relative_to(base) == Path("."):
+                    return head, anchor_path.parts[n:]
+            except ValueError:
+                pass
+    # Handle OS-level symlinked ancestors above root (e.g. macOS /var -> /private/var)
+    for i in range(1, len(anchor_path.parts) + 1):
+        if anchor_path.parts[i - 1] == "..":
+            break
+        prefix = Path(*anchor_path.parts[:i])
+        try:
+            if prefix.exists() and os.path.samefile(prefix, root_res) and not prefix.is_symlink():
+                return prefix, anchor_path.parts[i:]
+        except (OSError, ValueError):
+            pass
+    return None
+
+
+def _confinement_issue(path: Path, root: Path) -> str | None:
+    """Return a confinement reason when ``path`` traverses a symlink/junction or escapes ``root``; else ``None``."""
+    try:
+        p = Path(path)
+        r = Path(root)
+        root_res = r.resolve()
+        cwd = Path.cwd()
+        p_str = str(p)
+        anchor_path = p if (p.is_absolute() or p_str.startswith(("/", "\\"))) else (cwd / p)
+        split = _split_confined_base(anchor_path, r, root_res, cwd)
+    except (OSError, RuntimeError, ValueError):
+        return "cannot be resolved within the confined root directory"
+    if split is None:
+        return "resolves outside the confined root directory"
+    walk_base, tail_parts = split
+    if not tail_parts:
+        try:
+            if p.is_symlink() or anchor_path.is_symlink():
+                return "is a symlink and is refused"
+            p.resolve().relative_to(root_res)
+        except (OSError, RuntimeError, ValueError):
+            return "resolves outside the confined root directory"
+        return None
+
+    cur = walk_base
+    depth = 0
+    for part in tail_parts:
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if depth == 0:
+                return "resolves outside the confined root directory"
+            cur = cur.parent
+            depth -= 1
+            continue
+        cur = cur / part
+        depth += 1
+        try:
+            if cur.is_symlink():
+                return "is a symlink or traverses a symlink and is refused"
+            cur.resolve().relative_to(root_res)
+        except (OSError, RuntimeError, ValueError):
+            return "resolves outside the confined root directory"
+
+    try:
+        p.resolve().relative_to(root_res)
+    except (OSError, RuntimeError, ValueError):
+        return "resolves outside the confined root directory"
+    return None
+
+
+def is_confined(path: Path, root: Path) -> bool:
+    """True when ``path`` stays inside ``root`` without symlink components, directory junctions, or '..' escapes."""
+    return _confinement_issue(path, root) is None
+
+
+def assert_confined(path: Path, root: Path, label: str = "") -> Path:
+    """Return ``path.resolve()`` when confined to ``root``; raise ``ValueError`` on symlink or escape."""
+    issue = _confinement_issue(path, root)
+    if issue is not None:
+        desc = label or redact_home(str(path))
+        raise ValueError(f"{desc} {issue}.")
+    return Path(path).resolve()
+
+
+def _lexically_under(path: Path, root: Path) -> bool:
+    """True when ``path`` sits lexically inside ``root`` (using abspath without dereferencing symlinks)."""
+    try:
+        Path(os.path.abspath(path)).relative_to(Path(os.path.abspath(root)))
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def walk_confined(directory: Path, root: Path) -> tuple[list[Path], list[Path]]:
+    """Walk ``directory`` without descending into symlinks, directory junctions, or escapes from ``root``.
+
+    Returns ``(confined, unconfined)``, sorted by path relative to ``directory`` (or ``([], [directory])``
+    when ``directory`` itself is an existing or symlinked path outside confinement).
+    """
+    directory = Path(directory)
+    root = Path(root)
+    if not is_confined(directory, root):
+        if directory.is_symlink() or directory.exists():
+            return [], [directory]
+        return [], []
+    if not directory.is_dir():
+        return [], []
+    confined: list[Path] = []
+    unconfined: list[Path] = []
+    for dirpath_str, dirnames, filenames in os.walk(directory, topdown=True, followlinks=False):
+        dirpath = Path(dirpath_str)
+        kept_dirs: list[str] = []
+        for dname in sorted(dirnames):
+            sub = dirpath / dname
+            if not is_confined(sub, root):
+                unconfined.append(sub)
+                continue
+            confined.append(sub)
+            kept_dirs.append(dname)
+        dirnames[:] = kept_dirs
+        for fname in sorted(filenames):
+            fp = dirpath / fname
+            if not is_confined(fp, root):
+                unconfined.append(fp)
+            else:
+                confined.append(fp)
+    confined.sort(key=lambda p: p.relative_to(directory).parts)
+    unconfined.sort(key=lambda p: p.relative_to(directory).parts)
+    return confined, unconfined
+
+
 def _load_sources_rows(report_dir: Path | None) -> tuple[list[dict[str, str]], list[str]]:
     if report_dir is None:
         return [], []
     sources_csv = report_dir / "appendix" / "sources.csv"
-    if not sources_csv.is_file():
+    if not is_confined(sources_csv, report_dir) or not sources_csv.is_file():
         return [], []
     try:
         with sources_csv.open(encoding="utf-8", errors="replace", newline="") as fh:
@@ -102,16 +254,16 @@ def _local_source_path(url: str, report_dir: Path) -> Path:
     raw = url[len("file://"):] if url.startswith("file://") else url
     if url.startswith("file://"):
         raw = raw.lstrip("/\\")  # file:// is project-relative: drop any leading absolute separator
-    path = Path(unquote(raw))
-    if path.is_absolute():
-        path = Path(*path.parts[1:])  # an absolute path is confined under report_dir, not the host root
+    unquoted = unquote(raw)
+    path = Path(unquoted)
+    if path.is_absolute() or unquoted.startswith(("/", "\\")):
+        stripped = unquoted.lstrip("/\\")
+        path = Path(*path.parts[1:]) if path.is_absolute() and path.parts else Path(stripped)
     root = report_dir.resolve()
-    resolved = (report_dir / path).resolve()
-    try:
-        resolved.relative_to(root)
-    except ValueError:
+    candidate = report_dir / path
+    if not is_confined(candidate, report_dir):
         return root / "_refused_outside_report"
-    return resolved
+    return candidate.resolve()
 
 
 def _file_sha256(path: Path) -> str:
@@ -127,8 +279,8 @@ def _norm_text(t: str) -> str:
 def _extract_citation_ids(text: str) -> list[str]:
     ids: list[str] = []
     for m in CITE_GROUP_RE.finditer(text):
-        for tok in re.split(r"\s*[;,]\s*", m.group(1)):
-            cid = tok.strip().lstrip("@")
+        for cid_m in re.finditer(r"@([A-Za-z0-9_.-]+)", m.group(1)):
+            cid = cid_m.group(1).strip()
             if cid:
                 ids.append(cid)
     return ids
@@ -137,9 +289,19 @@ def _extract_citation_ids(text: str) -> list[str]:
 def _find_charts_json(report_dir: Path, appendix_dir: Path, explicit: Path | None = None) -> Path | None:
     """Locate charts.json: explicit path, then <report_dir>/charts.json, then <appendix>/charts.json."""
     if explicit is not None:
+        if explicit.is_symlink():
+            return None
+        if _lexically_under(explicit, report_dir) and not is_confined(explicit, report_dir):
+            return None
+        if not is_confined(appendix_dir, report_dir):
+            try:
+                explicit.resolve().relative_to(appendix_dir.resolve())
+                return None
+            except (OSError, RuntimeError, ValueError):
+                pass
         return explicit if explicit.is_file() else None
     for candidate in (report_dir / "charts.json", appendix_dir / "charts.json"):
-        if candidate.parent == appendix_dir and appendix_dir.is_symlink():
+        if not is_confined(candidate, report_dir):
             continue
         if candidate.is_file():
             return candidate
@@ -258,7 +420,7 @@ def _resolve_run_start(report_dir: Path | None, explicit: str | None, markdown_t
     """(run start, where it came from): appendix/run.json (tool-stamped), --run-since, or the report date."""
     if report_dir is not None:
         run_json = report_dir / "appendix" / "run.json"
-        if run_json.is_file():
+        if is_confined(run_json, report_dir) and run_json.is_file():
             try:
                 data = json.loads(run_json.read_text(encoding="utf-8"))
                 dt = _parse_utc(str(data.get("run_started_utc", ""))) if isinstance(data, dict) else None

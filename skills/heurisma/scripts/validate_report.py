@@ -36,6 +36,8 @@ from contracts import (  # noqa: E402
 )
 
 # Rule families live in checks/; they are re-exported here so validate_report stays the single public API.
+from checks.context import ValidationContext, build_validation_context
+from checks.documents import check_documents
 from checks.common import (  # noqa: E402
     FORMAL_NOT_REPLAYED as FORMAL_NOT_REPLAYED,
     NOT_RUN_PREFIX as NOT_RUN_PREFIX,
@@ -62,6 +64,7 @@ from checks.common import (  # noqa: E402
     _norm_text as _norm_text,
     _extract_citation_ids as _extract_citation_ids,
     _find_charts_json as _find_charts_json,
+    _lexically_under as _lexically_under,
     HARDCODED_NUM_RE as HARDCODED_NUM_RE,
     MIN_TYPED_NUMBERS as MIN_TYPED_NUMBERS,
     MIN_MARKER_SHARE as MIN_MARKER_SHARE,
@@ -89,6 +92,9 @@ from checks.common import (  # noqa: E402
     _as_of_date as _as_of_date,
     _resolve_run_start as _resolve_run_start,
     _resolve_run_since as _resolve_run_since,
+    assert_confined as assert_confined,
+    is_confined as is_confined,
+    walk_confined as walk_confined,
 )
 from checks.structure import (  # noqa: E402
     _TAG_WORD_RE as _TAG_WORD_RE,
@@ -152,6 +158,7 @@ from checks.provenance import (  # noqa: E402
     _INTAKE_FILE_RE as _INTAKE_FILE_RE,
     _intake_listed_paths as _intake_listed_paths,
     check_inbox as check_inbox,
+    verify_manifest_row as verify_manifest_row,
 )
 from checks.papers import (  # noqa: E402
     check_papers as check_papers,
@@ -172,6 +179,7 @@ from checks.prereg import (  # noqa: E402
     _rounded_forms as _rounded_forms,
     _hypothesis_number_hits as _hypothesis_number_hits,
     check_preregistration as check_preregistration,
+    evaluate_refutation_criteria as evaluate_refutation_criteria,
 )
 from checks.html import (  # noqa: E402
     validate_html_full as validate_html_full,
@@ -185,7 +193,6 @@ from checks.codes import (  # noqa: E402
     classify_message as classify_message,
 )
 from providers import base as provider_base  # noqa: E402
-from render_report import _is_inside  # noqa: E402
 from textsafe import plain_cell  # noqa: E402
 
 
@@ -196,8 +203,8 @@ _FULLTEXT_ATTEMPT_TAG_RE = re.compile(r"full[\s_-]?text|texto[\s_-]?completo|\bp
 _OK_ATTEMPT_OUTCOMES = frozenset({"used", "ok", "success", "succeeded", "retrieved", "http 200"})
 
 
-def _read_csv_dict(path: Path) -> list[dict[str, str]]:
-    if not path.is_file():
+def _read_csv_dict(path: Path, root: Path | None = None) -> list[dict[str, str]]:
+    if (root is not None and not is_confined(path, root)) or not path.is_file():
         return []
     try:
         with path.open(encoding="utf-8-sig", errors="replace", newline="") as fh:
@@ -246,9 +253,9 @@ def _warn_unattempted_oa_fulltext(
 ) -> None:
     """Warn (P3-PAPER) when an (abstract only) literature row has unattempted OA arXiv/PMC full text."""
     papers_csv = appendix_dir / "papers.csv"
-    if not sources_rows or not papers_csv.is_file():
+    if not sources_rows or not is_confined(papers_csv, appendix_dir) or not papers_csv.is_file():
         return
-    paper_rows = _read_csv_dict(papers_csv)
+    paper_rows = _read_csv_dict(papers_csv, appendix_dir)
     if not paper_rows:
         return
     papers_by_key: dict[str, dict[str, str]] = {}
@@ -262,7 +269,7 @@ def _warn_unattempted_oa_fulltext(
 
     failed_attempts = [
         arow
-        for arow in _read_csv_dict(appendix_dir / "data_attempts.csv")
+        for arow in _read_csv_dict(appendix_dir / "data_attempts.csv", appendix_dir)
         if (out := (arow.get("outcome") or "").strip().lower())
         and out not in _OK_ATTEMPT_OUTCOMES
         and not out.startswith("http 2")
@@ -319,9 +326,12 @@ def _warn_post_output_limitation_attempts(
     from datetime import timezone
 
     attempts_csv = appendix_dir / "data_attempts.csv"
-    if not sources_rows or not attempts_csv.is_file():
+    output_txt = appendix_dir / "output.txt"
+    if not sources_rows or not is_confined(attempts_csv, report_dir) or not attempts_csv.is_file():
         return
-    output_resolved = (appendix_dir / "output.txt").resolve()
+    if not is_confined(output_txt, report_dir):
+        return
+    output_resolved = output_txt.resolve()
     out_dt = None
     for srow in sources_rows:
         if (srow.get("kind") or "").strip().lower() != "own-computation":
@@ -339,7 +349,7 @@ def _warn_post_output_limitation_attempts(
     out_utc = out_dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
     groups: dict[str, dict[str, Any]] = {}
-    for arow in _read_csv_dict(attempts_csv):
+    for arow in _read_csv_dict(attempts_csv, report_dir):
         target_display = plain_cell((arow.get("target_series") or "").strip())
         norm_target = re.sub(r"\s+", " ", target_display).strip().lower()
         if not norm_target:
@@ -365,27 +375,12 @@ def _warn_post_output_limitation_attempts(
         )
 
 
-def validate_report_full(
-    markdown_text: str,
-    *,
-    level: int | None = None,
-    report_dir: Path | None = None,
-    charts_path: Path | None = None,
-    run_since: str | None = None,
-) -> tuple[list[str], list[str]]:
-    """Return (errors, warnings) for a Heurisma markdown report."""
-    errors: list[str] = []
-    warnings: list[str] = []
 
-    if not markdown_text or not markdown_text.strip():
-        return ["Report is empty. All 7 required Heurisma sections must be present."], warnings
-
-    if report_dir is not None and (report_dir / "appendix").is_symlink():
-        (errors if level is not None and level >= 2 else warnings).append(APPENDIX_LINK_MESSAGE)
-        report_dir = None  # nothing behind the link is read
-
-    clean_text = _strip_fenced_code_blocks(markdown_text)
-
+def _check_header_and_verdict(ctx: ValidationContext) -> None:
+    markdown_text = ctx.markdown_text
+    clean_text = ctx.clean_text
+    report_dir = ctx.report_dir
+    errors = ctx.errors
     if HOME_PATH_RE.search(markdown_text):
         errors.append(
             "report.md contains a home-directory path (e.g. /home/<user>/…); remove it so the report does not leak "
@@ -419,6 +414,15 @@ def validate_report_full(
                 f"placeholders); move the rest to Section 4 tables."
             )
 
+    ctx.as_of = as_of
+
+
+def _check_sections_and_tags(ctx: ValidationContext) -> None:
+    clean_text = ctx.clean_text
+    level = ctx.level
+    report_dir = ctx.report_dir
+    errors = ctx.errors
+    warnings = ctx.warnings
     # 1. Check all 7 required top-level section headings in order (EN or ES)
     last_pos = -1
     section_positions: dict[str, int] = {}
@@ -582,596 +586,741 @@ def validate_report_full(
                             f"which violates the epistemic calibration scale."
                         )
 
-    # 6. Level 2 & Level 3 artifact, figure (V1), citation (V2), provenance (V5), hygiene (V6), and verdict-number (P11) checks
-    if level is not None and level >= 2 and report_dir is not None:
-        appendix_dir = report_dir / "appendix"
-        if not appendix_dir.is_dir():
-            errors.append(f"Level {level} report requires an 'appendix/' directory at {appendix_dir}.")
+    ctx.section_positions = section_positions
+    ctx.sources_rows = sources_rows
+    ctx.sources_cols = sources_cols
+
+
+def _check_appendix_presence(ctx: ValidationContext) -> tuple[Path, Path]:
+    appendix_dir = ctx.appendix_dir
+    assert appendix_dir is not None
+    report_dir = ctx.report_dir
+    assert report_dir is not None
+    level = ctx.level
+    errors = ctx.errors
+    py_files = [p for p in appendix_dir.glob("*.py") if is_confined(p, report_dir)]
+    if not py_files:
+        errors.append(f"Level {level} report requires at least one reproducible Python script in {appendix_dir}.")
+    output_txt_path = appendix_dir / "output.txt"
+    if not is_confined(output_txt_path, report_dir):
+        if output_txt_path.is_symlink() or output_txt_path.exists():
+            errors.append("appendix/output.txt is a symlink or resolves outside the report directory and is ignored.")
         else:
-            py_files = list(appendix_dir.glob("*.py"))
-            if not py_files:
-                errors.append(f"Level {level} report requires at least one reproducible Python script in {appendix_dir}.")
-            if not (appendix_dir / "output.txt").is_file():
-                errors.append(f"Level {level} report requires 'appendix/output.txt' with executed script output.")
-            if not (appendix_dir / "sources.csv").is_file():
-                errors.append(f"Level {level} report requires 'appendix/sources.csv' logging sources and access dates.")
-            else:
-                raw_sources_lines = (appendix_dir / "sources.csv").read_text(encoding="utf-8-sig", errors="replace").splitlines()
-                for s_lineno, s_raw_line in enumerate(raw_sources_lines, start=1):
-                    if not s_raw_line.strip() or not s_raw_line.replace(",", "").strip():
-                        errors.append(
-                            f"appendix/sources.csv contains a blank row at line {s_lineno}; remove empty lines."
-                        )
-
-            # V1: {{fig:id}} <-> charts.json consistency (W1: charts.json lives in the report root)
-            charts_json = _find_charts_json(report_dir, appendix_dir, charts_path)
-            if charts_json is None:
-                # P1-6: a table-only study needs no charts.json; it is required only when the report places figures
-                if FIG_MARKER_RE.search(clean_text) or charts_path is not None:
-                    where = charts_path if charts_path is not None else f"{report_dir / 'charts.json'} or {appendix_dir / 'charts.json'}"
-                    errors.append(f"Level {level} report requires charts.json: charts.json not found ({where}).")
-            else:
-                try:
-                    charts_data = json.loads(charts_json.read_text(encoding="utf-8", errors="replace"))
-                except (OSError, ValueError) as exc:
-                    errors.append(f"Invalid JSON in {charts_json}: {exc}")
-                    charts_data = []
-                if re.search(r"(?<![\w\"])-?(?:NaN|Infinity)(?![\w\"])", charts_json.read_text(encoding="utf-8", errors="replace")):
-                    errors.append(
-                        f"{charts_json.name} is not strict JSON: it contains NaN/Infinity (write with allow_nan=False and "
-                        f"drop or fix the non-finite values)."
-                    )
-                if isinstance(charts_data, list) and charts_data:
-                    try:
-                        from svg_charts import validate_charts_schema
-
-                        as_of_for_charts = _as_of_date(markdown_text) or None
-                        for ch in charts_data:
-                            errors.extend(validate_charts_schema(ch, as_of_date=as_of_for_charts))
-                    except ImportError:  # validator run in isolation from svg_charts.py
-                        pass
-                    try:
-                        from svg_charts import chart_warnings
-                    except ImportError:  # validator run in isolation from svg_charts.py
-                        chart_warnings = None  # type: ignore[assignment]
-                    if chart_warnings is not None:
-                        for ch in charts_data:
-                            if isinstance(ch, dict):
-                                warnings.extend(chart_warnings(ch))
-                    chart_ids = {str(ch.get("id") or f"fig_{i + 1}") for i, ch in enumerate(charts_data)}
-                    placed_figs = FIG_MARKER_RE.findall(clean_text)
-                    if not placed_figs:
-                        errors.append(
-                            f"Level >= 2 report with {charts_json.name} must place figures inline using {{{{fig:id}}}} markers."
-                        )
-                    for fid in placed_figs:
-                        if fid not in chart_ids:
-                            errors.append(f"Unknown figure marker '{{{{fig:{fid}}}}}' not found in {charts_json.name}.")
-                    for cid in sorted(chart_ids - set(placed_figs)):
-                        warnings.append(
-                            f"Chart '{cid}' in {charts_json.name} is not placed inline via {{{{fig:{cid}}}}} (will render in Additional Figures)."
-                        )
-
-            # W2: every {{num:key}} marker must resolve against appendix/numbers.json
-            used_num_keys = sorted(set(NUM_MARKER_RE.findall(clean_text)))
-            if used_num_keys:
-                known_keys: set[str] = set()
-                numbers_json = appendix_dir / "numbers.json"
-                if numbers_json.is_file():
-                    try:
-                        loaded_nums = json.loads(numbers_json.read_text(encoding="utf-8", errors="replace"))
-                        if isinstance(loaded_nums, dict):
-                            known_keys = {str(k) for k in loaded_nums}
-                    except (OSError, ValueError) as exc:
-                        errors.append(f"Invalid JSON in appendix/numbers.json: {exc}")
-                for key in used_num_keys:
-                    if key not in known_keys:
-                        errors.append(
-                            f"Unresolved marker '{{{{num:{key}}}}}': key '{key}' not found in appendix/numbers.json."
-                        )
-
-            # V2: In-text citations [@id] <-> sources.csv
-            if sources_rows:
-                valid_claim_ids = {(r.get("claim_id") or "").strip() for r in sources_rows if (r.get("claim_id") or "").strip()}
-                sec4 = _extract_section_slice(clean_text, section_positions, "Findings")
-                all_cited_ids = _extract_citation_ids(clean_text)
-                sec4_cited_ids = _extract_citation_ids(sec4)
-                sec4_has_numeric_cite = bool(NUMERIC_CITE_RE.search(sec4))
-                if not sec4_cited_ids and not sec4_has_numeric_cite:
-                    errors.append(
-                        "Level >= 2 report must include in-text citations (e.g. [@C1]) in Section 4 (Findings)."
-                    )
-                for cid in sorted(set(all_cited_ids) - valid_claim_ids):
-                    errors.append(f"In-text citation '[@{cid}]' does not match any claim_id in appendix/sources.csv.")
-                for uncited in sorted(valid_claim_ids - set(all_cited_ids)):
-                    msg = f"Source '{uncited}' in appendix/sources.csv is never cited in the report text."
-                    (errors if level >= 3 else warnings).append(msg)
-
-                # SRC-TIER: every tier rule matches "Tier N"; any other spelling would slip past all of them
-                _canonical_tiers = {re.sub(r"\s+", " ", v).lower() for v in VALID_TIERS}
-                for srow in sources_rows:
-                    tier_value = (srow.get("tier") or "").strip()
-                    if re.sub(r"\s+", " ", tier_value).lower() not in _canonical_tiers:
-                        errors.append(
-                            f"Source '{(srow.get('claim_id') or '?').strip()}' in appendix/sources.csv has tier "
-                            f"'{tier_value}'; write exactly {', '.join(VALID_TIERS)} (any other spelling bypasses the tier checks)."
-                        )
-                # P1-5: every source row carries a valid kind
-                if sources_rows and "kind" not in [c.strip() for c in sources_cols]:
-                    errors.append(
-                        "appendix/sources.csv has no kind column: add kind (data | literature | press | own-computation) "
-                        "to every row."
-                    )
-                else:
-                    for srow in sources_rows:
-                        cid = (srow.get("claim_id") or "?").strip()
-                        kind_value = (srow.get("kind") or "").strip().lower()
-                        if not kind_value:
-                            errors.append(f"Source '{cid}' in appendix/sources.csv has no kind.")
-                        elif kind_value not in VALID_KINDS:
-                            errors.append(
-                                f"Source '{cid}' in appendix/sources.csv has kind '{kind_value}'; "
-                                f"use one of: {', '.join(VALID_KINDS)}."
-                            )
-
-                warnings.extend(check_source_domains(sources_rows))
-                meta_err, meta_warn = check_source_metadata(report_dir, _as_of_date(markdown_text), level)
-                errors.extend(meta_err)
-                warnings.extend(meta_warn)
-                _resolved_start, _run_src = _resolve_run_start(report_dir, run_since, markdown_text)
-                _run_start_dt = _resolved_start if (_resolved_start is not None and "run.json" in _run_src) else None
-                sel_err, sel_warn = check_selection(
-                    sources_rows, sources_cols, _as_of_date(markdown_text), level,
-                    report_dir=report_dir, run_start=_run_start_dt,
+            errors.append(f"Level {level} report requires 'appendix/output.txt' with executed script output.")
+    elif not output_txt_path.is_file():
+        errors.append(f"Level {level} report requires 'appendix/output.txt' with executed script output.")
+    sources_csv_path = appendix_dir / "sources.csv"
+    if not is_confined(sources_csv_path, report_dir):
+        if sources_csv_path.is_symlink() or sources_csv_path.exists():
+            errors.append("appendix/sources.csv is a symlink or resolves outside the report directory and is ignored.")
+        else:
+            errors.append(f"Level {level} report requires 'appendix/sources.csv' logging sources and access dates.")
+    elif not sources_csv_path.is_file():
+        errors.append(f"Level {level} report requires 'appendix/sources.csv' logging sources and access dates.")
+    else:
+        raw_sources_lines = sources_csv_path.read_text(encoding="utf-8-sig", errors="replace").splitlines()
+        for s_lineno, s_raw_line in enumerate(raw_sources_lines, start=1):
+            if not s_raw_line.strip() or not s_raw_line.replace(",", "").strip():
+                errors.append(
+                    f"appendix/sources.csv contains a blank row at line {s_lineno}; remove empty lines."
                 )
-                errors.extend(sel_err)
-                warnings.extend(sel_warn)
-                warnings.extend(check_inbox(report_dir, sources_rows))
-                _nums_data_for_checks: dict[str, Any] | None = None
-                _nums_path = appendix_dir / "numbers.json"
-                if _nums_path.is_file():
-                    try:
-                        _loaded_n = json.loads(_nums_path.read_text(encoding="utf-8", errors="replace"))
-                        if isinstance(_loaded_n, dict):
-                            _nums_data_for_checks = _loaded_n
-                    except (OSError, ValueError):
-                        pass
-                pre_err, pre_warn = check_preregistration(
-                    report_dir, clean_text, section_positions,
-                    level=level, run_start=_run_start_dt, numbers_data=_nums_data_for_checks,
+
+    return output_txt_path, sources_csv_path
+
+
+def _check_charts_and_numbers(ctx: ValidationContext) -> None:
+    markdown_text = ctx.markdown_text
+    clean_text = ctx.clean_text
+    level = ctx.level
+    report_dir = ctx.report_dir
+    appendix_dir = ctx.appendix_dir
+    assert level is not None and report_dir is not None and appendix_dir is not None
+    charts_path = ctx.charts_path
+    errors = ctx.errors
+    warnings = ctx.warnings
+    # V1: {{fig:id}} <-> charts.json consistency (W1: charts.json lives in the report root)
+    charts_json = _find_charts_json(report_dir, appendix_dir, charts_path)
+    if charts_json is None:
+        # P1-6: a table-only study needs no charts.json; it is required only when the report places figures
+        if FIG_MARKER_RE.search(clean_text) or charts_path is not None:
+            where = charts_path if charts_path is not None else f"{report_dir / 'charts.json'} or {appendix_dir / 'charts.json'}"
+            errors.append(f"Level {level} report requires charts.json: charts.json not found ({where}).")
+    else:
+        try:
+            charts_data = json.loads(charts_json.read_text(encoding="utf-8", errors="replace"))
+        except (OSError, ValueError) as exc:
+            errors.append(f"Invalid JSON in {charts_json}: {exc}")
+            charts_data = []
+        if re.search(r"(?<![\w\"])-?(?:NaN|Infinity)(?![\w\"])", charts_json.read_text(encoding="utf-8", errors="replace")):
+            errors.append(
+                f"{charts_json.name} is not strict JSON: it contains NaN/Infinity (write with allow_nan=False and "
+                f"drop or fix the non-finite values)."
+            )
+        if isinstance(charts_data, list) and charts_data:
+            try:
+                from svg_charts import validate_charts_schema
+
+                as_of_for_charts = _as_of_date(markdown_text) or None
+                for ch in charts_data:
+                    errors.extend(validate_charts_schema(ch, as_of_date=as_of_for_charts))
+            except ImportError:  # validator run in isolation from svg_charts.py
+                pass
+            try:
+                from svg_charts import chart_warnings
+            except ImportError:  # validator run in isolation from svg_charts.py
+                chart_warnings = None  # type: ignore[assignment]
+            if chart_warnings is not None:
+                for ch in charts_data:
+                    if isinstance(ch, dict):
+                        warnings.extend(chart_warnings(ch))
+            chart_ids = {str(ch.get("id") or f"fig_{i + 1}") for i, ch in enumerate(charts_data)}
+            placed_figs = FIG_MARKER_RE.findall(clean_text)
+            if not placed_figs:
+                errors.append(
+                    f"Level >= 2 report with {charts_json.name} must place figures inline using {{{{fig:id}}}} markers."
                 )
-                errors.extend(pre_err)
-                warnings.extend(pre_warn)
-                paper_err, paper_warn = check_papers(report_dir, sources_rows, set(_extract_citation_ids(clean_text)), level, _run_start_dt)
-                errors.extend(paper_err)
-                warnings.extend(paper_warn)
-                conj_err, conj_warn = check_conjectures(report_dir, clean_text, section_positions, sources_rows, level)
-                errors.extend(conj_err)
-                warnings.extend(conj_warn)
-                formal_err, formal_warn = check_formal_proofs(
-                    report_dir, sources_rows, clean_text, section_positions, level, _run_start_dt
+            for fid in placed_figs:
+                if fid not in chart_ids:
+                    errors.append(f"Unknown figure marker '{{{{fig:{fid}}}}}' not found in {charts_json.name}.")
+            for cid in sorted(chart_ids - set(placed_figs)):
+                warnings.append(
+                    f"Chart '{cid}' in {charts_json.name} is not placed inline via {{{{fig:{cid}}}}} (will render in Additional Figures)."
                 )
-                errors.extend(formal_err)
-                warnings.extend(formal_warn)
 
-                # V5a: file:// rows in sources.csv must include a sha256 hash
-                for row_idx, srow in enumerate(sources_rows, start=1):
-                    url = (srow.get("url") or "").strip()
-                    is_own = (srow.get("kind") or "").strip().lower() == "own-computation"
-                    if url and not is_own and (url.startswith("file://") or "://" not in url):  # file:// or scheme-less local path
-                        title = srow.get("source_title") or ""
-                        sha_col = (srow.get("sha256") or "").strip()
-                        has_hash = bool(SHA_HEX_RE.search(sha_col)) or (
-                            "sha256" in title.lower() and bool(SHA_HEX_RE.search(title))
-                        )
-                        if not has_hash:
-                            errors.append(
-                                f"Local source row {row_idx} ('{url}') in appendix/sources.csv must include a SHA-256 hash "
-                                f"(in source_title or sha256 column)."
-                            )
-                        else:
-                            # P0-1: recompute the hash; a declared hash that no longer matches the file is an error
-                            declared = _declared_sha(srow)
-                            local_file = _local_source_path(url, report_dir)
-                            if declared and not local_file.is_file():
-                                (errors if level >= 3 else warnings).append(
-                                    f"'{url}' is registered in appendix/sources.csv with sha256 {declared} but was not found "
-                                    f"on disk."
-                                )
-                            elif declared:
-                                actual = _file_sha256(local_file)
-                                if not actual.startswith(declared):
-                                    errors.append(
-                                        f"'{url}' changed since it was registered in appendix/sources.csv: "
-                                        f"SHA-256 {actual[:12]} != declared {declared}."
-                                    )
-            else:
-                _resolved_start, _run_src = _resolve_run_start(report_dir, run_since, markdown_text)
-                _run_start_dt = _resolved_start if (_resolved_start is not None and "run.json" in _run_src) else None
-                paper_err, paper_warn = check_papers(
-                    report_dir, sources_rows, set(_extract_citation_ids(clean_text)), level, _run_start_dt
+    # W2: every {{num:key}} marker must resolve against appendix/numbers.json
+    used_num_keys = sorted(set(NUM_MARKER_RE.findall(clean_text)))
+    if used_num_keys:
+        known_keys: set[str] = set()
+        numbers_json = appendix_dir / "numbers.json"
+        if not is_confined(numbers_json, report_dir):
+            if numbers_json.is_symlink() or numbers_json.exists():
+                errors.append("appendix/numbers.json is a symlink or resolves outside the report directory and is ignored.")
+        elif numbers_json.is_file():
+            try:
+                loaded_nums = json.loads(numbers_json.read_text(encoding="utf-8", errors="replace"))
+                if isinstance(loaded_nums, dict):
+                    known_keys = {str(k) for k in loaded_nums}
+            except (OSError, ValueError) as exc:
+                errors.append(f"Invalid JSON in appendix/numbers.json: {exc}")
+        for key in used_num_keys:
+            if key not in known_keys:
+                errors.append(
+                    f"Unresolved marker '{{{{num:{key}}}}}': key '{key}' not found in appendix/numbers.json."
                 )
-                errors.extend(paper_err)
-                warnings.extend(paper_warn)
-                conj_err, conj_warn = check_conjectures(report_dir, clean_text, section_positions, sources_rows, level)
-                errors.extend(conj_err)
-                warnings.extend(conj_warn)
-                formal_err, formal_warn = check_formal_proofs(
-                    report_dir, sources_rows, clean_text, section_positions, level, _run_start_dt
+
+    _nums_data_for_checks: dict[str, Any] | None = None
+    _nums_path = appendix_dir / "numbers.json"
+    if is_confined(_nums_path, report_dir) and _nums_path.is_file():
+        try:
+            _loaded_n = json.loads(_nums_path.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(_loaded_n, dict):
+                _nums_data_for_checks = _loaded_n
+        except (OSError, ValueError):
+            pass
+
+    ctx.numbers_data = _nums_data_for_checks
+
+
+def _check_sources_and_hashes(ctx: ValidationContext, sources_csv_path: Path) -> None:
+    markdown_text = ctx.markdown_text
+    clean_text = ctx.clean_text
+    level = ctx.level
+    report_dir = ctx.report_dir
+    appendix_dir = ctx.appendix_dir
+    assert level is not None and report_dir is not None and appendix_dir is not None
+    run_since = ctx.run_since
+    section_positions = ctx.section_positions
+    _nums_data_for_checks = ctx.numbers_data
+    errors = ctx.errors
+    warnings = ctx.warnings
+    sources_rows = ctx.sources_rows
+    sources_cols = ctx.sources_cols
+    # V2: In-text citations [@id] <-> sources.csv
+    if sources_rows:
+        valid_claim_ids = {(r.get("claim_id") or "").strip() for r in sources_rows if (r.get("claim_id") or "").strip()}
+        sec4 = _extract_section_slice(clean_text, section_positions, "Findings")
+        all_cited_ids = _extract_citation_ids(clean_text)
+        sec4_cited_ids = _extract_citation_ids(sec4)
+        sec4_has_numeric_cite = bool(NUMERIC_CITE_RE.search(sec4))
+        if not sec4_cited_ids and not sec4_has_numeric_cite:
+            errors.append(
+                "Level >= 2 report must include in-text citations (e.g. [@C1]) in Section 4 (Findings)."
+            )
+        for cid in sorted(set(all_cited_ids) - valid_claim_ids):
+            errors.append(f"In-text citation '[@{cid}]' does not match any claim_id in appendix/sources.csv.")
+        for uncited in sorted(valid_claim_ids - set(all_cited_ids)):
+            msg = f"Source '{uncited}' in appendix/sources.csv is never cited in the report text."
+            (errors if level >= 3 else warnings).append(msg)
+
+        # SRC-TIER: every tier rule matches "Tier N"; any other spelling would slip past all of them
+        _canonical_tiers = {re.sub(r"\s+", " ", v).lower() for v in VALID_TIERS}
+        for srow in sources_rows:
+            tier_value = (srow.get("tier") or "").strip()
+            if re.sub(r"\s+", " ", tier_value).lower() not in _canonical_tiers:
+                errors.append(
+                    f"Source '{(srow.get('claim_id') or '?').strip()}' in appendix/sources.csv has tier "
+                    f"'{tier_value}'; write exactly {', '.join(VALID_TIERS)} (any other spelling bypasses the tier checks)."
                 )
-                errors.extend(formal_err)
-                warnings.extend(formal_warn)
-
-            # P0-1 & R3: hashes logged by fetch_data.py are recomputed; missing logged files are flagged
-            dl_csv = appendix_dir / "download_log.csv"
-            if dl_csv.is_file():
-                try:
-                    with dl_csv.open(encoding="utf-8-sig", errors="replace", newline="") as fh:
-                        dl_rows = list(csv.DictReader(fh))
-                except (OSError, csv.Error, UnicodeDecodeError):
-                    dl_rows = []
-                latest_dl: dict[str, str] = {}
-                for dl in dl_rows:
-                    fname = (dl.get("file") or "").strip()
-                    declared_dl = SHA_HEX_RE.search((dl.get("sha256") or "").strip())
-                    if fname and declared_dl:
-                        norm_fname = fname.replace("\\", "/")
-                        latest_dl[norm_fname] = declared_dl.group(0).lower()
-                withheld = read_withheld(appendix_dir)
-                for norm_fname, declared_sha in latest_dl.items():
-                    target = appendix_dir / "data" / norm_fname
-                    if target.is_file():
-                        actual = _file_sha256(target)
-                        if not actual.startswith(declared_sha):
-                            errors.append(
-                                f"appendix/download_log.csv: '{norm_fname}' changed since it was logged: "
-                                f"SHA-256 {actual[:12]} != declared {declared_sha[:12]}."
-                            )
-                    elif (
-                        not norm_fname.startswith("papers/raw/")
-                        and withheld.get(f"data/{norm_fname}") != declared_sha
-                    ):
-                        warnings.append(
-                            f"appendix/download_log.csv: '{norm_fname}' was logged as downloaded "
-                            f"(SHA-256 {declared_sha[:12]}) but the file is missing from appendix/data/ "
-                            f"(re-fetch it or declare withheld publisher PDFs in appendix/data/papers/EXCLUDED.csv)."
-                        )
-
-            # V5b (P1-2): every file in appendix/data/ must be registered by exact relative path or declared hash
-            data_dir = appendix_dir / "data"
-            if data_dir.is_dir():
-                registered_paths, registered_hashes = _registered_data_files(report_dir, appendix_dir, sources_rows)
-                for fp in sorted(data_dir.rglob("*")):
-                    if not fp.is_file() or "__pycache__" in fp.parts:
-                        continue
-                    rel = fp.relative_to(data_dir).as_posix()
-                    if rel in registered_paths or f"data/{rel}" == WITHHELD_MANIFEST:
-                        continue
-                    actual = _file_sha256(fp)
-                    if any(actual.startswith(h) for h in registered_hashes):
-                        continue
-                    warnings.append(
-                        f"Orphan data file 'appendix/data/{rel}' is not logged in "
-                        f"appendix/download_log.csv or appendix/sources.csv."
-                    )
-
-            # V5c: data_attempts.csv canonical columns check (D2)
-            attempts_csv = appendix_dir / "data_attempts.csv"
-            if attempts_csv.is_file():
-                try:
-                    with attempts_csv.open(encoding="utf-8", errors="replace", newline="") as fh:
-                        reader = csv.reader(fh)
-                        header = [c.strip() for c in next(reader, [])]
-                    missing_cols = [c for c in CANONICAL_DATA_ATTEMPTS_COLS if c not in header]
-                    if missing_cols:
-                        errors.append(
-                            f"appendix/data_attempts.csv is missing canonical column(s): {', '.join(missing_cols)}."
-                        )
-                except (OSError, UnicodeDecodeError) as exc:
-                    errors.append(f"Unable to read appendix/data_attempts.csv: {exc}")
-
-            # F2: an own computation (the report's own code) can never be Tier 1 evidence
+        # P1-5: every source row carries a valid kind
+        if sources_rows and "kind" not in [c.strip() for c in sources_cols]:
+            errors.append(
+                "appendix/sources.csv has no kind column: add kind (data | literature | press | own-computation) "
+                "to every row."
+            )
+        else:
             for srow in sources_rows:
-                if (srow.get("kind") or "").strip().lower() == "own-computation" and re.search(
-                    r"\bTier\s*1\b", srow.get("tier") or "", re.IGNORECASE
-                ):
+                cid = (srow.get("claim_id") or "?").strip()
+                kind_value = (srow.get("kind") or "").strip().lower()
+                if not kind_value:
+                    errors.append(f"Source '{cid}' in appendix/sources.csv has no kind.")
+                elif kind_value not in VALID_KINDS:
                     errors.append(
-                        f"Source '{(srow.get('claim_id') or '?').strip()}' has kind=own-computation but tier Tier 1; "
-                        f"the report's own computation is not independent evidence (use Tier 2/3 or a different kind)."
+                        f"Source '{cid}' in appendix/sources.csv has kind '{kind_value}'; "
+                        f"use one of: {', '.join(VALID_KINDS)}."
                     )
 
-            # F1: source described as retrieved/full text although data_attempts.csv logs a failed attempt for its URL
-            if attempts_csv.is_file():
-                try:
-                    with attempts_csv.open(encoding="utf-8", errors="replace", newline="") as fh:
-                        attempt_rows = list(csv.DictReader(fh))
-                except (OSError, UnicodeDecodeError):
-                    attempt_rows = []
-                ok_outcomes = {"used", "ok", "success", "succeeded", "retrieved"}
-                for srow in sources_rows:
-                    surl = (srow.get("url") or "").strip()
-                    stitle = (srow.get("source_title") or "").lower()
-                    if not surl or not re.search(r"full[\s-]?text|open[\s-]access|retrieved", stitle):
-                        continue
-                    for arow in attempt_rows:
-                        outcome = (arow.get("outcome") or "").strip().lower()
-                        touches = surl in (arow.get("query_or_endpoint") or "") or surl in (arow.get("source_tried") or "")
-                        if touches and outcome and outcome not in ok_outcomes:
-                            warnings.append(
-                                f"Source '{(srow.get('claim_id') or '?').strip()}' is described as full text/retrieved but "
-                                f"appendix/data_attempts.csv logs a failed attempt for the same URL ({surl}): "
-                                f"'{arow.get('outcome')}'."
-                            )
-                            break
+        warnings.extend(check_source_domains(sources_rows))
+        meta_err, meta_warn = check_source_metadata(report_dir, _as_of_date(markdown_text), level)
+        errors.extend(meta_err)
+        warnings.extend(meta_warn)
+        _resolved_start, _run_src = _resolve_run_start(report_dir, run_since, markdown_text)
+        _run_start_dt = _resolved_start if (_resolved_start is not None and "run.json" in _run_src) else None
+        sel_err, sel_warn = check_selection(
+            sources_rows, sources_cols, _as_of_date(markdown_text), level,
+            report_dir=report_dir, run_start=_run_start_dt,
+        )
+        errors.extend(sel_err)
+        warnings.extend(sel_warn)
+        warnings.extend(check_inbox(report_dir, sources_rows))
+        pre_err, pre_warn = check_preregistration(
+            report_dir, clean_text, section_positions,
+            level=level, run_start=_run_start_dt, numbers_data=_nums_data_for_checks,
+        )
+        errors.extend(pre_err)
+        warnings.extend(pre_warn)
+        paper_err, paper_warn = check_papers(report_dir, sources_rows, set(_extract_citation_ids(clean_text)), level, _run_start_dt)
+        errors.extend(paper_err)
+        warnings.extend(paper_warn)
+        conj_err, conj_warn = check_conjectures(report_dir, clean_text, section_positions, sources_rows, level)
+        errors.extend(conj_err)
+        warnings.extend(conj_warn)
+        formal_err, formal_warn = check_formal_proofs(
+            report_dir, sources_rows, clean_text, section_positions, level, _run_start_dt
+        )
+        errors.extend(formal_err)
+        warnings.extend(formal_warn)
 
-            # R6: opt-in provenance warnings for unattempted OA full text and post-output limitation attempts
-            _warn_unattempted_oa_fulltext(appendix_dir, sources_rows, warnings)
-            _warn_post_output_limitation_attempts(report_dir, appendix_dir, sources_rows, warnings)
-
-            # P2: every subagent gate leaves a trace in appendix/gates/ (a manual record when no subagents exist)
-            gates_dir = appendix_dir / "gates"
-            gate_sink = errors if level == 3 else warnings
-            rv_path = gates_dir / "reviewer.md"
-            if rv_path.is_file():  # a reviewer gate that exists is bound to analysis.py and Challenge.lean at any level
-                rv_text = rv_path.read_text(encoding="utf-8", errors="replace")
-                _check_analysis_anchor(rv_text, report_dir, clean_text, section_positions, gate_sink, warnings)
-                _check_formal_anchor(rv_text, report_dir, clean_text, section_positions, gate_sink)
-            for gate in GATE_FILES:
-                if gate == "reviewer" and level != 3:  # Reviewer #2 is dispatched at Level 3 only
-                    continue
-                gpath = gates_dir / f"{gate}.md"
-                readable = _is_inside(gpath, appendix_dir) and gpath.is_file()
-                gtext = gpath.read_text(encoding="utf-8", errors="replace") if readable else ""
-                if not gtext.strip():
-                    gate_sink.append(
-                        f"appendix/gates/{gate}.md is missing or empty; save the {gate.replace('_', '-')} gate output "
-                        f"(or the manual checks that replaced it) there."
-                    )
-                    continue
-                if len(gtext.strip()) < GATE_MIN_CHARS:
-                    gate_sink.append(
-                        f"appendix/gates/{gate}.md is under {GATE_MIN_CHARS} characters; save the gate's full answer, "
-                        f"not a placeholder."
-                    )
-                missing = [label for label, pattern in GATE_MARKERS[gate] if not re.search(pattern, gtext, re.MULTILINE | re.IGNORECASE)]
-                if missing:
-                    gate_sink.append(
-                        f"appendix/gates/{gate}.md is missing marker(s) its prompt requires: {', '.join(missing)} "
-                        f"(see references/agents/{gate.replace('_', '-')}.md, Output section)."
-                    )
-                _check_gate_binding(gate, gtext, report_dir, clean_text, section_positions, gate_sink, warnings, errors=errors)
-                sec7_text = _extract_section_slice(clean_text, section_positions, "Limitations & Open Questions")
-                if gate == "qa":
-                    consistency_errs = qa_gate_consistency_errors(gtext)
-                    gate_sink.extend(consistency_errs)
-                    has_qa_pass = bool(re.search(r"^\s*QA:\s*PASS\b", gtext, re.MULTILINE | re.IGNORECASE))
-                    if has_qa_pass and not consistency_errs:
-                        if "qa-disclosure" in sec7_text:
-                            gate_sink.append(
-                                "Section 7 has a qa-disclosure block although appendix/gates/qa.md says QA: PASS; remove it."
-                            )
-                    else:
-                        # Failed checks are accepted only through the Section 7 qa-disclosure block, which the QA
-                        # hash ignores, so accepting them does not make the gate stale.
-                        qa_failed = {
-                            m.group(1)
-                            for m in re.finditer(r"^\s*(\d+)[.)]?\s+FAIL\b", gtext, re.MULTILINE | re.IGNORECASE)
-                        }
-                        problems = qa_disclosure_errors(sec7_text, qa_failed)
-                        if problems:
-                            gate_sink.append(
-                                "appendix/gates/qa.md has no 'QA: PASS' line; fix the failed checks and re-run QA, or "
-                                "accept them in a Section 7 <!-- qa-disclosure --> block: " + " ".join(problems)
-                            )
-                        elif not consistency_errs:
-                            warnings.append(
-                                NOTICE_PREFIX + f"QA accepted with {len(qa_failed)} failed checks "
-                                f"({', '.join(sorted(qa_failed))}); see appendix/gates/qa.md and Section 7."
-                            )
-                if gate == "source_verifier":
-                    gate_sink.extend(sv_gate_consistency_errors(gtext))
-                if (
-                    gate == "source_verifier"
-                    and re.search(r"^\s*SOURCE-VERIFIER:\s*FAIL\b", gtext, re.MULTILINE | re.IGNORECASE)
-                ):
-                    has_sv_cite_in_sec7 = "gates/source_verifier.md" in sec7_text
-                    # Each problem line `<check #> · <target_id> · ...` (with or without its own list number) must have
-                    # its target_id named with substantive justification in Section 7.
-                    sv_targets = [
-                        m.group(2).strip()
-                        for m in re.finditer(
-                            r"^\s*(?:\d+[.)]\s+)?(\d+)\s*·\s*([^·\n]+?)\s*·", gtext, re.MULTILINE
+        # V5a: manifest rows and file:// / local rows in sources.csv must verify against on-disk SHA-256
+        _, saved_dl_names, saved_dl_shas = _download_proof(report_dir, include_attempts=False)
+        for row_idx, srow in enumerate(sources_rows, start=1):
+            is_manifest, manifest_errs = verify_manifest_row(
+                report_dir, srow, saved_dl_shas, saved_dl_names
+            )
+            if is_manifest:
+                for merr in manifest_errs:
+                    if merr not in errors:
+                        errors.append(merr)
+                continue
+            url = (srow.get("url") or "").strip()
+            is_own = (srow.get("kind") or "").strip().lower() == "own-computation"
+            if url and (url.startswith("file://") or "://" not in url):  # file:// or scheme-less local path
+                title = srow.get("source_title") or ""
+                sha_col = (srow.get("sha256") or "").strip()
+                has_hash = bool(SHA_HEX_RE.search(sha_col)) or (
+                    "sha256" in title.lower() and bool(SHA_HEX_RE.search(title))
+                )
+                if not has_hash:
+                    if not is_own or sha_col:
+                        errors.append(
+                            f"Local source row {row_idx} ('{url}') in appendix/sources.csv must include a SHA-256 hash "
+                            f"(in source_title or sha256 column)."
                         )
-                        if m.group(2).strip()
-                    ]
-                    unjustified = sv_unjustified_targets(sec7_text, sv_targets)
-                    if not (has_sv_cite_in_sec7 and sv_targets and not unjustified):
-                        pending = f" Missing a line for: {'; '.join(unjustified)}." if unjustified else ""
-                        gate_sink.append(
-                            "appendix/gates/source_verifier.md ends in SOURCE-VERIFIER: FAIL; fix the problems and re-run the gate, or "
-                            "cite appendix/gates/source_verifier.md in Section 7 and give each accepted problem its own line naming it, "
-                            f"with a [reason-code] ({', '.join(QA_FAIL_REASON_CODES)}) and a justification.{pending}"
-                        )
-                    else:
-                        warnings.append(
-                            NOTICE_PREFIX + f"source-verifier FAIL accepted for {len(sv_targets)} problem(s) in Section 7; "
-                            f"see appendix/gates/source_verifier.md."
-                        )
-
-            # C8: gate files are embedded in report.html, so they must not quote home paths or literal markers
-            if gates_dir.is_dir():
-                for gpath in sorted(gates_dir.glob("*.md")):
-                    if not _is_inside(gpath, appendix_dir):
-                        continue
-                    gtext = gpath.read_text(encoding="utf-8", errors="replace")
-                    if HOME_PATH_RE.search(gtext):
-                        gate_sink_any = errors if level == 3 else warnings
-                        gate_sink_any.append(
-                            f"appendix/gates/{gpath.name} quotes a home-directory path; it is embedded in report.html, "
-                            f"so report counts instead (e.g. 'home-directory paths in report.html: 0')."
-                        )
-                    non_quote_text = "\n".join(
-                        ln for ln in gtext.splitlines() if not re.match(r"^\s*QUOTE:", ln)
-                    )
-                    if re.search(r"\{\{(?:num|fig):", non_quote_text):
-                        (errors if level == 3 else warnings).append(
-                            f"appendix/gates/{gpath.name} contains a literal {{{{num:…}}}}/{{{{fig:…}}}} marker; write "
-                            f"'number placeholder' or 'figure marker' instead."
-                        )
-
-            # P1: a limitation cannot rest on attempts inherited from an earlier run (needs attempted_utc column)
-            if attempts_csv.is_file():
-                try:
-                    with attempts_csv.open(encoding="utf-8-sig", errors="replace", newline="") as fh:
-                        att_reader = csv.DictReader(fh)
-                        att_cols = [c.strip() for c in (att_reader.fieldnames or [])]
-                        att_rows = list(att_reader)
-                except (OSError, UnicodeDecodeError):
-                    att_cols, att_rows = [], []
-                start, start_src = _resolve_run_start(report_dir, run_since, markdown_text)
-                since = start.strftime("%Y-%m-%dT%H:%M:%SZ") if start else ""
-                if start is not None and start_src == "report date":
-                    warnings.append(
-                        "no appendix/run.json: the run start is taken from the report date (day granularity), so a failure "
-                        "logged earlier the same day counts as fresh; stamp the run with `local_data.py run-start` in Stage 0."
-                    )
-                inherit_sink = errors if level == 3 else warnings
-                if "attempted_utc" not in att_cols:
-                    inherit_sink.append(
-                        "appendix/data_attempts.csv has no attempted_utc column: every attempt is treated as inherited; "
-                        "add the column and re-run the rungs behind each limitation."
-                    )
-                elif not since:
-                    warnings.append("cannot determine run start; pass --run-since YYYY-MM-DD")
                 else:
-                    ok_out = {"used", "ok", "success", "succeeded", "retrieved"}
-                    limits_text = _extract_section_slice(clean_text, section_positions, "Limitations & Open Questions")
-                    leaning_lines = [ln for ln in limits_text.splitlines() if ln.strip()] + [
-                        ln for ln in clean_text.splitlines() if re.search(r"\b(?:Deferred|Diferida)\b", ln, re.IGNORECASE)
-                    ]
-                    fresh_targets: set[str] = set()
-                    stale_targets: dict[str, str] = {}
-                    for arow in att_rows:
-                        outcome = (arow.get("outcome") or "").strip().lower()
-                        if not outcome or outcome in ok_out:
-                            continue
-                        att_target = plain_cell((arow.get("target_series") or arow.get("source_tried") or "?").strip())
-                        stamp = (arow.get("attempted_utc") or "").strip()
-                        stamp_dt = _parse_utc(stamp)
-                        if stamp_dt is not None and stamp_dt >= start:
-                            fresh_targets.add(att_target)
-                            continue
-                        # C3: only failures that end in a limitation (no real fallback) or that the report leans on
-                        fallback = (arow.get("fallback_used") or "").strip().lower()
-                        ends_in_limitation = not fallback or fallback.startswith(LIMITATION_FALLBACKS)
-                        named = _named_in_any(att_target, leaning_lines)
-                        if ends_in_limitation or named:
-                            stale_targets.setdefault(att_target, stamp or "no date")
-                    for att_target, stamp in sorted(stale_targets.items()):
-                        if att_target in fresh_targets:
-                            continue
-                        inherit_sink.append(
-                            f"Data attempt for '{att_target}' in appendix/data_attempts.csv is inherited from an earlier run "
-                            f"({stamp} < run start {since}); re-run the rung in this session before relying on the limitation."
+                    # P0-1: recompute the hash; a declared hash that no longer matches the file is an error
+                    declared = _declared_sha(srow)
+                    local_file = _local_source_path(url, report_dir)
+                    if declared and not local_file.is_file():
+                        (errors if level >= 3 else warnings).append(
+                            f"'{url}' is registered in appendix/sources.csv with sha256 {declared} but was not found "
+                            f"on disk."
                         )
+                    elif declared:
+                        actual = _file_sha256(local_file)
+                        if not actual.startswith(declared):
+                            errors.append(
+                                f"'{url}' changed since it was registered in appendix/sources.csv: "
+                                f"SHA-256 {actual[:12]} != declared {declared}."
+                            )
+    else:
+        _resolved_start, _run_src = _resolve_run_start(report_dir, run_since, markdown_text)
+        _run_start_dt = _resolved_start if (_resolved_start is not None and "run.json" in _run_src) else None
+        _pre_path = appendix_dir / "preregistration.json"
+        if _pre_path.is_symlink() or _pre_path.exists():
+            pre_err, pre_warn = check_preregistration(
+                report_dir, clean_text, section_positions,
+                level=level, run_start=_run_start_dt, numbers_data=_nums_data_for_checks,
+            )
+            errors.extend(pre_err)
+            warnings.extend(pre_warn)
+        paper_err, paper_warn = check_papers(
+            report_dir, sources_rows, set(_extract_citation_ids(clean_text)), level, _run_start_dt
+        )
+        errors.extend(paper_err)
+        warnings.extend(paper_warn)
+        conj_err, conj_warn = check_conjectures(report_dir, clean_text, section_positions, sources_rows, level)
+        errors.extend(conj_err)
+        warnings.extend(conj_warn)
+        formal_err, formal_warn = check_formal_proofs(
+            report_dir, sources_rows, clean_text, section_positions, level, _run_start_dt
+        )
+        errors.extend(formal_err)
+        warnings.extend(formal_warn)
 
-            # V6: Hygiene warnings (__pycache__, .pyc, .lake, 0-byte files)
-            pycache_found = False
-            lake_found = False
-            for fp in sorted(appendix_dir.rglob("*"), key=lambda p: p.relative_to(appendix_dir).parts):
-                if not _is_inside(fp, appendix_dir):
-                    if fp.is_symlink():
-                        warnings.append(f"appendix/{fp.relative_to(appendix_dir).as_posix()} is a symlink and is ignored")
-                    continue
-                if "__pycache__" in fp.parts or fp.suffix == ".pyc":
-                    pycache_found = True
-                    continue
-                if ".lake" in fp.parts:
-                    lake_found = True
-                    continue
-                if fp.is_file() and fp.stat().st_size == 0:
-                    warnings.append(f"0-byte file detected in appendix: 'appendix/{fp.relative_to(appendix_dir).as_posix()}'.")
-            if pycache_found:
-                warnings.append(
-                    "Python bytecode artifacts (__pycache__ / .pyc) found in appendix/; run scripts with 'python3 -B'."
-                )
-            if lake_found:
-                warnings.append(
-                    "Lean build cache (.lake/) found in appendix/; remove it or re-run formal_math.py check."
-                )
+    ctx.sources_rows = sources_rows
+    ctx.sources_cols = sources_cols
 
-            # P11: Optional verdict-number cross-check against appendix/output.txt
-            output_txt = appendix_dir / "output.txt"
-            if output_txt.is_file() and "{{num:" not in markdown_text:
-                vm = re.search(r"(?:Calibrated Verdict|Veredicto calibrado)\s*:\**\s*(.+)", clean_text, re.IGNORECASE)
-                if vm:
-                    out_text = output_txt.read_text(encoding="utf-8", errors="replace")
-                    verdict_nums = re.findall(r"\b\d+(?:[.,]\d+)?\b", vm.group(1))
-                    missing_nums = [
-                        n for n in verdict_nums
-                        if len(n) >= 2 and n not in out_text and n.replace(",", ".") not in out_text
-                    ]
-                    if missing_nums:
-                        warnings.append(
-                            f"Calibrated Verdict number(s) not found literally in appendix/output.txt: {', '.join(missing_nums[:5])}."
-                        )
 
-            # P3/C5: figures that come from output.txt should come through {{num:key}} (numbers.json), not be retyped
-            if output_txt.is_file():
-                out_txt = output_txt.read_text(encoding="utf-8", errors="replace")
-
-                def _typed_from_output(section_text: str, pattern: re.Pattern[str]) -> set[str]:
-                    body = re.sub(r"^#{1,6}\s.*$|\[@[^\]]+\]|\{\{[^}]+\}\}", "", section_text, flags=re.MULTILINE)
-                    body = SECTION_REF_RE.sub("", body)
-                    return {
-                        t
-                        for t in pattern.findall(body)
-                        if not re.fullmatch(r"(?:19|20)\d\d", t)
-                        and re.search(rf"(?<![\d.,]){re.escape(t)}(?!\d)", out_txt)
-                    }
-
-                summary = _extract_section_slice(clean_text, section_positions, "Executive Summary")
-                typed_summary = _typed_from_output(summary, SUMMARY_NUM_RE)
-                if len(typed_summary) >= MIN_TYPED_SUMMARY and not NUM_MARKER_RE.search(summary):
-                    (errors if level == 3 else warnings).append(
-                        f"Calibrated Verdict / Section 1 retypes {len(typed_summary)} figure(s) from appendix/output.txt "
-                        f"({', '.join(sorted(typed_summary)[:4])}) and uses no {{{{num:key}}}} placeholder; export them to "
-                        f"appendix/numbers.json and write {{{{num:key}}}}."
+def _check_data_and_provenance(ctx: ValidationContext) -> tuple[Path, bool]:
+    report_dir = ctx.report_dir
+    appendix_dir = ctx.appendix_dir
+    assert report_dir is not None and appendix_dir is not None
+    sources_rows = ctx.sources_rows
+    errors = ctx.errors
+    warnings = ctx.warnings
+    # P0-1 & R3: hashes logged by fetch_data.py are recomputed; missing logged files are flagged
+    dl_csv = appendix_dir / "download_log.csv"
+    if not is_confined(dl_csv, report_dir):
+        if dl_csv.is_symlink() or dl_csv.exists():
+            errors.append("appendix/download_log.csv is a symlink or resolves outside the report directory and is ignored.")
+    elif dl_csv.is_file():
+        try:
+            with dl_csv.open(encoding="utf-8-sig", errors="replace", newline="") as fh:
+                dl_rows = list(csv.DictReader(fh))
+        except (OSError, csv.Error, UnicodeDecodeError):
+            dl_rows = []
+        latest_dl: dict[str, str] = {}
+        for dl in dl_rows:
+            fname = (dl.get("file") or "").strip()
+            declared_dl = SHA_HEX_RE.search((dl.get("sha256") or "").strip())
+            if fname and declared_dl:
+                norm_fname = fname.replace("\\", "/")
+                latest_dl[norm_fname] = declared_dl.group(0).lower()
+        withheld_path = appendix_dir / WITHHELD_MANIFEST
+        withheld = read_withheld(appendix_dir) if is_confined(withheld_path, report_dir) else {}
+        for norm_fname, declared_sha in latest_dl.items():
+            target = appendix_dir / "data" / norm_fname
+            if is_confined(target, report_dir) and target.is_file():
+                actual = _file_sha256(target)
+                if not actual.startswith(declared_sha):
+                    errors.append(
+                        f"appendix/download_log.csv: '{norm_fname}' changed since it was logged: "
+                        f"SHA-256 {actual[:12]} != declared {declared_sha[:12]}."
                     )
+            elif (
+                not norm_fname.startswith("papers/raw/")
+                and withheld.get(f"data/{norm_fname}") != declared_sha
+            ):
+                warnings.append(
+                    f"appendix/download_log.csv: '{norm_fname}' was logged as downloaded "
+                    f"(SHA-256 {declared_sha[:12]}) but the file is missing from appendix/data/ "
+                    f"(re-fetch it or declare withheld publisher PDFs in appendix/data/papers/EXCLUDED.csv)."
+                )
 
-                findings = _extract_section_slice(clean_text, section_positions, "Findings")
-                typed = _typed_from_output(findings, HARDCODED_NUM_RE)
-                used = len(NUM_MARKER_RE.findall(markdown_text))
-                if len(typed) >= MIN_TYPED_NUMBERS and used / (used + len(typed)) < MIN_MARKER_SHARE:
+    # V5b (P1-2): every file in appendix/data/ must be registered by exact relative path or declared hash
+    data_dir = appendix_dir / "data"
+    if is_confined(data_dir, report_dir) and data_dir.is_dir():
+        registered_paths, registered_hashes = _registered_data_files(report_dir, appendix_dir, sources_rows)
+        confined_data, _ = walk_confined(data_dir, report_dir)
+        for fp in confined_data:
+            if not fp.is_file() or "__pycache__" in fp.parts:
+                continue
+            rel = fp.relative_to(data_dir).as_posix()
+            if rel in registered_paths or f"data/{rel}" == WITHHELD_MANIFEST:
+                continue
+            actual = _file_sha256(fp)
+            if any(actual.startswith(h) for h in registered_hashes):
+                continue
+            warnings.append(
+                f"Orphan data file 'appendix/data/{rel}' is not logged in "
+                f"appendix/download_log.csv or appendix/sources.csv."
+            )
+
+    # V5c: data_attempts.csv canonical columns check (D2)
+    attempts_csv = appendix_dir / "data_attempts.csv"
+    attempts_confined = is_confined(attempts_csv, report_dir)
+    if not attempts_confined and (attempts_csv.is_symlink() or attempts_csv.exists()):
+        errors.append("appendix/data_attempts.csv is a symlink or resolves outside the report directory and is ignored.")
+    elif attempts_confined and attempts_csv.is_file():
+        try:
+            with attempts_csv.open(encoding="utf-8", errors="replace", newline="") as fh:
+                reader = csv.reader(fh)
+                header = [c.strip() for c in next(reader, [])]
+            missing_cols = [c for c in CANONICAL_DATA_ATTEMPTS_COLS if c not in header]
+            if missing_cols:
+                errors.append(
+                    f"appendix/data_attempts.csv is missing canonical column(s): {', '.join(missing_cols)}."
+                )
+        except (OSError, UnicodeDecodeError) as exc:
+            errors.append(f"Unable to read appendix/data_attempts.csv: {exc}")
+
+    # F2: an own computation (the report's own code) can never be Tier 1 evidence
+    for srow in sources_rows:
+        if (srow.get("kind") or "").strip().lower() == "own-computation" and re.search(
+            r"\bTier\s*1\b", srow.get("tier") or "", re.IGNORECASE
+        ):
+            errors.append(
+                f"Source '{(srow.get('claim_id') or '?').strip()}' has kind=own-computation but tier Tier 1; "
+                f"the report's own computation is not independent evidence (use Tier 2/3 or a different kind)."
+            )
+
+    # F1: source described as retrieved/full text although data_attempts.csv logs a failed attempt for its URL
+    if attempts_confined and attempts_csv.is_file():
+        try:
+            with attempts_csv.open(encoding="utf-8", errors="replace", newline="") as fh:
+                attempt_rows = list(csv.DictReader(fh))
+        except (OSError, UnicodeDecodeError):
+            attempt_rows = []
+        ok_outcomes = {"used", "ok", "success", "succeeded", "retrieved"}
+        for srow in sources_rows:
+            surl = (srow.get("url") or "").strip()
+            stitle = (srow.get("source_title") or "").lower()
+            if not surl or not re.search(r"full[\s-]?text|open[\s-]access|retrieved", stitle):
+                continue
+            for arow in attempt_rows:
+                outcome = (arow.get("outcome") or "").strip().lower()
+                touches = surl in (arow.get("query_or_endpoint") or "") or surl in (arow.get("source_tried") or "")
+                if touches and outcome and outcome not in ok_outcomes:
                     warnings.append(
-                        f"numbers.json coverage is low: {len(typed)} number(s) in Section 4 appear in appendix/output.txt "
-                        f"but only {used} {{{{num:key}}}} marker(s) are used (e.g. {', '.join(sorted(typed)[:3])}); "
-                        f"write them as {{{{num:key}}}} so the text follows the analysis."
+                        f"Source '{(srow.get('claim_id') or '?').strip()}' is described as full text/retrieved but "
+                        f"appendix/data_attempts.csv logs a failed attempt for the same URL ({surl}): "
+                        f"'{arow.get('outcome')}'."
                     )
+                    break
 
-                # M25: numeric closure on Section 4 tables (catch fabricated stats absent from output.txt/numbers.json)
-                _nums_for_closure: dict[str, Any] | None = None
-                _nf = appendix_dir / "numbers.json"
-                if _nf.is_file():
-                    try:
-                        _ln = json.loads(_nf.read_text(encoding="utf-8", errors="replace"))
-                        if isinstance(_ln, dict):
-                            _nums_for_closure = _ln
-                    except (OSError, ValueError):
-                        pass
-                nc_err, nc_warn = check_numeric_closure(clean_text, section_positions, out_txt, _nums_for_closure, level)
-                errors.extend(nc_err)
-                warnings.extend(nc_warn)
-                _charts_file = _find_charts_json(report_dir, appendix_dir, charts_path)
-                if _charts_file is not None:
-                    try:
-                        _charts_loaded = json.loads(_charts_file.read_text(encoding="utf-8", errors="replace"))
-                    except (OSError, ValueError):
-                        _charts_loaded = None  # reported by the charts.json checks above
-                    cc_err, cc_warn = check_caption_closure(_charts_loaded, out_txt, _nums_for_closure, level)
-                    errors.extend(cc_err)
-                    warnings.extend(cc_warn)
+    # R6: opt-in provenance warnings for unattempted OA full text and post-output limitation attempts
+    _warn_unattempted_oa_fulltext(appendix_dir, sources_rows, warnings)
+    _warn_post_output_limitation_attempts(report_dir, appendix_dir, sources_rows, warnings)
 
+    return attempts_csv, attempts_confined
+
+
+def _check_gates_phase(ctx: ValidationContext) -> None:
+    clean_text = ctx.clean_text
+    level = ctx.level
+    report_dir = ctx.report_dir
+    appendix_dir = ctx.appendix_dir
+    assert report_dir is not None and appendix_dir is not None
+    section_positions = ctx.section_positions
+    errors = ctx.errors
+    warnings = ctx.warnings
+    # P2: every subagent gate leaves a trace in appendix/gates/ (a manual record when no subagents exist)
+    gates_dir = appendix_dir / "gates"
+    gate_sink = errors if level == 3 else warnings
+    rv_path = gates_dir / "reviewer.md"
+    if is_confined(rv_path, report_dir) and rv_path.is_file():  # a reviewer gate that exists is bound to analysis.py and Challenge.lean at any level
+        rv_text = rv_path.read_text(encoding="utf-8", errors="replace")
+        _check_analysis_anchor(rv_text, report_dir, clean_text, section_positions, gate_sink, warnings)
+        _check_formal_anchor(rv_text, report_dir, clean_text, section_positions, gate_sink)
+    for gate in GATE_FILES:
+        if gate == "reviewer" and level != 3:  # Reviewer #2 is dispatched at Level 3 only
+            continue
+        gpath = gates_dir / f"{gate}.md"
+        confined_gate = is_confined(gpath, report_dir)
+        readable = confined_gate and gpath.is_file()
+        if not confined_gate and (gpath.is_symlink() or gpath.exists()):
+            errors.append(
+                f"Confinement violation: appendix/gates/{gate}.md is a symlink or resolves outside the report directory and is ignored."
+            )
+        gtext = gpath.read_text(encoding="utf-8", errors="replace") if readable else ""
+        if not gtext.strip():
+            gate_sink.append(
+                f"appendix/gates/{gate}.md is missing or empty; save the {gate.replace('_', '-')} gate output "
+                f"(or the manual checks that replaced it) there."
+            )
+            continue
+        if len(gtext.strip()) < GATE_MIN_CHARS:
+            gate_sink.append(
+                f"appendix/gates/{gate}.md is under {GATE_MIN_CHARS} characters; save the gate's full answer, "
+                f"not a placeholder."
+            )
+        missing = [label for label, pattern in GATE_MARKERS[gate] if not re.search(pattern, gtext, re.MULTILINE | re.IGNORECASE)]
+        if missing:
+            gate_sink.append(
+                f"appendix/gates/{gate}.md is missing marker(s) its prompt requires: {', '.join(missing)} "
+                f"(see references/agents/{gate.replace('_', '-')}.md, Output section)."
+            )
+        _check_gate_binding(gate, gtext, report_dir, clean_text, section_positions, gate_sink, warnings, errors=errors)
+        sec7_text = _extract_section_slice(clean_text, section_positions, "Limitations & Open Questions")
+        if gate == "qa":
+            consistency_errs = qa_gate_consistency_errors(gtext)
+            gate_sink.extend(consistency_errs)
+            has_qa_pass = bool(re.search(r"^\s*QA:\s*PASS\b", gtext, re.MULTILINE | re.IGNORECASE))
+            if has_qa_pass and not consistency_errs:
+                if "qa-disclosure" in sec7_text:
+                    gate_sink.append(
+                        "Section 7 has a qa-disclosure block although appendix/gates/qa.md says QA: PASS; remove it."
+                    )
+            else:
+                # Failed checks are accepted only through the Section 7 qa-disclosure block, which the QA
+                # hash ignores, so accepting them does not make the gate stale.
+                qa_failed = {
+                    m.group(1)
+                    for m in re.finditer(r"^\s*(\d+)[.)]?\s+FAIL\b", gtext, re.MULTILINE | re.IGNORECASE)
+                }
+                problems = qa_disclosure_errors(sec7_text, qa_failed)
+                if problems:
+                    gate_sink.append(
+                        "appendix/gates/qa.md has no 'QA: PASS' line; fix the failed checks and re-run QA, or "
+                        "accept them in a Section 7 <!-- qa-disclosure --> block: " + " ".join(problems)
+                    )
+                elif not consistency_errs:
+                    warnings.append(
+                        NOTICE_PREFIX + f"QA accepted with {len(qa_failed)} failed checks "
+                        f"({', '.join(sorted(qa_failed))}); see appendix/gates/qa.md and Section 7."
+                    )
+        if gate == "source_verifier":
+            gate_sink.extend(sv_gate_consistency_errors(gtext))
+        if (
+            gate == "source_verifier"
+            and re.search(r"^\s*SOURCE-VERIFIER:\s*FAIL\b", gtext, re.MULTILINE | re.IGNORECASE)
+        ):
+            has_sv_cite_in_sec7 = "gates/source_verifier.md" in sec7_text
+            # Each problem line `<check #> · <target_id> · ...` (with or without its own list number) must have
+            # its target_id named with substantive justification in Section 7.
+            sv_targets = [
+                m.group(2).strip()
+                for m in re.finditer(
+                    r"^\s*(?:\d+[.)]\s+)?(\d+)\s*·\s*([^·\n]+?)\s*·", gtext, re.MULTILINE
+                )
+                if m.group(2).strip()
+            ]
+            unjustified = sv_unjustified_targets(sec7_text, sv_targets)
+            if not (has_sv_cite_in_sec7 and sv_targets and not unjustified):
+                pending = f" Missing a line for: {'; '.join(unjustified)}." if unjustified else ""
+                gate_sink.append(
+                    "appendix/gates/source_verifier.md ends in SOURCE-VERIFIER: FAIL; fix the problems and re-run the gate, or "
+                    "cite appendix/gates/source_verifier.md in Section 7 and give each accepted problem its own line naming it, "
+                    f"with a [reason-code] ({', '.join(QA_FAIL_REASON_CODES)}) and a justification.{pending}"
+                )
+            else:
+                warnings.append(
+                    NOTICE_PREFIX + f"source-verifier FAIL accepted for {len(sv_targets)} problem(s) in Section 7; "
+                    f"see appendix/gates/source_verifier.md."
+                )
+
+    # C8: gate files are embedded in report.html, so they must not quote home paths or literal markers
+    if is_confined(gates_dir, report_dir) and gates_dir.is_dir():
+        for gpath in sorted(gates_dir.glob("*.md")):
+            if not is_confined(gpath, report_dir):
+                continue
+            gtext = gpath.read_text(encoding="utf-8", errors="replace")
+            if HOME_PATH_RE.search(gtext):
+                gate_sink_any = errors if level == 3 else warnings
+                gate_sink_any.append(
+                    f"appendix/gates/{gpath.name} quotes a home-directory path; it is embedded in report.html, "
+                    f"so report counts instead (e.g. 'home-directory paths in report.html: 0')."
+                )
+            non_quote_text = "\n".join(
+                ln for ln in gtext.splitlines() if not re.match(r"^\s*QUOTE:", ln)
+            )
+            if re.search(r"\{\{(?:num|fig):", non_quote_text):
+                (errors if level == 3 else warnings).append(
+                    f"appendix/gates/{gpath.name} contains a literal {{{{num:…}}}}/{{{{fig:…}}}} marker; write "
+                    f"'number placeholder' or 'figure marker' instead."
+                )
+
+
+
+def _check_hygiene_and_verdict_numbers(
+    ctx: ValidationContext,
+    output_txt_path: Path,
+    attempts_csv: Path,
+    attempts_confined: bool,
+) -> None:
+    markdown_text = ctx.markdown_text
+    clean_text = ctx.clean_text
+    level = ctx.level
+    report_dir = ctx.report_dir
+    appendix_dir = ctx.appendix_dir
+    assert level is not None and report_dir is not None and appendix_dir is not None
+    charts_path = ctx.charts_path
+    run_since = ctx.run_since
+    section_positions = ctx.section_positions
+    errors = ctx.errors
+    warnings = ctx.warnings
+    # P1: a limitation cannot rest on attempts inherited from an earlier run (needs attempted_utc column)
+    if attempts_confined and attempts_csv.is_file():
+        try:
+            with attempts_csv.open(encoding="utf-8-sig", errors="replace", newline="") as fh:
+                att_reader = csv.DictReader(fh)
+                att_cols = [c.strip() for c in (att_reader.fieldnames or [])]
+                att_rows = list(att_reader)
+        except (OSError, UnicodeDecodeError):
+            att_cols, att_rows = [], []
+        start, start_src = _resolve_run_start(report_dir, run_since, markdown_text)
+        since = start.strftime("%Y-%m-%dT%H:%M:%SZ") if start else ""
+        if start is not None and start_src == "report date":
+            warnings.append(
+                "no appendix/run.json: the run start is taken from the report date (day granularity), so a failure "
+                "logged earlier the same day counts as fresh; stamp the run with `local_data.py run-start` in Stage 0."
+            )
+        inherit_sink = errors if level == 3 else warnings
+        if "attempted_utc" not in att_cols:
+            inherit_sink.append(
+                "appendix/data_attempts.csv has no attempted_utc column: every attempt is treated as inherited; "
+                "add the column and re-run the rungs behind each limitation."
+            )
+        elif not since:
+            warnings.append("cannot determine run start; pass --run-since YYYY-MM-DD")
+        else:
+            ok_out = {"used", "ok", "success", "succeeded", "retrieved"}
+            limits_text = _extract_section_slice(clean_text, section_positions, "Limitations & Open Questions")
+            leaning_lines = [ln for ln in limits_text.splitlines() if ln.strip()] + [
+                ln for ln in clean_text.splitlines() if re.search(r"\b(?:Deferred|Diferida)\b", ln, re.IGNORECASE)
+            ]
+            fresh_targets: set[str] = set()
+            stale_targets: dict[str, str] = {}
+            for arow in att_rows:
+                outcome = (arow.get("outcome") or "").strip().lower()
+                if not outcome or outcome in ok_out:
+                    continue
+                att_target = plain_cell((arow.get("target_series") or arow.get("source_tried") or "?").strip())
+                stamp = (arow.get("attempted_utc") or "").strip()
+                stamp_dt = _parse_utc(stamp)
+                if stamp_dt is not None and stamp_dt >= start:
+                    fresh_targets.add(att_target)
+                    continue
+                # C3: only failures that end in a limitation (no real fallback) or that the report leans on
+                fallback = (arow.get("fallback_used") or "").strip().lower()
+                ends_in_limitation = not fallback or fallback.startswith(LIMITATION_FALLBACKS)
+                named = _named_in_any(att_target, leaning_lines)
+                if ends_in_limitation or named:
+                    stale_targets.setdefault(att_target, stamp or "no date")
+            for att_target, stamp in sorted(stale_targets.items()):
+                if att_target in fresh_targets:
+                    continue
+                inherit_sink.append(
+                    f"Data attempt for '{att_target}' in appendix/data_attempts.csv is inherited from an earlier run "
+                    f"({stamp} < run start {since}); re-run the rung in this session before relying on the limitation."
+                )
+
+    # V6: Hygiene warnings (__pycache__, .pyc, .lake, 0-byte files)
+    pycache_found = False
+    lake_found = False
+    confined_app, unconfined_app = walk_confined(appendix_dir, report_dir)
+    for fp in unconfined_app:
+        rel_app = "appendix" if fp == appendix_dir else f"appendix/{fp.relative_to(appendix_dir).as_posix()}"
+        msg = (
+            f"{rel_app} is a symlink and is ignored"
+            if fp.is_symlink()
+            else f"{rel_app} resolves outside the report directory and is ignored"
+        )
+        if rel_app.startswith("appendix/gates/"):
+            warnings.append(msg)
+        elif not any(
+            m.startswith(f"{rel_app} ") and ("symlink" in m or "resolves outside" in m)
+            for m in errors
+        ):
+            errors.append(msg)
+    for fp in confined_app:
+        if "__pycache__" in fp.parts or fp.suffix == ".pyc":
+            pycache_found = True
+            continue
+        if ".lake" in fp.parts:
+            lake_found = True
+            continue
+        if fp.is_file() and fp.stat().st_size == 0:
+            warnings.append(f"0-byte file detected in appendix: 'appendix/{fp.relative_to(appendix_dir).as_posix()}'.")
+    if pycache_found:
+        warnings.append(
+            "Python bytecode artifacts (__pycache__ / .pyc) found in appendix/; run scripts with 'python3 -B'."
+        )
+    if lake_found:
+        warnings.append(
+            "Lean build cache (.lake/) found in appendix/; remove it or re-run formal_math.py check."
+        )
+
+    # P11: Optional verdict-number cross-check against appendix/output.txt
+    output_txt = appendix_dir / "output.txt"
+    output_confined = is_confined(output_txt, report_dir)
+    if output_confined and output_txt.is_file() and "{{num:" not in markdown_text:
+        vm = re.search(r"(?:Calibrated Verdict|Veredicto calibrado)\s*:\**\s*(.+)", clean_text, re.IGNORECASE)
+        if vm:
+            out_text = output_txt.read_text(encoding="utf-8", errors="replace")
+            verdict_nums = re.findall(r"\b\d+(?:[.,]\d+)?\b", vm.group(1))
+            missing_nums = [
+                n for n in verdict_nums
+                if len(n) >= 2 and n not in out_text and n.replace(",", ".") not in out_text
+            ]
+            if missing_nums:
+                warnings.append(
+                    f"Calibrated Verdict number(s) not found literally in appendix/output.txt: {', '.join(missing_nums[:5])}."
+                )
+
+    # P3/C5: figures that come from output.txt should come through {{num:key}} (numbers.json), not be retyped
+    if output_confined and output_txt.is_file():
+        out_txt = output_txt.read_text(encoding="utf-8", errors="replace")
+
+        def _typed_from_output(section_text: str, pattern: re.Pattern[str]) -> set[str]:
+            body = re.sub(r"^#{1,6}\s.*$|\[@[^\]]+\]|\{\{[^}]+\}\}", "", section_text, flags=re.MULTILINE)
+            body = SECTION_REF_RE.sub("", body)
+            return {
+                t
+                for t in pattern.findall(body)
+                if not re.fullmatch(r"(?:19|20)\d\d", t)
+                and re.search(rf"(?<![\d.,]){re.escape(t)}(?!\d)", out_txt)
+            }
+
+        summary = _extract_section_slice(clean_text, section_positions, "Executive Summary")
+        typed_summary = _typed_from_output(summary, SUMMARY_NUM_RE)
+        if len(typed_summary) >= MIN_TYPED_SUMMARY and not NUM_MARKER_RE.search(summary):
+            (errors if level == 3 else warnings).append(
+                f"Calibrated Verdict / Section 1 retypes {len(typed_summary)} figure(s) from appendix/output.txt "
+                f"({', '.join(sorted(typed_summary)[:4])}) and uses no {{{{num:key}}}} placeholder; export them to "
+                f"appendix/numbers.json and write {{{{num:key}}}}."
+            )
+
+        findings = _extract_section_slice(clean_text, section_positions, "Findings")
+        typed = _typed_from_output(findings, HARDCODED_NUM_RE)
+        used = len(NUM_MARKER_RE.findall(markdown_text))
+        if len(typed) >= MIN_TYPED_NUMBERS and used / (used + len(typed)) < MIN_MARKER_SHARE:
+            warnings.append(
+                f"numbers.json coverage is low: {len(typed)} number(s) in Section 4 appear in appendix/output.txt "
+                f"but only {used} {{{{num:key}}}} marker(s) are used (e.g. {', '.join(sorted(typed)[:3])}); "
+                f"write them as {{{{num:key}}}} so the text follows the analysis."
+            )
+
+        # M25: numeric closure on Section 4 tables (catch fabricated stats absent from output.txt/numbers.json)
+        _nums_for_closure: dict[str, Any] | None = None
+        _nf = appendix_dir / "numbers.json"
+        if is_confined(_nf, report_dir) and _nf.is_file():
+            try:
+                _ln = json.loads(_nf.read_text(encoding="utf-8", errors="replace"))
+                if isinstance(_ln, dict):
+                    _nums_for_closure = _ln
+            except (OSError, ValueError):
+                pass
+        nc_err, nc_warn = check_numeric_closure(clean_text, section_positions, out_txt, _nums_for_closure, level)
+        errors.extend(nc_err)
+        warnings.extend(nc_warn)
+        _charts_file = _find_charts_json(report_dir, appendix_dir, charts_path)
+        if _charts_file is not None:
+            try:
+                _charts_loaded = json.loads(_charts_file.read_text(encoding="utf-8", errors="replace"))
+            except (OSError, ValueError):
+                _charts_loaded = None  # reported by the charts.json checks above
+            cc_err, cc_warn = check_caption_closure(_charts_loaded, out_txt, _nums_for_closure, level)
+            errors.extend(cc_err)
+            warnings.extend(cc_warn)
+
+
+
+def _check_epistemic_closures(ctx: ValidationContext) -> None:
+    clean_text = ctx.clean_text
+    level = ctx.level
+    report_dir = ctx.report_dir
+    section_positions = ctx.section_positions
+    errors = ctx.errors
     # 7. Level 3 Reviewer #2 Disposition Table & Deferred -> Data Attempts cross-check
     if level == 3:
         has_r2_heading = bool(
@@ -1194,7 +1343,7 @@ def validate_report_full(
                 "and its action (Fixed / Refuted / Deferred)."
             )
         reviewer_gate = report_dir / "appendix" / "gates" / "reviewer.md" if report_dir is not None else None
-        if reviewer_gate is not None and reviewer_gate.is_file():
+        if reviewer_gate is not None and report_dir is not None and is_confined(reviewer_gate, report_dir) and reviewer_gate.is_file():
             rv_text = reviewer_gate.read_text(encoding="utf-8", errors="replace")
             expected_nums = reviewer_item_numbers(rv_text)
             sec5_text = _extract_section_slice(clean_text, section_positions, "Counter-Evidence & Alternative Explanations")
@@ -1244,7 +1393,11 @@ def validate_report_full(
             )
         )
         if has_deferred:
-            has_attempts_file = report_dir is not None and (report_dir / "appendix" / "data_attempts.csv").is_file()
+            has_attempts_file = (
+                report_dir is not None
+                and is_confined(report_dir / "appendix" / "data_attempts.csv", report_dir)
+                and (report_dir / "appendix" / "data_attempts.csv").is_file()
+            )
             sec3 = _extract_section_slice(clean_text, section_positions, "Methodology & Evidence Standards")
             has_attempts_table = bool(
                 re.search(r"(?:Data\s+Attempts|Intentos\s+de\s+datos|Source\s+Tried|Fuente\s+probada)", sec3, re.IGNORECASE)
@@ -1255,7 +1408,47 @@ def validate_report_full(
                     "'appendix/data_attempts.csv' or Data Attempts table in Section 3."
                 )
 
-    return errors, warnings
+
+
+def validate_report_full(
+    markdown_text: str,
+    *,
+    level: int | None = None,
+    report_dir: Path | None = None,
+    charts_path: Path | None = None,
+    run_since: str | None = None,
+) -> tuple[list[str], list[str]]:
+    """Return (errors, warnings) for a Heurisma markdown report."""
+    if not markdown_text or not markdown_text.strip():
+        return ["Report is empty. All 7 required Heurisma sections must be present."], []
+
+    ctx = build_validation_context(
+        markdown_text,
+        level=level,
+        report_dir=report_dir,
+        charts_path=charts_path,
+        run_since=run_since,
+    )
+    _check_header_and_verdict(ctx)
+    _check_sections_and_tags(ctx)
+
+    if ctx.level is not None and ctx.level >= 2 and ctx.report_dir is not None and ctx.appendix_dir is not None:
+        if not ctx.appendix_dir.is_dir():
+            ctx.errors.append(f"Level {ctx.level} report requires an 'appendix/' directory at {ctx.appendix_dir}.")
+        else:
+            output_txt_path, sources_csv_path = _check_appendix_presence(ctx)
+            _check_charts_and_numbers(ctx)
+            _check_sources_and_hashes(ctx, sources_csv_path)
+            attempts_csv, attempts_confined = _check_data_and_provenance(ctx)
+            _check_gates_phase(ctx)
+            _check_hygiene_and_verdict_numbers(ctx, output_txt_path, attempts_csv, attempts_confined)
+
+    doc_errs, doc_warns = check_documents(ctx.report_dir, ctx.clean_text, ctx.sources_rows, ctx.level)
+    ctx.errors.extend(doc_errs)
+    ctx.warnings.extend(doc_warns)
+
+    _check_epistemic_closures(ctx)
+    return ctx.errors, ctx.warnings
 
 
 def validate_report(
@@ -1317,7 +1510,7 @@ def _extract_analysis_command(raw: str) -> str:
 
 def _readme_analysis_command(report_dir: Path) -> str:
     readme = report_dir / "appendix" / "README.md"
-    if not readme.is_file():
+    if not is_confined(readme, report_dir) or not readme.is_file():
         return ""
     text = readme.read_text(encoding="utf-8", errors="replace")
     # 1. Prefer inline code spans (single or double backticks) anywhere in a line (including numbered lists)
@@ -1484,13 +1677,10 @@ def _parse_reproduce_command(
 
 def _load_reproduce_pipeline(report_dir: Path) -> tuple[list[str], list[str]] | str:
     """Parse and validate opt-in ``appendix/reproduce.json``; return ``(steps, outputs)`` or an error string."""
-    orig_appendix_root = (report_dir / "appendix").resolve()
     repro_path = report_dir / "appendix" / "reproduce.json"
     if repro_path.is_symlink():
         return "reproduce: appendix/reproduce.json cannot be a symlink."
-    try:
-        repro_path.resolve().relative_to(orig_appendix_root)
-    except ValueError:
+    if not is_confined(repro_path, report_dir):
         return "reproduce: appendix/reproduce.json must stay inside appendix/."
     try:
         data = json.loads(repro_path.read_text(encoding="utf-8"))
@@ -1535,9 +1725,12 @@ def reproduce(report_dir: Path, command: str | None = None, timeout: int = 300) 
     import shutil
     import tempfile
 
-    if (report_dir / "appendix").is_symlink():
+    orig_appendix = report_dir / "appendix"
+    if orig_appendix.is_symlink():
         return [f"reproduce: {APPENDIX_LINK_MESSAGE}"]
-    repro_json = report_dir / "appendix" / "reproduce.json"
+    if orig_appendix.exists() and not is_confined(orig_appendix, report_dir):
+        return ["reproduce: appendix resolves outside the report directory and is ignored"]
+    repro_json = orig_appendix / "reproduce.json"
     use_pipeline = command is None and (repro_json.is_file() or repro_json.is_symlink())
     declared_outputs: list[str] = []
     parsed_steps: list[tuple[str, list[str], str | None]] = []
@@ -1561,41 +1754,38 @@ def reproduce(report_dir: Path, command: str | None = None, timeout: int = 300) 
             return [parsed]
         parsed_steps.append(parsed)
 
-    report_root = report_dir.resolve()
-    orig_appendix_root = (report_dir / "appendix").resolve()
     for script_rel, _, _ in parsed_steps:
         orig_script = report_dir / script_rel
-        if orig_script.is_symlink():
-            try:
-                resolved_orig = orig_script.resolve()
-                resolved_orig.relative_to(report_root)
-                resolved_orig.relative_to(orig_appendix_root)
-            except ValueError:
-                return [f"reproduce: {script_rel} is a symlink escaping the report directory."]
+        if orig_script.is_symlink() or not is_confined(orig_script, report_dir):
+            return [f"reproduce: {script_rel} is a symlink escaping the report directory."]
+        if not is_confined(orig_script, orig_appendix):
+            return [f"reproduce: script path '{script_rel}' must stay inside appendix/."]
 
     # copytree(symlinks=True) would carry links into the workspace, where report code could follow them to
-    # host files. Refuse every symlink under appendix/ (file or directory; rglob does not descend linked dirs).
-    if orig_appendix_root.is_dir():
-        for fp in sorted(orig_appendix_root.rglob("*")):
-            if fp.is_symlink():
-                return [f"appendix/{fp.relative_to(orig_appendix_root).as_posix()} is a symlink; --reproduce refuses it."]
+    # host files. Refuse every symlink or junction anywhere under report_dir before copying.
+    _, unconfined_entries = walk_confined(report_dir, report_dir)
+    if unconfined_entries:
+        bad = unconfined_entries[0]
+        if bad == report_dir:
+            return ["reproduce: report directory is a symlink or resolves outside the confined root directory."]
+        rel_fp = bad.relative_to(report_dir).as_posix()
+        if bad.is_symlink():
+            return [f"{rel_fp} is a symlink; --reproduce refuses it."]
+        return [f"{rel_fp} resolves outside the confined root directory; --reproduce refuses it."]
 
     errors: list[str] = []
     with tempfile.TemporaryDirectory() as tmp:
         tmp_path = Path(tmp)
         work = tmp_path / "run"
         shutil.copytree(report_dir, work, symlinks=True, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
-        work_root = work.resolve()
-        appendix_root = (work / "appendix").resolve()
+        work_appendix = work / "appendix"
 
         validated_steps: list[tuple[str, list[str], Path | None]] = []
         for script_rel, script_args, redirect in parsed_steps:
             script_path = work / script_rel
-            try:
-                resolved_script = script_path.resolve()
-                resolved_script.relative_to(appendix_root)
-            except ValueError:
+            if not is_confined(script_path, work_appendix):
                 return [f"reproduce: script path '{script_rel}' must stay inside appendix/."]
+            resolved_script = script_path.resolve()
             if not resolved_script.is_file():
                 return [f"reproduce: script '{script_rel}' not found inside appendix/."]
             if use_pipeline:
@@ -1609,9 +1799,7 @@ def reproduce(report_dir: Path, command: str | None = None, timeout: int = 300) 
                 candidate = work / redirect
                 if candidate.is_symlink():
                     return [f"reproduce: redirect path '{redirect}' cannot be a symlink."]
-                try:
-                    candidate.resolve().relative_to(work_root)
-                except ValueError:
+                if not is_confined(candidate, work):
                     return [f"reproduce: redirect path '{redirect}' escapes the temporary workspace."]
                 redirect_target = candidate
             validated_steps.append((script_rel, script_args, redirect_target))
@@ -1623,9 +1811,7 @@ def reproduce(report_dir: Path, command: str | None = None, timeout: int = 300) 
                 return [f"reproduce: declared output '{out_rel}' cannot be a symlink."]
             if orig_out.is_dir() or work_out.is_dir():
                 return [f"reproduce: declared output '{out_rel}' must be a file, not a directory."]
-            try:
-                work_out.resolve().relative_to(appendix_root)
-            except ValueError:
+            if not is_confined(work_out, work_appendix):
                 return [f"reproduce: declared output '{out_rel}' must stay inside appendix/."]
 
         reproduced = list(REPRODUCED_FILES)
@@ -1670,9 +1856,7 @@ def reproduce(report_dir: Path, command: str | None = None, timeout: int = 300) 
                         f"reproduce: redirect path '{redirect_target.relative_to(work).as_posix()}' "
                         f"cannot be a symlink."
                     ]
-                try:
-                    redirect_target.resolve().relative_to(work_root)
-                except ValueError:
+                if not is_confined(redirect_target, work):
                     return [
                         f"reproduce: redirect path '{redirect_target.relative_to(work).as_posix()}' "
                         f"escapes the temporary workspace."
@@ -1686,10 +1870,10 @@ def reproduce(report_dir: Path, command: str | None = None, timeout: int = 300) 
         repro_label = "appendix/reproduce.json" if use_pipeline else "appendix/analysis.py"
         for rel in reproduced:
             original = report_dir / rel
-            if not original.is_file():
+            if not is_confined(original, report_dir) or not original.is_file():
                 continue
             regenerated = work / rel
-            if not regenerated.is_file():
+            if not is_confined(regenerated, work) or not regenerated.is_file():
                 errors.append(f"reproduce: {rel} was not regenerated by the command (add its output flag or redirect).")
                 continue
             a, b = _norm_sha(original), _norm_sha(regenerated)
@@ -1700,11 +1884,11 @@ def reproduce(report_dir: Path, command: str | None = None, timeout: int = 300) 
             if rel in reproduced:
                 continue
             original = report_dir / rel
-            if not original.is_file():
+            if not is_confined(original, report_dir) or not original.is_file():
                 errors.append(f"reproduce: declared output {rel} does not exist in the report directory.")
                 continue
             regenerated = work / rel
-            if not regenerated.is_file():
+            if not is_confined(regenerated, work) or not regenerated.is_file():
                 errors.append(f"reproduce: {rel} was not regenerated by appendix/reproduce.json.")
                 continue
             a, b = _norm_sha(original), _norm_sha(regenerated)
@@ -1713,24 +1897,26 @@ def reproduce(report_dir: Path, command: str | None = None, timeout: int = 300) 
 
         sealed = list(SEALED_ARTIFACTS)
         app_dir = report_dir / "appendix"
-        if app_dir.is_dir():
+        if is_confined(app_dir, report_dir) and app_dir.is_dir():
             for conj_fp in sorted(app_dir.glob("*conjecture*.json")):
-                if conj_fp.is_file():
+                if is_confined(conj_fp, report_dir) and conj_fp.is_file():
                     conj_rel = conj_fp.relative_to(report_dir).as_posix()
                     if conj_rel not in sealed:
                         sealed.append(conj_rel)
         formal_dir = app_dir / "formal"
-        if formal_dir.is_dir():
-            for fp in sorted(formal_dir.rglob("verify.json")):
-                f_rel = fp.relative_to(report_dir).as_posix()
-                if f_rel not in sealed:
-                    sealed.append(f_rel)
+        if is_confined(formal_dir, report_dir) and formal_dir.is_dir():
+            confined_formal, _ = walk_confined(formal_dir, report_dir)
+            for fp in confined_formal:
+                if fp.name == "verify.json" and fp.is_file():
+                    f_rel = fp.relative_to(report_dir).as_posix()
+                    if f_rel not in sealed:
+                        sealed.append(f_rel)
         for rel in sealed:
             original = report_dir / rel
-            if not original.is_file():
+            if not is_confined(original, report_dir) or not original.is_file():
                 continue
             regenerated = work / rel
-            if not regenerated.is_file() or _norm_sha(original) != _norm_sha(regenerated):
+            if not is_confined(regenerated, work) or not regenerated.is_file() or _norm_sha(original) != _norm_sha(regenerated):
                 errors.append(f"reproduce: {rel} was re-written by the command; sealed artifacts must not change on re-run.")
     return errors
 
@@ -1738,7 +1924,7 @@ def reproduce(report_dir: Path, command: str | None = None, timeout: int = 300) 
 def reproduce_lean(
     report_dir: Path,
     *,
-    timeout: int = 300,
+    timeout: int | None = None,
     env: dict[str, str] | None = None,
 ) -> tuple[list[str], list[str]]:
     """Replay kernel-verified Lean 4 proofs in a temporary copy (--reproduce-lean, or --reproduce at --level 3).
@@ -1751,9 +1937,14 @@ def reproduce_lean(
     from contracts import FORMAL_PROOFS_CSV
     import formal_math
 
-    if (report_dir / "appendix").is_symlink():
+    app_path = report_dir / "appendix"
+    if app_path.is_symlink():
         return [f"reproduce: {APPENDIX_LINK_MESSAGE}"], []
-    reg_path = report_dir / "appendix" / FORMAL_PROOFS_CSV
+    if app_path.exists() and not is_confined(app_path, report_dir):
+        return ["reproduce: appendix resolves outside the report directory and is ignored"], []
+    reg_path = app_path / FORMAL_PROOFS_CSV
+    if not is_confined(reg_path, report_dir):
+        return [f"reproduce: appendix/{FORMAL_PROOFS_CSV} is a symlink or resolves outside the report directory."], []
     if not reg_path.is_file():
         return [], []
     try:
@@ -1771,7 +1962,24 @@ def reproduce_lean(
     if not verified_by_slug:
         return [], []
 
+    formal_dir = app_path / "formal"
+    if not is_confined(formal_dir, report_dir) and (formal_dir.is_symlink() or formal_dir.exists()):
+        return ["reproduce: appendix/formal is a symlink or resolves outside the report directory."], []
+    for slug in verified_by_slug:
+        if "/" in slug or "\\" in slug or slug in (".", ".."):
+            return [f"reproduce: invalid formal proof slug {slug!r} in appendix/{FORMAL_PROOFS_CSV}."], []
+        proj_dir = formal_dir / slug
+        for label_path in (proj_dir, proj_dir / ".lake", proj_dir / ".lake" / "build"):
+            if not is_confined(label_path, report_dir) and (label_path.is_symlink() or label_path.exists()):
+                rel_p = label_path.relative_to(report_dir).as_posix()
+                return [f"reproduce: {rel_p} is a symlink or resolves outside the report directory."], []
+        _, unconfined_proj = walk_confined(proj_dir, report_dir)
+        if unconfined_proj:
+            rel_p = unconfined_proj[0].relative_to(report_dir).as_posix()
+            return [f"reproduce: {rel_p} is a symlink or resolves outside the report directory."], []
+
     eff_env = formal_math.formal_env() if env is None else dict(env)
+    eff_timeout = formal_math._resolve_lean_timeout(eff_env, timeout)
     lake_bin, _ = formal_math.find_lake(eff_env)
     if lake_bin is None:
         return [], [
@@ -1787,10 +1995,12 @@ def reproduce_lean(
         for slug, expected_status in verified_by_slug.items():
             # Never trust pre-built .lake/build/*.olean shipped with the report; force fresh kernel compilation.
             prebuilt = work / "appendix" / "formal" / slug / ".lake" / "build"
+            if not is_confined(prebuilt, work):
+                return [f"reproduce: appendix/formal/{slug}/.lake/build is a symlink or resolves outside the report directory."], []
             if prebuilt.exists():
                 shutil.rmtree(prebuilt)
             try:
-                res = formal_math.check_project(work / "appendix", slug, timeout=timeout, env=eff_env)
+                res = formal_math.check_project(work / "appendix", slug, timeout=eff_timeout, env=eff_env)
             except Exception as exc:  # noqa: BLE001
                 errors.append(f"reproduce: formal_math check failed for '{slug}': {exc}")
                 continue
@@ -1819,7 +2029,12 @@ def diff_runs(a_dir: Path, b_dir: Path) -> list[str]:
 
     def data_map(root: Path) -> dict[str, str]:
         d = root / "appendix" / "data"
-        return {fp.relative_to(d).as_posix(): _file_sha256(fp) for fp in sorted(d.rglob("*")) if fp.is_file()} if d.is_dir() else {}
+        confined_data, _ = walk_confined(d, root)
+        return {
+            fp.relative_to(d).as_posix(): _file_sha256(fp)
+            for fp in confined_data
+            if fp.is_file()
+        }
 
     da, db = data_map(a_dir), data_map(b_dir)
     data_lines = [f"  changed  {k}  ({da[k][:12]} -> {db[k][:12]})" for k in sorted(da.keys() & db.keys()) if da[k] != db[k]]
@@ -1830,6 +2045,8 @@ def diff_runs(a_dir: Path, b_dir: Path) -> list[str]:
 
     def numbers(root: Path) -> dict[str, object]:
         f = root / "appendix" / "numbers.json"
+        if not is_confined(f, root):
+            return {}
         try:
             data = json.loads(f.read_text(encoding="utf-8")) if f.is_file() else {}
         except json.JSONDecodeError:
@@ -1992,9 +2209,14 @@ def _run(args: argparse.Namespace) -> int:
         run_dirs = [args.report_path.parent]
         if args.diff is not None:
             run_dirs.append(args.diff.parent if args.diff.is_file() else args.diff)
-        if any((d / "appendix").is_symlink() for d in run_dirs):
-            print(f"Error: {APPENDIX_LINK_MESSAGE}", file=sys.stderr)
-            return 1
+        for d in run_dirs:
+            app_d = d / "appendix"
+            if app_d.is_symlink():
+                print(f"Error: {APPENDIX_LINK_MESSAGE}", file=sys.stderr)
+                return 1
+            if app_d.exists() and not is_confined(app_d, d):
+                print("Error: appendix resolves outside the report directory and is ignored", file=sys.stderr)
+                return 1
 
     if args.gate_hash:
         print(gate_hash(args.report_path.parent, args.gate_hash))
@@ -2023,6 +2245,20 @@ def _run(args: argparse.Namespace) -> int:
             if args.gate_file is not None
             else args.report_path.parent / "appendix" / "gates" / f"{args.check_gate}.md"
         )
+        if args.gate_file is None and not is_confined(gate_path, args.report_path.parent):
+            print(f"Error: appendix/gates/{args.check_gate}.md is a symlink or escapes the report directory.", file=sys.stderr)
+            return 1
+        if args.gate_file is not None:
+            if gate_path.is_symlink():
+                print(f"Error: {gate_path} is a symlink and is refused.", file=sys.stderr)
+                return 1
+            report_dir_cli = args.report_path.parent
+            in_report_dir = _lexically_under(gate_path, report_dir_cli) or (
+                not report_dir_cli.is_symlink() and _lexically_under(gate_path, report_dir_cli.resolve())
+            )
+            if in_report_dir and not is_confined(gate_path, report_dir_cli):
+                print(f"Error: {gate_path} traverses a symlink or escapes the report directory.", file=sys.stderr)
+                return 1
         if not gate_path.is_file():
             print(f"Error: Gate file not found: {gate_path}", file=sys.stderr)
             return 1
@@ -2062,10 +2298,16 @@ def _run(args: argparse.Namespace) -> int:
         errors.extend(rl_err)
         warnings.extend(rl_warn)
     if args.html is not None:
-        html_errors, html_warnings = validate_html_full(args.html)
-        errors.extend(html_errors)
-        warnings.extend(html_warnings)
-        warnings.extend(check_html_freshness(args.html, args.report_path, args.charts))
+        report_dir_cli = args.report_path.parent
+        if args.html.is_symlink() or (
+            _lexically_under(args.html, report_dir_cli) and not is_confined(args.html, report_dir_cli)
+        ):
+            errors.append(f"{args.html.name} is a symlink or resolves outside the report directory and is ignored.")
+        else:
+            html_errors, html_warnings = validate_html_full(args.html)
+            errors.extend(html_errors)
+            warnings.extend(html_warnings)
+            warnings.extend(check_html_freshness(args.html, args.report_path, args.charts))
 
     if args.json:
         failed = bool(errors) or (args.strict and bool(_blocking(warnings)))

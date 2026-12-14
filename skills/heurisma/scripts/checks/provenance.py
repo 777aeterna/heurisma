@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import json
 import re
 from pathlib import Path
 from typing import Any
@@ -14,6 +15,9 @@ from contracts import (
     VALID_TIERS,
     WEAK_KINDS,
     WEB_SUMMARY_LABELS,
+    compute_manifest_sha256,
+    manifest_filename,
+    normalize_data_rel,
 )
 from providers import base  # noqa: E402  (the connector's URL <-> key mapping)
 from checks.common import (
@@ -26,6 +30,8 @@ from checks.common import (
     _load_sources_rows,
     _local_source_path,
     _parse_utc,
+    is_confined,
+    walk_confined,
 )
 
 
@@ -52,7 +58,13 @@ def _local_table_worst_tier(report_dir: Path | None, row: dict[str, str] | None)
         return None
     path = _local_source_path(url, report_dir)
     meta = report_dir / "appendix" / "data" / "sources_metadata.csv"
-    if path.suffix.lower() != ".csv" or not path.is_file() or not meta.is_file():
+    if (
+        path.suffix.lower() != ".csv"
+        or not is_confined(path, report_dir)
+        or not path.is_file()
+        or not is_confined(meta, report_dir)
+        or not meta.is_file()
+    ):
         return None
     try:
         with path.open(encoding="utf-8-sig", newline="") as fh:
@@ -67,25 +79,77 @@ def _local_table_worst_tier(report_dir: Path | None, row: dict[str, str] | None)
         return None
 
 
+def _manifest_member_pairs(manifest_path: Path) -> tuple[str, str, list[tuple[str, str]]] | None:
+    """Parse ``manifest_path`` if valid JSON dict; return ``(claim_id, manifest_sha256, [(rel, sha), ...])`` or ``None``."""
+    try:
+        payload = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    entries = payload.get("files")
+    if not isinstance(entries, list) or not entries:
+        return None
+    pairs: list[tuple[str, str]] = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            return None
+        raw_rel = entry.get("file")
+        raw_sha = entry.get("sha256")
+        if not isinstance(raw_rel, str) or not isinstance(raw_sha, str):
+            return None
+        try:
+            rel = normalize_data_rel(raw_rel)
+        except ValueError:
+            return None
+        sha = raw_sha.strip().lower()
+        if not re.fullmatch(r"[0-9a-f]{64}", sha):
+            return None
+        pairs.append((rel, sha))
+    return (
+        str(payload.get("claim_id") or "").strip(),
+        str(payload.get("manifest_sha256") or "").strip().lower(),
+        pairs,
+    )
+
+
 def _registered_data_files(
     report_dir: Path, appendix_dir: Path, sources_rows: list[dict[str, str]]
 ) -> tuple[set[str], list[str]]:
     """Files of appendix/data/ that sources.csv / download_log.csv register: (relative paths, declared hash prefixes)."""
     paths: set[str] = set()
     hashes: list[str] = []
-    data_dir = (appendix_dir / "data").resolve()
-    for row in sources_rows:
-        url = (row.get("url") or "").strip()
-        sha = _declared_sha(row)
-        if sha:
-            hashes.append(sha)
-        if url and (url.startswith("file://") or "://" not in url):
-            try:
-                paths.add(_local_source_path(url, report_dir).resolve().relative_to(data_dir).as_posix())
-            except ValueError:
-                pass
+    data_dir_raw = appendix_dir / "data"
+    if is_confined(data_dir_raw, report_dir):
+        data_dir = data_dir_raw.resolve()
+        for row in sources_rows:
+            url = (row.get("url") or "").strip()
+            sha = _declared_sha(row)
+            if sha:
+                hashes.append(sha)
+            cid = (row.get("claim_id") or "").strip()
+            if cid:
+                m_name = manifest_filename(cid)
+                m_path = data_dir_raw / m_name
+                if is_confined(m_path, report_dir) and m_path.is_file():
+                    paths.add(m_name)
+                    parsed = _manifest_member_pairs(m_path)
+                    if parsed is not None and parsed[0] == cid and sha and parsed[1].startswith(sha):
+                        for m_rel, m_sha in parsed[2]:
+                            paths.add(m_rel)
+                            hashes.append(m_sha)
+            if url and (url.startswith("file://") or "://" not in url):
+                try:
+                    paths.add(_local_source_path(url, report_dir).resolve().relative_to(data_dir).as_posix())
+                except ValueError:
+                    pass
+    else:
+        for row in sources_rows:
+            sha = _declared_sha(row)
+            if sha:
+                hashes.append(sha)
     log = appendix_dir / "download_log.csv"
-    if log.is_file():
+    if is_confined(log, report_dir) and log.is_file():
         try:
             with log.open(encoding="utf-8-sig", newline="") as fh:
                 for r in csv.DictReader(fh):
@@ -96,6 +160,25 @@ def _registered_data_files(
                     if h:
                         hashes.append(h.group(0).lower())
         except OSError:
+            pass
+    docs_csv = appendix_dir / "documents.csv"
+    if is_confined(docs_csv, report_dir) and docs_csv.is_file() and is_confined(data_dir_raw, report_dir):
+        data_dir_res = data_dir_raw.resolve()
+        try:
+            with docs_csv.open(encoding="utf-8-sig", newline="") as fh:
+                for r in csv.DictReader(fh):
+                    pdir_rel = (r.get("pages_dir") or "").strip().replace("\\", "/")
+                    if not pdir_rel:
+                        continue
+                    pdir = report_dir / pdir_rel
+                    if is_confined(pdir, report_dir) and pdir.is_dir():
+                        for fp in pdir.iterdir():
+                            if is_confined(fp, report_dir) and fp.is_file():
+                                try:
+                                    paths.add(fp.resolve().relative_to(data_dir_res).as_posix())
+                                except ValueError:
+                                    pass
+        except (OSError, csv.Error, UnicodeDecodeError):
             pass
     return paths, hashes
 
@@ -156,7 +239,15 @@ def check_source_metadata(report_dir: Path | None, as_of: str, level: int) -> tu
                 f"say the horizon in the title)."
             )
     data_dir = report_dir / "appendix" / "data"
+    if not is_confined(data_dir, report_dir):
+        if data_dir.is_symlink() or data_dir.exists():
+            errors.append("appendix/data is a symlink or resolves outside the report directory and is ignored.")
+        return errors, warnings
     meta = data_dir / "sources_metadata.csv"
+    if not is_confined(meta, report_dir):
+        if meta.is_symlink() or meta.exists():
+            errors.append("appendix/data/sources_metadata.csv is a symlink or resolves outside the report directory and is ignored.")
+        return errors, warnings
     if not meta.is_file():
         return errors, warnings
     try:
@@ -198,7 +289,7 @@ def check_source_metadata(report_dir: Path | None, as_of: str, level: int) -> tu
             )
     if id_col:
         for table in sorted(data_dir.glob("*.csv")):
-            if table.name == "sources_metadata.csv":
+            if not is_confined(table, report_dir) or table.name == "sources_metadata.csv":
                 continue
             try:
                 with table.open(encoding="utf-8-sig", newline="") as fh:
@@ -266,7 +357,7 @@ def _intake_user_curated_hashes(report_dir: Path | None) -> set[str]:
     if report_dir is None:
         return set()
     intake_md = report_dir / "appendix" / "intake.md"
-    if not intake_md.is_file():
+    if not is_confined(intake_md, report_dir) or not intake_md.is_file():
         return set()
     text = intake_md.read_text(encoding="utf-8", errors="replace")
     hashes: set[str] = set()
@@ -298,7 +389,7 @@ def _download_proof(
         return urls, names, shas
     app = report_dir / "appendix"
     dl_csv = app / "download_log.csv"
-    if dl_csv.is_file():
+    if is_confined(dl_csv, report_dir) and dl_csv.is_file():
         try:
             with dl_csv.open(encoding="utf-8-sig", newline="") as fh:
                 for row in csv.DictReader(fh):
@@ -312,7 +403,7 @@ def _download_proof(
         except OSError:
             pass
     att_csv = app / "data_attempts.csv"
-    if include_attempts and att_csv.is_file():
+    if include_attempts and is_confined(att_csv, report_dir) and att_csv.is_file():
         ok_out = _OK_OUTCOMES
         try:
             with att_csv.open(encoding="utf-8-sig", newline="") as fh:
@@ -338,6 +429,8 @@ def _attempt_proof(report_dir: Path | None, run_start: Any = None) -> list[dict[
     if report_dir is None:
         return []
     att = report_dir / "appendix" / "data_attempts.csv"
+    if not is_confined(att, report_dir) or not att.is_file():
+        return []
     rows: list[dict[str, str]] = []
     try:
         with att.open(encoding="utf-8-sig", newline="") as fh:
@@ -374,7 +467,7 @@ def _connector_fulltext_keys(report_dir: Path | None, saved_shas: set[str]) -> s
     """Keys (DOI, ``arxiv:`` …) of works whose full text the paper connector saved: ``papers.csv`` records its SHA-256 and that
     hash is in ``download_log.csv``. ``sources.csv`` names such a work by its DOI link, not by the URL the PDF came from."""
     papers_csv = report_dir / "appendix" / "papers.csv" if report_dir is not None else None
-    if papers_csv is None or not papers_csv.is_file():
+    if papers_csv is None or report_dir is None or not is_confined(papers_csv, report_dir) or not papers_csv.is_file():
         return set()
     try:
         with papers_csv.open(encoding="utf-8-sig", newline="") as fh:
@@ -387,6 +480,179 @@ def _connector_fulltext_keys(report_dir: Path | None, saved_shas: set[str]) -> s
         if (sha := (r.get("fulltext_sha256") or "").strip().lower()[:12]) and len(sha) == 12 and sha in saved_shas and r.get("doi")
         for k in base.all_record_keys(r)
     }
+
+
+def _verify_manifest_entry(
+    idx: int,
+    entry: object,
+    manifest_rel: str,
+    data_dir_raw: Path,
+    report_dir: Path,
+    seen_rels: set[str],
+    *,
+    is_agent_fetched: bool,
+    dl_shas: set[str],
+    dl_names: set[str],
+    errors: list[str],
+) -> tuple[str, str] | None:
+    """Validate and hash one manifest ``files`` entry; return ``(rel, live_sha)`` or ``None`` if unreadable/missing."""
+    if not isinstance(entry, dict):
+        errors.append(f"{manifest_rel}: entry #{idx} must be an object with 'file' and 'sha256'.")
+        return None
+    raw_rel = entry.get("file")
+    raw_sha = entry.get("sha256")
+    if not isinstance(raw_rel, str) or not isinstance(raw_sha, str):
+        errors.append(f"{manifest_rel}: entry #{idx} must contain string 'file' and 'sha256' fields.")
+        return None
+    try:
+        rel = normalize_data_rel(raw_rel)
+    except ValueError:
+        errors.append(
+            f"appendix/data/{raw_rel.strip() or '?'} resolves outside the confined root directory "
+            f"(listed in {manifest_rel})."
+        )
+        return None
+    if rel in seen_rels:
+        errors.append(f"{manifest_rel}: duplicate listed file '{rel}'.")
+        return None
+    seen_rels.add(rel)
+
+    entry_sha = raw_sha.strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{64}", entry_sha):
+        errors.append(f"{manifest_rel}: entry '{rel}' has invalid sha256 {raw_sha!r}.")
+        entry_sha = ""
+
+    fp = data_dir_raw.joinpath(*rel.split("/"))
+    if not is_confined(fp, data_dir_raw) or not is_confined(fp, report_dir):
+        errors.append(
+            f"appendix/data/{rel} is a symlink or resolves outside the confined root directory "
+            f"(listed in {manifest_rel})."
+        )
+        return None
+    if not fp.is_file():
+        errors.append(f"{manifest_rel}: listed file 'appendix/data/{rel}' is missing on disk.")
+        return None
+    try:
+        live_sha = _file_sha256(fp).lower()
+    except OSError as exc:
+        errors.append(f"{manifest_rel}: unable to read 'appendix/data/{rel}' ({exc}).")
+        return None
+
+    if entry_sha and live_sha != entry_sha:
+        errors.append(
+            f"{manifest_rel}: file 'appendix/data/{rel}' changed since registration "
+            f"(live SHA-256 {live_sha[:12]} != manifest {entry_sha[:12]})."
+        )
+    if is_agent_fetched:
+        ref_sha = live_sha if (not entry_sha or live_sha == entry_sha) else entry_sha
+        sha_ok = ref_sha in dl_shas or ref_sha[:12] in dl_shas
+        name_ok = (not dl_names) or (Path(rel).name in dl_names)
+        if not (sha_ok and name_ok):
+            errors.append(
+                f"{manifest_rel}: agent-fetched file 'appendix/data/{rel}' (sha256 {ref_sha[:12]}) "
+                f"has no matching record in appendix/download_log.csv."
+            )
+    return rel, live_sha
+
+
+def verify_manifest_row(
+    report_dir: Path,
+    row: dict[str, str],
+    dl_shas: set[str],
+    dl_names: set[str],
+) -> tuple[bool, list[str]]:
+    """Verify ``appendix/data/<safe_claim_id>.manifest.json`` and its listed files against disk, ``sources.csv``, and ``download_log.csv``.
+
+    Returns ``(is_manifest, errors)``. Legacy or single-file rows without a ``.manifest.json`` return ``(False, [])``."""
+    cid = (row.get("claim_id") or "").strip()
+    if not cid:
+        return False, []
+    data_dir_raw = report_dir / "appendix" / "data"
+    manifest_name = manifest_filename(cid)
+    manifest_rel = f"appendix/data/{manifest_name}"
+    manifest_path = data_dir_raw / manifest_name
+
+    if not is_confined(data_dir_raw, report_dir):
+        if data_dir_raw.is_symlink() or data_dir_raw.exists():
+            return True, ["appendix/data is a symlink or resolves outside the report directory and is refused."]
+        return False, []
+    if not is_confined(manifest_path, report_dir):
+        if manifest_path.is_symlink() or manifest_path.exists():
+            return True, [f"{manifest_rel} is a symlink or resolves outside the report directory and is refused."]
+        return False, []
+    if not manifest_path.exists():
+        return False, []
+    if not manifest_path.is_file():
+        return True, [f"{manifest_rel}: expected a regular manifest JSON file."]
+
+    try:
+        payload = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        return True, [f"{manifest_rel}: unreadable or invalid JSON ({exc})."]
+    if not isinstance(payload, dict):
+        return True, [f"{manifest_rel}: manifest root must be a JSON object."]
+
+    errors: list[str] = []
+    rec_cid = str(payload.get("claim_id") or "").strip()
+    if rec_cid != cid:
+        errors.append(f"{manifest_rel}: claim_id {rec_cid!r} does not match sources.csv row {cid!r}.")
+
+    recorded_manifest_sha = str(payload.get("manifest_sha256") or "").strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{64}", recorded_manifest_sha):
+        errors.append(f"{manifest_rel}: manifest_sha256 must be a 64-hex SHA-256 digest.")
+        recorded_manifest_sha = ""
+
+    row_sha_col = (row.get("sha256") or "").strip().lower()
+    row_sha = row_sha_col if row_sha_col else _declared_sha(row)
+    if not re.fullmatch(r"[0-9a-f]{64}", row_sha):
+        errors.append(
+            f"{manifest_rel}: sources.csv row '{cid}' must record a 64-hex sha256 matching manifest_sha256."
+        )
+        row_sha = ""
+    elif recorded_manifest_sha and recorded_manifest_sha != row_sha:
+        errors.append(
+            f"{manifest_rel}: manifest_sha256 {recorded_manifest_sha[:12]} does not match "
+            f"sources.csv row '{cid}' sha256 {row_sha[:12]}."
+        )
+
+    entries = payload.get("files")
+    if not isinstance(entries, list) or not entries:
+        errors.append(f"{manifest_rel}: 'files' must be a non-empty list.")
+        return True, errors
+
+    is_agent_fetched = (row.get("selection") or "").strip().lower() == "agent-fetched"
+    seen_rels: set[str] = set()
+    live_pairs: list[tuple[str, str]] = []
+    all_hashed = True
+    for idx, entry in enumerate(entries, start=1):
+        pair = _verify_manifest_entry(
+            idx,
+            entry,
+            manifest_rel,
+            data_dir_raw,
+            report_dir,
+            seen_rels,
+            is_agent_fetched=is_agent_fetched,
+            dl_shas=dl_shas,
+            dl_names=dl_names,
+            errors=errors,
+        )
+        if pair is None:
+            all_hashed = False
+        else:
+            live_pairs.append(pair)
+
+    if all_hashed and live_pairs:
+        recomputed = compute_manifest_sha256(live_pairs)
+        if recorded_manifest_sha and recomputed != recorded_manifest_sha:
+            errors.append(
+                f"{manifest_rel}: recomputed manifest_sha256 {recomputed[:12]} != recorded {recorded_manifest_sha[:12]}."
+            )
+        if row_sha and recomputed != row_sha and (not recorded_manifest_sha or recorded_manifest_sha == row_sha):
+            errors.append(
+                f"{manifest_rel}: recomputed manifest_sha256 {recomputed[:12]} != sources.csv row '{cid}' sha256 {row_sha[:12]}."
+            )
+    return True, errors
 
 
 def check_selection(
@@ -457,17 +723,21 @@ def check_selection(
                     f"({run_start.strftime('%Y-%m-%dT%H:%M:%SZ')}); fetched sources must be acquired during this run."
                 )
             if kind == "data" and report_dir is not None:
-                fname = Path(unquote(url)).name if url else ""
-                has_proof = (
-                    (url and any(url in u or u in url for u in dl_urls))
-                    or (fname and fname in dl_names)
-                    or (sha and sha[:12] in dl_shas)
-                )
-                if not has_proof:
-                    (errors if level == 3 else warnings).append(
-                        f"Source '{cid}' is marked agent-fetched (kind=data) with no matching record in "
-                        f"appendix/download_log.csv or appendix/data_attempts.csv."
+                is_manifest, manifest_errs = verify_manifest_row(report_dir, row, saved_shas, saved_names)
+                if is_manifest:
+                    errors.extend(manifest_errs)
+                else:
+                    fname = Path(unquote(url)).name if url else ""
+                    has_proof = (
+                        (url and any(url in u or u in url for u in dl_urls))
+                        or (fname and fname in dl_names)
+                        or (sha and sha[:12] in dl_shas)
                     )
+                    if not has_proof:
+                        (errors if level == 3 else warnings).append(
+                            f"Source '{cid}' is marked agent-fetched (kind=data) with no matching record in "
+                            f"appendix/download_log.csv or appendix/data_attempts.csv."
+                        )
             elif kind == "literature" and report_dir is not None:
                 if not _literature_proven(cid, url, attempts):
                     (errors if level == 3 else warnings).append(
@@ -512,8 +782,11 @@ _INTAKE_FILE_RE = re.compile(r"^- (?:accepted|rejected): (.+?)(?:\s+->\s|\s+—\
 
 def _intake_listed_paths(report_dir: Path) -> list[str]:
     """Paths (relative to the folder `local_data.py intake` was run on) that appendix/intake.md accepted or rejected."""
+    intake_md = report_dir / "appendix" / "intake.md"
+    if not is_confined(intake_md, report_dir):
+        return []
     try:
-        text = (report_dir / "appendix" / "intake.md").read_text(encoding="utf-8")
+        text = intake_md.read_text(encoding="utf-8")
     except OSError:
         return []
     return [m.group(1).strip().replace("\\", "/") for m in _INTAKE_FILE_RE.finditer(text)]
@@ -526,12 +799,13 @@ def check_inbox(report_dir: Path, sources_rows: list[dict[str, str]]) -> list[st
     relative to the folder it ran on, so one matches when the inbox path ends with it on a ``/`` boundary. Hidden
     files (``.DS_Store``, ``.gitkeep``) are never reported."""
     inbox = report_dir / "inbox"
-    if not inbox.is_dir():
+    if not is_confined(inbox, report_dir) or not inbox.is_dir():
         return []
     declared = [h for h in (_declared_sha(r) for r in sources_rows) if h]
     listed = _intake_listed_paths(report_dir)
     out = []
-    for fp in sorted(inbox.rglob("*")):
+    confined_inbox, _ = walk_confined(inbox, report_dir)
+    for fp in confined_inbox:
         if not fp.is_file():
             continue
         rel = fp.relative_to(inbox).as_posix()

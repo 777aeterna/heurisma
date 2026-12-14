@@ -73,8 +73,23 @@ FORMAL_ENV_KEYS: tuple[str, ...] = (
     "ELAN_HOME", "ELAN_TOOLCHAIN", "LAKE_HOME", "GIT_SSL_CAINFO", "SSL_CERT_FILE",
     "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY",
     "HEURISMA_LAKE", "HEURISMA_LEAN", "HEURISMA_COMPARATOR", "HEURISMA_LANDRUN",
-    "HEURISMA_OFFLINE", "HEURISMA_GITHUB_RAW_URL",
+    "HEURISMA_OFFLINE", "HEURISMA_GITHUB_RAW_URL", "HEURISMA_LEAN_TIMEOUT",
 )
+
+
+def _resolve_lean_timeout(env: Mapping[str, str], explicit: int | None) -> int:
+    """Resolve Lean build timeout in seconds, clamped to [30, 1800] (default 300)."""
+    raw: int | None = explicit
+    if raw is None:
+        env_val = (env.get("HEURISMA_LEAN_TIMEOUT") or "").strip()
+        if env_val:
+            try:
+                raw = int(env_val)
+            except ValueError:
+                raw = None
+    if raw is None:
+        return 300
+    return max(30, min(1800, int(raw)))
 
 
 def formal_env() -> dict[str, str]:
@@ -375,13 +390,24 @@ _CHALLENGE_HAZARD_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
 
 _VACUOUS_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("vacuous_false_premise", re.compile(r"\(\s*[A-Za-z0-9_']+\s*:\s*False\s*\)|\bFalse\s*(?:->|→)")),
-    ("trivial_true_target", re.compile(r":\s*True\s*(?::=|\bby\b|\bwhere\b|$)", re.MULTILINE)),
+    (
+        "trivial_true_target",
+        re.compile(
+            r"\b(?:theorem|lemma)\b(?:(?!:=|\bdef\b|\bstructure\b|\bclass\b|\binductive\b|\btheorem\b|\blemma\b).)*?:\s*True\s*(?::=|\bby\b|\bwhere\b|$)",
+            re.DOTALL | re.MULTILINE,
+        ),
+    ),
 )
 
 # Lean identifiers: any run of non-separator characters (Unicode letters, subscripts, dots) or «guillemet» atoms.
 # Early warnings only: the kernel replay reads declaration names from the compiled environment, not from text.
 _LEAN_IDENT = r"(?:«[^»\n]*»|[^\s:(){}\[\]«»,⦃⦄])+"
 _THEOREM_DECL_RE = re.compile(rf"\b(?:theorem|lemma)\s+({_LEAN_IDENT})")
+_PROP_DEF_DECL_RE = re.compile(
+    rf"\bdef\s+({_LEAN_IDENT})\b(?:(?!:=|\btheorem\b|\blemma\b|\bdef\b).)*?:\s*Prop\s*:="
+    r"(?:(?!\btheorem\b|\blemma\b|\bdef\b|\bend\b).)*?\bsorry\b",
+    re.DOTALL,
+)
 _THEOREM_HEADER_RE = re.compile(
     rf"\b(?:theorem|lemma)\s+({_LEAN_IDENT})\s*(.*?)(?::=|\bwhere\b)",
     re.DOTALL,
@@ -782,7 +808,7 @@ def _split_lean_name(qual: str) -> list[str]:
     return parts
 
 
-def _theorem_decl_list(stripped_src: str) -> list[tuple[str, str]]:
+def _theorem_decl_list(stripped_src: str, *, include_prop_defs: bool = False) -> list[tuple[str, str]]:
     """Declared theorem/lemma ``(short_name, qualified_name)`` pairs in source order (nested namespaces supported)."""
     out: list[tuple[str, str]] = []
     stack: list[str] = []
@@ -793,6 +819,9 @@ def _theorem_decl_list(stripped_src: str) -> list[tuple[str, str]]:
         events.append((m.start(), 1, m.group(1) or ""))
     for m in _THEOREM_DECL_RE.finditer(stripped_src):
         events.append((m.start(), 2, m.group(1)))
+    if include_prop_defs:
+        for m in _PROP_DEF_DECL_RE.finditer(stripped_src):
+            events.append((m.start(), 2, m.group(1)))
     events.sort(key=lambda e: e[0])
     for _pos, kind, val in events:
         if kind == 0:  # namespace open
@@ -846,7 +875,7 @@ def resolve_theorem_pairs(ch_clean: str, sol_clean: str) -> tuple[bool, list[str
     duplicated qualified name is an explicit error. A static signature difference is demoted to
     ``signature_warnings`` because the Lean kernel definitional-equality witness is authoritative (FMT-9).
     """
-    ch_decls = _theorem_decl_list(ch_clean)
+    ch_decls = _theorem_decl_list(ch_clean, include_prop_defs=True)
     if not ch_decls:
         return True, [], [], []
     sol_decls = _theorem_decl_list(sol_clean)
@@ -914,7 +943,7 @@ def scan_lean_hazards(challenge_src: str, solution_src: str) -> dict[str, Any]:
 
     sol_sorries = len(re.findall(r"\bsorry\b", sol_clean))
     ch_sorries = len(re.findall(r"\bsorry\b", ch_clean))
-    ch_theorems = _THEOREM_DECL_RE.findall(ch_clean)
+    ch_theorems = list(dict.fromkeys(_THEOREM_DECL_RE.findall(ch_clean) + _PROP_DEF_DECL_RE.findall(ch_clean)))
     sol_theorems = _THEOREM_DECL_RE.findall(sol_clean)
 
     # P-07: If Challenge.lean uses `sorry` on a theorem, Solution.lean may never reference `Challenge.<thm>`
@@ -1015,16 +1044,18 @@ def scan_project_hazards(proj: Path) -> dict[str, Any]:
     proj_resolved = proj.resolve()
     ch_path = proj / "Challenge.lean"
     sol_path = proj / "Solution.lean"
-    ch_src = ch_path.read_text(encoding="utf-8", errors="replace") if (not ch_path.is_symlink() and ch_path.is_file()) else ""
-    sol_src = sol_path.read_text(encoding="utf-8", errors="replace") if (not sol_path.is_symlink() and sol_path.is_file()) else ""
+    ch_confined = not ch_path.is_symlink() and _is_within_dir(ch_path, proj_resolved)
+    sol_confined = not sol_path.is_symlink() and _is_within_dir(sol_path, proj_resolved)
+    ch_src = ch_path.read_text(encoding="utf-8", errors="replace") if (ch_confined and ch_path.is_file()) else ""
+    sol_src = sol_path.read_text(encoding="utf-8", errors="replace") if (sol_confined and sol_path.is_file()) else ""
     result = scan_lean_hazards(ch_src, sol_src)
-    if ch_path.is_symlink():
+    if not ch_confined:
         result["challenge_hazards"].append(_classify_symlink(ch_path, proj_resolved))
-    if sol_path.is_symlink():
+    if not sol_confined:
         result["solution_hazards"].append(_classify_symlink(sol_path, proj_resolved))
 
     aux_hazards: list[str] = []
-    if proj.is_dir():
+    if not proj.is_symlink() and proj.is_dir():
         for dirpath_str, dirnames, filenames in os.walk(proj, followlinks=False):
             dirpath = Path(dirpath_str)
             kept_dirs: list[str] = []
@@ -1033,8 +1064,12 @@ def scan_project_hazards(proj: Path) -> dict[str, Any]:
                     continue
                 sub = dirpath / dname
                 rel_dir = sub.relative_to(proj).as_posix()
-                if sub.is_symlink():
-                    tag = f"{rel_dir}:symlink_dir" if _is_within_dir(sub, proj_resolved) else f"{rel_dir}:symlink_escape"
+                if sub.is_symlink() or not _is_within_dir(sub, proj_resolved):
+                    tag = (
+                        f"{rel_dir}:symlink_dir"
+                        if (sub.is_symlink() and _is_within_dir(sub, proj_resolved))
+                        else f"{rel_dir}:symlink_escape"
+                    )
                     aux_hazards.append(tag)
                     continue
                 kept_dirs.append(dname)
@@ -1047,7 +1082,7 @@ def scan_project_hazards(proj: Path) -> dict[str, Any]:
                     continue
                 if rel_posix in ("Challenge.lean", "Solution.lean", "lakefile.lean", "lakefile.toml"):
                     continue
-                if fp.is_symlink():
+                if fp.is_symlink() or not _is_within_dir(fp, proj_resolved):
                     aux_hazards.append(f"{rel_posix}:{_classify_symlink(fp, proj_resolved)}")
                     continue
                 if fp.suffix != ".lean" or not fp.is_file():
@@ -1062,7 +1097,7 @@ def scan_project_hazards(proj: Path) -> dict[str, Any]:
 
     lakefile_hazards: list[str] = []
     toml_path = proj / "lakefile.toml"
-    if toml_path.is_symlink():
+    if toml_path.is_symlink() or not _is_within_dir(toml_path, proj_resolved):
         lakefile_hazards.append(f"lakefile.toml:{_classify_symlink(toml_path, proj_resolved)}")
     elif toml_path.is_file():
         toml_clean = _strip_toml_comments(toml_path.read_text(encoding="utf-8", errors="replace"))
@@ -1073,7 +1108,7 @@ def scan_project_hazards(proj: Path) -> dict[str, Any]:
                     lakefile_hazards.append(tag)
 
     llean_path = proj / "lakefile.lean"
-    if llean_path.is_symlink():
+    if llean_path.is_symlink() or not _is_within_dir(llean_path, proj_resolved):
         lakefile_hazards.append(f"lakefile.lean:{_classify_symlink(llean_path, proj_resolved)}")
     elif llean_path.is_file():
         llean_src = llean_path.read_text(encoding="utf-8", errors="replace")
@@ -1724,12 +1759,13 @@ def check_project(
     slug: str,
     *,
     proof_id: str = "",
-    timeout: int = 300,
+    timeout: int | None = None,
     env: Mapping[str, str] | None = None,
     register_tier: str | None = None,
 ) -> dict[str, Any]:
     """Audit Challenge/Solution hazards, verify statement equivalence, and run Lean kernel or comparator."""
     env = formal_env() if env is None else env
+    timeout = _resolve_lean_timeout(env, timeout)
     clean_slug = _validate_slug(slug)
     appendix = Path(appendix)
     proj = appendix / "formal" / clean_slug
@@ -1855,7 +1891,9 @@ def check_project(
             if b_proc is not None:
                 if b_proc.returncode != 0:
                     status = "failed_build"
-                    build_stderr = (b_proc.stderr or b_proc.stdout or "").strip()[-400:]
+                    build_stderr = "\n".join(
+                        part for part in ((b_proc.stderr or "").strip(), (b_proc.stdout or "").strip()) if part
+                    )[-1500:]
                 else:
                     replay_res = _run_independent_kernel_replay(
                         work_proj,

@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import functools
+import html
+import posixpath
 import re
 from pathlib import Path
+from urllib.parse import unquote
 
+import contracts
 from contracts import (
     HTML_SECTION_PATTERNS,
 )
@@ -14,11 +19,68 @@ from checks.common import (
     SPANISH_LEAKED_CHROME,
     UNCONVERTED_LATEX_RE,
     _find_charts_json,
+    _lexically_under,
+    is_confined,
 )
+
+
+_HTML_LINK_ATTR_RE = re.compile(
+    r"""\b(?:href|src)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))""",
+    re.IGNORECASE,
+)
+_URI_SCHEME_RE = re.compile(r"^([A-Za-z][A-Za-z0-9+.-]*):")
+
+
+def _withheld_link_errors(html_text: str, html_path: Path) -> list[str]:
+    """Flag any ``href`` or ``src`` in ``html_text`` pointing to a file declared withheld in ``EXCLUDED.csv``."""
+    report_dir = html_path.parent
+    appendix_dir = report_dir / "appendix"
+    manifest_path = appendix_dir / contracts.WITHHELD_MANIFEST
+    if (
+        not is_confined(appendix_dir, report_dir)
+        or not appendix_dir.is_dir()
+        or not is_confined(manifest_path, report_dir)
+        or not manifest_path.is_file()
+    ):
+        return []
+    withheld = contracts.read_withheld(appendix_dir)
+    if not withheld:
+        return []
+    withheld_targets = {f"appendix/{rel}" for rel in withheld}
+    linked_targets: set[str] = set()
+    for m in _HTML_LINK_ATTR_RE.finditer(html_text):
+        raw = m.group(1) if m.group(1) is not None else (m.group(2) if m.group(2) is not None else (m.group(3) or ""))
+        unesc = html.unescape(raw).strip()
+        base = unesc.split("#", 1)[0].split("?", 1)[0].strip()
+        if not base:
+            continue
+        scheme_m = _URI_SCHEME_RE.match(base)
+        is_file_uri = False
+        if scheme_m is not None:
+            if scheme_m.group(1).lower() != "file":
+                continue
+            is_file_uri = True
+            base = base[len("file://"):] if base.lower().startswith("file://") else base[len("file:"):]
+        decoded = unquote(base).replace("\\", "/")
+        norm = posixpath.normpath(decoded)
+        stripped = norm.lstrip("/")
+        if stripped in withheld_targets:
+            linked_targets.add(stripped)
+        elif is_file_uri:
+            for target_rel in withheld_targets:
+                if norm.endswith("/" + target_rel):
+                    linked_targets.add(target_rel)
+    return [
+        f"report.html links to withheld file '{target_rel}' (listed in appendix/{contracts.WITHHELD_MANIFEST}); "
+        f"remove the link or re-render report.html."
+        for target_rel in sorted(linked_targets)
+    ]
 
 
 def validate_html_full(html_path: Path) -> tuple[list[str], list[str]]:
     """Verify rendered HTML sections, Spanish language purity (V3), and unconverted LaTeX (V4)."""
+    if html_path.is_symlink():
+        return [f"{html_path.name} is a symlink and is ignored."], []
     if not html_path.is_file():
         return [f"Rendered HTML file not found: {html_path}"], []
 
@@ -29,6 +91,7 @@ def validate_html_full(html_path: Path) -> tuple[list[str], list[str]]:
     errors: list[str] = []
     if HOME_PATH_RE.search(html_text):
         errors.append("report.html contains a home-directory path (e.g. /home/<user>/…); it leaks the author's machine.")
+    errors.extend(_withheld_link_errors(html_text, html_path))
     warnings: list[str] = []
 
     for label, pattern in HTML_SECTION_PATTERNS:
@@ -78,6 +141,7 @@ def validate_html(html_path: Path) -> list[str]:
 SOURCE_HASH_RE = re.compile(r"<!--\s*heurisma-sources:\s*sha256:([0-9a-f]{12})\s*-->")
 
 
+@functools.lru_cache(maxsize=1)
 def _load_render_module():
     """Import render_report.py by explicit path so it also works under ``python3 -I`` (no script dir on sys.path)."""
     import importlib.util
@@ -93,7 +157,10 @@ def _load_render_module():
 
 def check_html_freshness(html_path: Path, report_path: Path, charts_path: Path | None = None) -> list[str]:
     """Warn when the rendered HTML predates a change to the report, charts.json, numbers.json or appendix/ (W3)."""
-    if not html_path.is_file():
+    report_dir = report_path.parent
+    if html_path.is_symlink() or (_lexically_under(html_path, report_dir) and not is_confined(html_path, report_dir)):
+        return []
+    if not html_path.is_file() or report_path.is_symlink() or not is_confined(report_path, report_dir):
         return []
     try:
         compute_source_hash = _load_render_module().compute_source_hash
@@ -106,10 +173,10 @@ def check_html_freshness(html_path: Path, report_path: Path, charts_path: Path |
             f"HTML '{html_path.name}' has no source hash (rendered before v0.5.0); "
             f"re-render with render_report.py so staleness can be detected."
         ]
-    report_dir = report_path.parent
     appendix_dir = report_dir / "appendix"
     charts = _find_charts_json(report_dir, appendix_dir, charts_path)
-    current = compute_source_hash(report_path, charts, None, appendix_dir if appendix_dir.is_dir() else None)
+    safe_appendix = appendix_dir if (is_confined(appendix_dir, report_dir) and appendix_dir.is_dir()) else None
+    current = compute_source_hash(report_path, charts, None, safe_appendix)
     if current != m.group(1):
         return [
             f"HTML '{html_path.name}' is stale (out of date): sources hash {current} != embedded {m.group(1)}; "

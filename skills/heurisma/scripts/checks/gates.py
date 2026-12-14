@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +18,8 @@ from checks.common import (
     _file_sha256,
     _is_separator_row,
     _split_md_table_row,
+    is_confined,
+    walk_confined,
 )
 from contracts import ALL_TAGS, GATE_HASH_VERSION, REQUIRED_SECTIONS, WITHHELD_MANIFEST, read_withheld
 
@@ -53,6 +55,8 @@ _QA_REASON_TAG_RE = re.compile(
 
 _DISCLOSURE_OPEN_RE = re.compile(r"^[ \t]*<!--\s*qa-disclosure\s*-->[ \t]*$", re.MULTILINE | re.IGNORECASE)
 _DISCLOSURE_CLOSE_RE = re.compile(r"^[ \t]*<!--\s*/qa-disclosure\s*-->[ \t]*$", re.MULTILINE | re.IGNORECASE)
+_SV_DISCLOSURE_OPEN_RE = re.compile(r"^[ \t]*<!--\s*sv-disclosure\s*-->[ \t]*$", re.MULTILINE | re.IGNORECASE)
+_SV_DISCLOSURE_CLOSE_RE = re.compile(r"^[ \t]*<!--\s*/sv-disclosure\s*-->[ \t]*$", re.MULTILINE | re.IGNORECASE)
 _DISCLOSURE_LINE_RE = re.compile(
     r"^[ \t]*(?:[-*+][ \t]+)?check[ \t]+(\d+)[ \t]*\[[ \t]*(" + "|".join(re.escape(c) for c in QA_FAIL_REASON_CODES)
     + r")[ \t]*\][ \t]*:[ \t]*(\S.*)$",
@@ -82,19 +86,41 @@ def _section_slice_raw(md: str, label: str) -> tuple[int, int]:
     return start, min(later) if later else len(md)
 
 
-def _disclosure_blocks(text: str) -> tuple[list[tuple[int, int, str]], bool]:
+def _find_marker_blocks(
+    text: str, open_re: re.Pattern[str], close_re: re.Pattern[str]
+) -> tuple[list[tuple[int, int, str]], bool]:
     """((start, end, inner text) per closed block, True when an opening marker has no closing one)."""
     blocks: list[tuple[int, int, str]] = []
     pos = 0
     while True:
-        opening = _DISCLOSURE_OPEN_RE.search(text, pos)
+        opening = open_re.search(text, pos)
         if not opening:
             return blocks, False
-        closing = _DISCLOSURE_CLOSE_RE.search(text, opening.end())
+        closing = close_re.search(text, opening.end())
         if not closing:
             return blocks, True
         blocks.append((opening.start(), closing.end(), text[opening.end():closing.start()]))
         pos = closing.end()
+
+
+def _disclosure_blocks(text: str) -> tuple[list[tuple[int, int, str]], bool]:
+    """((start, end, inner text) per closed qa-disclosure block, True when unclosed)."""
+    return _find_marker_blocks(text, _DISCLOSURE_OPEN_RE, _DISCLOSURE_CLOSE_RE)
+
+
+def _strip_valid_disclosure_blocks(
+    section: str,
+    open_re: re.Pattern[str],
+    close_re: re.Pattern[str],
+    line_ok: Callable[[str], bool],
+) -> str:
+    """Remove closed disclosure blocks whose non-blank lines all pass ``line_ok``; unclosed/dirty blocks stay."""
+    blocks, _ = _find_marker_blocks(section, open_re, close_re)
+    for b_start, b_end, inner in reversed(blocks):
+        lines = [ln for ln in inner.splitlines() if ln.strip()]
+        if lines and all(line_ok(ln) for ln in lines):
+            section = section[:b_start] + section[b_end:]
+    return section
 
 
 def _disclosure_line_ok(line: str) -> bool:
@@ -104,6 +130,16 @@ def _disclosure_line_ok(line: str) -> bool:
     return _has_substantive_justification(m.group(3))
 
 
+def _sv_disclosure_line_ok(line: str) -> bool:
+    """True for one accepted source-verifier line carrying a [reason-code] and substantive justification without forbidden tokens."""
+    if _DISCLOSURE_FORBIDDEN_RE.search(line):
+        return False
+    if _QA_REASON_TAG_RE.search(line) is None:
+        return False
+    residual = _SV_GATE_REF_RE.sub(" ", _QA_REASON_TAG_RE.sub(" ", line))
+    return _has_substantive_justification(residual)
+
+
 def normalized_report_for_qa(md: str) -> str:
     """The report text the QA gate hash covers: Section 7's well-formed disclosure block and blank lines removed.
 
@@ -111,14 +147,23 @@ def normalized_report_for_qa(md: str) -> str:
     else smuggled between the markers stays in the hash and marks the QA gate stale.
     """
     start, end = _section_slice_raw(md, "Limitations & Open Questions")
-    section = md[start:end]
-    blocks, _ = _disclosure_blocks(section)
-    for b_start, b_end, inner in reversed(blocks):
-        lines = [ln for ln in inner.splitlines() if ln.strip()]
-        if lines and all(_disclosure_line_ok(ln) for ln in lines):
-            section = section[:b_start] + section[b_end:]
+    section = _strip_valid_disclosure_blocks(
+        md[start:end], _DISCLOSURE_OPEN_RE, _DISCLOSURE_CLOSE_RE, _disclosure_line_ok
+    )
     full = md[:start] + section + md[end:]
     return "\n".join(ln.rstrip() for ln in full.splitlines() if ln.strip()) + "\n"
+
+
+def normalized_section7_for_sv(md: str) -> str:
+    """Section 7 without blank lines or well-formed ``qa-disclosure`` / ``sv-disclosure`` blocks (source_verifier v3 hash)."""
+    start, end = _section_slice_raw(md, "Limitations & Open Questions")
+    section = _strip_valid_disclosure_blocks(
+        md[start:end], _DISCLOSURE_OPEN_RE, _DISCLOSURE_CLOSE_RE, _disclosure_line_ok
+    )
+    section = _strip_valid_disclosure_blocks(
+        section, _SV_DISCLOSURE_OPEN_RE, _SV_DISCLOSURE_CLOSE_RE, _sv_disclosure_line_ok
+    )
+    return "\n".join(ln.rstrip() for ln in section.splitlines() if ln.strip()) + "\n"
 
 
 def qa_disclosure_errors(sec7_text: str, failed_checks: set[str]) -> list[str]:
@@ -167,11 +212,11 @@ def sv_sections_text(md: str) -> str:
 def executable_files(appendix: Path) -> list[Path]:
     """Code under appendix/ (``*.py``, ``*.c``, ``*.lean`` and files named by reproduce.json), outside data/ and gates/."""
     appendix = Path(appendix)
-    if not appendix.is_dir():
+    if not is_confined(appendix, appendix) or not appendix.is_dir():
         return []
     named: set[str] = set()
     repro = appendix / "reproduce.json"
-    if repro.is_file() and not repro.is_symlink():
+    if is_confined(repro, appendix) and repro.is_file():
         try:
             raw = json.loads(repro.read_text(encoding="utf-8"))
             steps = raw.get("steps") if isinstance(raw, dict) else None
@@ -181,9 +226,10 @@ def executable_files(appendix: Path) -> list[Path]:
             for token in str(step).replace("\\", "/").split():
                 named.add(token[len("appendix/"):] if token.startswith("appendix/") else token)
     out: list[Path] = []
-    for fp in appendix.rglob("*"):
+    confined_app, _ = walk_confined(appendix, appendix)
+    for fp in confined_app:
         rel = fp.relative_to(appendix)
-        if not fp.is_file() or fp.is_symlink() or rel.parts[0] in ("data", "gates"):
+        if not fp.is_file() or rel.parts[0] in ("data", "gates"):
             continue
         if "__pycache__" in rel.parts or ".lake" in rel.parts:
             continue
@@ -211,13 +257,65 @@ def _gate_files(report_dir: Path, gate: str) -> list[tuple[str, Path]]:
         return [(rel, report_dir / rel) for rel in GATE_HASH_FILES[gate]]
     files = [("report.md", report_dir / "report.md"), ("charts.json", report_dir / "charts.json")]
     appendix = report_dir / "appendix"
-    if appendix.is_dir():
-        for fp in sorted(appendix.rglob("*"), key=lambda p: p.relative_to(appendix).parts):
+    if is_confined(appendix, report_dir) and appendix.is_dir():
+        confined_app, _ = walk_confined(appendix, report_dir)
+        for fp in confined_app:
             rel = fp.relative_to(appendix)
-            if fp.is_file() and rel.parts[0] != "gates" and "__pycache__" not in fp.parts and ".lake" not in fp.parts and fp.suffix != ".pyc":
+            if (
+                fp.is_file()
+                and rel.parts[0] != "gates"
+                and "__pycache__" not in fp.parts
+                and ".lake" not in fp.parts
+                and fp.suffix != ".pyc"
+            ):
                 if rel.as_posix() != WITHHELD_MANIFEST:  # a distribution artifact, not something the gate reviewed
                     files.append(("appendix/" + rel.as_posix(), fp))
     return files
+
+
+def _gate_hash_with_version(report_dir: str | Path, gate: str, *, version: int) -> str:
+    """Compute gate SHA-256 at explicit format ``version`` (1: files only; 2: +§4/6 & QA-norm; 3: +SV-§7)."""
+    import hashlib
+
+    report_dir = Path(report_dir)
+    entries = [
+        (rel, _file_sha256(fp) if is_confined(fp, report_dir) and fp.is_file() else "-")
+        for rel, fp in _gate_files(report_dir, gate)
+    ]
+    papers_csv = report_dir / "appendix" / "papers.csv"
+    withheld_manifest = report_dir / "appendix" / WITHHELD_MANIFEST
+    if (
+        gate not in GATE_HASH_FILES
+        and is_confined(papers_csv, report_dir)
+        and papers_csv.is_file()
+        and is_confined(withheld_manifest, report_dir)
+    ):  # qa covers the whole appendix: a withheld full text counts with its recorded hash
+        withheld = read_withheld(report_dir / "appendix")
+        present = {rel for rel, _ in entries}
+        entries += [("appendix/" + rel, sha) for rel, sha in withheld.items() if "appendix/" + rel not in present]
+        head, tail = entries[:2], entries[2:]
+        entries = head + sorted(tail, key=lambda e: Path(e[0][len("appendix/"):]).parts)
+    if version >= 2:
+        report = report_dir / "report.md"
+        text = report.read_text(encoding="utf-8", errors="replace") if (is_confined(report, report_dir) and report.is_file()) else None
+        if gate == "source_verifier":
+            digest = "-" if text is None else hashlib.sha256(sv_sections_text(text).encode("utf-8")).hexdigest()
+            entries.append(("report.md#sections-4-6", digest))
+            if version >= 3:
+                sec7_digest = "-" if text is None else hashlib.sha256(normalized_section7_for_sv(text).encode("utf-8")).hexdigest()
+                entries.append(("report.md#section-7", sec7_digest))
+        elif gate == "qa" and text is not None:
+            digest = hashlib.sha256(normalized_report_for_qa(text).encode("utf-8")).hexdigest()
+            entries = [(rel, digest if rel == "report.md" else d) for rel, d in entries]
+    h = hashlib.sha256()
+    for rel, digest in entries:
+        h.update(f"{rel}\t{digest}\n".encode("utf-8"))
+    return h.hexdigest()
+
+
+def _gate_hash_v2(report_dir: str | Path, gate: str) -> str:
+    """Compute the legacy GATE_HASH_VERSION=2 digest for backwards-compatible verification."""
+    return _gate_hash_with_version(report_dir, gate, version=2)
 
 
 def gate_hash(report_dir: str | Path, gate: str, *, legacy: bool = False) -> str:
@@ -226,32 +324,10 @@ def gate_hash(report_dir: str | Path, gate: str, *, legacy: bool = False) -> str
     source_verifier: sources.csv + data_attempts.csv · reviewer: output.txt + charts.json + sources.csv +
     data_attempts.csv · qa: report.md + charts.json + every appendix file except appendix/gates/.
 
-    Format v2: the source verifier also covers report.md Sections 4 and 6; QA hashes report.md without the
-    Section 7 qa-disclosure block. ``legacy=True`` computes the v1 hash, used only to explain an old stamp.
+    Format v3: source_verifier covers Sections 4, 6, and Section 7 without qa-disclosure/sv-disclosure blocks;
+    QA hashes report.md without the Section 7 qa-disclosure block. ``legacy=True`` computes v1.
     """
-    import hashlib
-
-    report_dir = Path(report_dir)
-    entries = [(rel, _file_sha256(fp) if fp.is_file() else "-") for rel, fp in _gate_files(report_dir, gate)]
-    if gate not in GATE_HASH_FILES and (report_dir / "appendix" / "papers.csv").is_file():  # qa covers the whole appendix: a withheld full text counts with its recorded hash
-        withheld = read_withheld(report_dir / "appendix")
-        present = {rel for rel, _ in entries}
-        entries += [("appendix/" + rel, sha) for rel, sha in withheld.items() if "appendix/" + rel not in present]
-        head, tail = entries[:2], entries[2:]
-        entries = head + sorted(tail, key=lambda e: Path(e[0][len("appendix/"):]).parts)
-    if not legacy:
-        report = report_dir / "report.md"
-        text = report.read_text(encoding="utf-8", errors="replace") if report.is_file() else None
-        if gate == "source_verifier":
-            digest = "-" if text is None else hashlib.sha256(sv_sections_text(text).encode("utf-8")).hexdigest()
-            entries.append(("report.md#sections-4-6", digest))
-        elif gate == "qa" and text is not None:
-            digest = hashlib.sha256(normalized_report_for_qa(text).encode("utf-8")).hexdigest()
-            entries = [(rel, digest if rel == "report.md" else d) for rel, d in entries]
-    h = hashlib.sha256()
-    for rel, digest in entries:
-        h.update(f"{rel}\t{digest}\n".encode("utf-8"))
-    return h.hexdigest()
+    return _gate_hash_with_version(report_dir, gate, version=1 if legacy else GATE_HASH_VERSION)
 
 
 _POST_REVIEW_RE = re.compile(r"post-review\s+changes|cambios\s+posteriores\s+a\s+la\s+revisi[oó]n", re.IGNORECASE)
@@ -298,26 +374,34 @@ def _post_review_slice(sec5: str) -> str:
 def _analysis_anchor(report_dir: Path) -> str:
     """SHA-256 of appendix/analysis.py ('' when absent): what the reviewer's code reading is bound to."""
     fp = report_dir / "appendix" / "analysis.py"
-    return _file_sha256(fp) if fp.is_file() else ""
+    return _file_sha256(fp) if is_confined(fp, report_dir) and fp.is_file() else ""
+
+
+def _formal_challenge_paths(report_dir: Path) -> list[Path]:
+    """Confined ``appendix/formal/*/Challenge.lean`` files sorted by relative path."""
+    formal_dir = report_dir / "appendix" / "formal"
+    if not is_confined(formal_dir, report_dir) or not formal_dir.is_dir():
+        return []
+    out: list[Path] = []
+    for sub in formal_dir.iterdir():
+        if not is_confined(sub, report_dir) or not sub.is_dir():
+            continue
+        chal = sub / "Challenge.lean"
+        if is_confined(chal, report_dir) and chal.is_file():
+            out.append(chal)
+    return sorted(out, key=lambda p: p.relative_to(formal_dir).as_posix())
 
 
 def _formal_challenge_hashes(report_dir: Path) -> list[str]:
     """Per-file SHA-256 digests of every appendix/formal/*/Challenge.lean sorted by relative path."""
-    formal_dir = report_dir / "appendix" / "formal"
-    if not formal_dir.is_dir():
-        return []
-    challenges = sorted(formal_dir.glob("*/Challenge.lean"), key=lambda p: p.relative_to(formal_dir).as_posix())
-    return [_file_sha256(fp) for fp in challenges]
+    return [_file_sha256(fp) for fp in _formal_challenge_paths(report_dir)]
 
 
 def _formal_anchor(report_dir: Path) -> str:
     """SHA-256 over appendix/formal/*/Challenge.lean ('' when absent): binds Reviewer #2 statement fidelity."""
     import hashlib
 
-    formal_dir = report_dir / "appendix" / "formal"
-    if not formal_dir.is_dir():
-        return ""
-    challenges = sorted(formal_dir.glob("*/Challenge.lean"), key=lambda p: p.relative_to(formal_dir).as_posix())
+    challenges = _formal_challenge_paths(report_dir)
     if not challenges:
         return ""
     h = hashlib.sha256()
@@ -444,6 +528,38 @@ def _quote_matches_line(quoted: str, line: str) -> bool:
     return False
 
 
+def _check_quote_targets(
+    gate: str,
+    quotes: list[tuple[str, str, str]],
+    report_dir: Path,
+    sink: list[str],
+    exempt_targets: set[Path] | None = None,
+) -> None:
+    """Verify each gate ``QUOTE: <file>:<line>: "..."`` resolves inside ``report_dir`` without symlinks and matches."""
+    for rel, line_no, quoted in quotes:
+        rel_posix = rel.replace("\\", "/")
+        rel_path = Path(rel_posix)
+        if rel_path.is_absolute() or rel_posix.startswith(("/", "\\")):
+            sink.append(f"appendix/gates/{gate}.md quotes '{rel}', which is outside the report folder.")
+            continue
+        candidate = report_dir / rel_posix
+        if not is_confined(candidate, report_dir):
+            if candidate.is_symlink():
+                sink.append(f"appendix/gates/{gate}.md quotes '{rel}', which is a symlink (outside the report folder).")
+            else:
+                sink.append(f"appendix/gates/{gate}.md quotes '{rel}', which is outside the report folder.")
+            continue
+        target = candidate.resolve()
+        if exempt_targets and target in exempt_targets:
+            continue
+        lines = target.read_text(encoding="utf-8", errors="replace").splitlines() if target.is_file() else []
+        idx = int(line_no) - 1
+        if not (0 <= idx < len(lines)) or not _quote_matches_line(quoted, lines[idx]):
+            sink.append(
+                f"appendix/gates/{gate}.md quotes {rel}:{line_no} but that line does not contain \"{quoted[:60]}\"."
+            )
+
+
 def _check_gate_binding(
     gate: str,
     gtext: str,
@@ -470,15 +586,22 @@ def _check_gate_binding(
         )
     declared = re.search(r"^\s*REVIEWED-SHA256:\s*([0-9a-fA-F]{64})\b", gtext, re.MULTILINE)
     if declared:
+        declared_sha = declared.group(1).lower()
         current = gate_hash(report_dir, gate)
-        if current != declared.group(1).lower():
-            if gate != "reviewer" and declared.group(1).lower() == gate_hash(report_dir, gate, legacy=True):
+        if current != declared_sha:
+            if gate == "source_verifier" and declared_sha == _gate_hash_v2(report_dir, gate):
+                warnings.append(
+                    NOTICE_PREFIX
+                    + "Legacy GATE_HASH_VERSION=2 source_verifier hash — re-stamp with --gate-header source_verifier to upgrade to v3."
+                )
+                current = declared_sha
+            elif gate != "reviewer" and declared_sha == gate_hash(report_dir, gate, legacy=True):
                 gate_sink.append(
                     f"appendix/gates/{gate}.md uses gate hash format v1; re-run gate on the current files "
                     f"(format v{GATE_HASH_VERSION} also binds what this gate audits in report.md)."
                 )
-                current = declared.group(1).lower()
-        if current != declared.group(1).lower():
+                current = declared_sha
+        if current != declared_sha:
             msg = (
                 f"appendix/gates/{gate}.md reviewed an earlier version: REVIEWED-SHA256 {declared.group(1)[:16]} != current "
                 f"{current[:16]}; re-run the gate on the current files."
@@ -496,30 +619,19 @@ def _check_gate_binding(
     # and charts.json all change by design (B4 / VAL-5) and those QUOTE: targets are exempt. Quotes of other appendix
     # files (e.g. preregistration.json) still have to match unless the quoted line itself changed to fix a critique.
     reviewed_draft_fixed = gate == "reviewer" and _closed_disposition(clean_text, section_positions)
-    reviewer_exempt_targets = {
-        root / "report.md",
-        root / "appendix" / "sources.csv",
-        root / "appendix" / "data_attempts.csv",
-        root / "appendix" / "output.txt",
-        root / "charts.json",
-        root / "appendix" / "charts.json",
-    }
-    for rel, line_no, quoted in quotes:
-        rel_posix = rel.replace("\\", "/")
-        target = (report_dir / rel_posix).resolve()
-        try:
-            target.relative_to(root)
-        except ValueError:
-            gate_sink.append(f"appendix/gates/{gate}.md quotes '{rel}', which is outside the report folder.")
-            continue
-        if reviewed_draft_fixed and target in reviewer_exempt_targets:
-            continue
-        lines = target.read_text(encoding="utf-8", errors="replace").splitlines() if target.is_file() else []
-        idx = int(line_no) - 1
-        if not (0 <= idx < len(lines)) or not _quote_matches_line(quoted, lines[idx]):
-            gate_sink.append(
-                f"appendix/gates/{gate}.md quotes {rel}:{line_no} but that line does not contain \"{quoted[:60]}\"."
-            )
+    reviewer_exempt_targets = (
+        {
+            root / "report.md",
+            root / "appendix" / "sources.csv",
+            root / "appendix" / "data_attempts.csv",
+            root / "appendix" / "output.txt",
+            root / "charts.json",
+            root / "appendix" / "charts.json",
+        }
+        if reviewed_draft_fixed
+        else None
+    )
+    _check_quote_targets(gate, quotes, report_dir, gate_sink, exempt_targets=reviewer_exempt_targets)
     if re.search(r"^\s*MODE:\s*self-review\b", gtext, re.MULTILINE):
         method = _extract_section_slice(clean_text, section_positions, "Methodology & Evidence Standards")
         if not _SELF_REVIEW_DECLARED_RE.search(method):
@@ -569,21 +681,7 @@ def check_gate_draft(
                 f"appendix/gates/{gate}.md reviewed an earlier version: REVIEWED-SHA256 {declared.group(1)[:16]} != current "
                 f"{current[:16]}; re-run the gate on the current files."
             )
-    root = report_dir.resolve()
-    for rel, line_no, quoted in quotes:
-        rel_posix = rel.replace("\\", "/")
-        target = (report_dir / rel_posix).resolve()
-        try:
-            target.relative_to(root)
-        except ValueError:
-            issues.append(f"appendix/gates/{gate}.md quotes '{rel}', which is outside the report folder.")
-            continue
-        lines = target.read_text(encoding="utf-8", errors="replace").splitlines() if target.is_file() else []
-        idx = int(line_no) - 1
-        if not (0 <= idx < len(lines)) or not _quote_matches_line(quoted, lines[idx]):
-            issues.append(
-                f"appendix/gates/{gate}.md quotes {rel}:{line_no} but that line does not contain \"{quoted[:60]}\"."
-            )
+    _check_quote_targets(gate, quotes, report_dir, issues)
     missing_markers = [
         label for label, pattern in gate_markers[gate] if not re.search(pattern, draft_text, re.MULTILINE | re.IGNORECASE)
     ]
