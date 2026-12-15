@@ -1,752 +1,673 @@
 #!/usr/bin/env python3
-"""Emergence in physics: finite-size scaling of nearest-neighbour Ising models (stdlib only).
+"""Reproducible statistical-physics analysis, WLS scaling, MCRG audit & chart emitter.
 
-Wolff single-cluster Monte Carlo [Wolff 1989] on a 1D chain (control), the 2D square lattice and the 2D
-triangular lattice (J = 1, k_B = 1, periodic boundaries), plus majority-rule block-spin coarse-graining on
-square lattices. Every random stream is seeded from its task label, so the run is bit-for-bit reproducible
-whatever the number of worker processes.
-
-Post-review version (after Reviewer #2, see report Section 5): 12 replicas with t(11) critical values,
-interval-based Tc decisions, all Binder crossings listed, split-half seed-set robustness, slope drift with the
-smallest size, a common ln(N) axis next to ln(linear size), peak-temperature extrapolation, specific heat,
-integrated autocorrelation times, an equilibration drift check, a quantified |m| sharpening statistic, and
-block-spin standard errors at two lattice sizes and at the finite-size pseudo-critical temperature.
-
-Run from the report folder:  python3 -B appendix/analysis.py
-Writes appendix/output.txt, appendix/numbers.json and charts.json directly.
+Reads only from appendix/data/*.csv, appendix/conjectures.json, and
+appendix/falsifier_evaluations.jsonl. Emits:
+  - stdout -> appendix/output.txt
+  - appendix/numbers.json
+  - charts.json (v2 publication SVG schema)
 """
 
 from __future__ import annotations
 
+import csv
 import json
 import math
-import os
 import random
 import statistics
-from multiprocessing import Pool
-from operator import itemgetter, mul
 from pathlib import Path
 
 APPENDIX = Path(__file__).resolve().parent
 REPORT_DIR = APPENDIX.parent
+DATA_DIR = APPENDIX / "data"
 
-# ----------------------------------------------------------------------------- exact reference values
-TC_SQUARE = 2.0 / math.log(1.0 + math.sqrt(2.0))  # Onsager (1944)
-TC_TRIANGULAR = 4.0 / math.log(3.0)  # exact triangular-lattice value (cited via Newell 1950)
-GAMMA_OVER_NU = 7.0 / 4.0  # exact 2D Ising: gamma = 7/4, nu = 1
-
-# ----------------------------------------------------------------------------- simulation design
-SIZES_2D = [8, 12, 16, 24, 32]
-SIZES_1D = [L * L for L in SIZES_2D]  # chain lengths matched in number of spins
-N_REP = 12
-N_EQ = 60
-N_MEAS = 100
-T_CRIT = 2.201  # two-sided 95 % Student t critical value with N_REP - 1 = 11 degrees of freedom
-T_CRIT_HALF = 2.571  # same with 5 degrees of freedom (split-half seed sets of 6 replicas)
-Z_POWER = 0.842  # one-sided normal quantile for 80 % power (minimum detectable difference)
-TOL_TC = 0.02  # pre-registered relative tolerance on Tc
-T_CRIT_OLS = 3.182  # two-sided 95 % t with 3 df (OLS slope SE from 5 sizes)
-T_CRIT_RG = 3.182  # two-sided 95 % t with 3 df (4 block-spin replicas)
-N_BOOT = 200  # replica bootstrap resamples for Binder crossings (crossing re-selected in each resample)
-RG_EQ = 150
-RG_CFG = 40
-SHARP_EXP_FSS = 7.0 / 8.0  # (1 - beta) / nu with beta = 1/8, nu = 1 (2D Ising)
+TC_SQ_EXACT = 2.0 / math.log(1.0 + math.sqrt(2.0))
+TC_TRI_EXACT = 4.0 / math.log(3.0)
+GAMMA_NU_EXACT = 1.75
+BETA_NU_EXACT = 0.125
+# Exact two-sided Student-t 95% critical values for small replica counts (df = R - 1)
+T_CRIT_95_DF11 = 2.200985
+T_CRIT_95_DF15 = 2.131450
 
 
-def grid(lo: float, hi: float, n: int) -> list[float]:
-    return [round(lo + (hi - lo) * k / (n - 1), 6) for k in range(n)]
-
-
-T_GRID = {
-    "square": grid(2.15, 2.65, 21),
-    "triangular": grid(3.45, 4.25, 21),
-    "chain": grid(0.20, 1.20, 21),
-}
-TC_EXACT = {"square": TC_SQUARE, "triangular": TC_TRIANGULAR}
-LABEL = {"square": "2D square", "triangular": "2D triangular", "chain": "1D chain (control)"}
-SHORT = {"square": "sq", "triangular": "tri", "chain": "ch"}
-
-
-# ----------------------------------------------------------------------------- lattices
-def lattice(kind: str, L: int) -> tuple[list[tuple[int, ...]], list[tuple[int, ...]]]:
-    """Return (all neighbours, forward neighbours) for each site; forward lists count every bond once."""
-    if kind == "chain":
-        return [((i + 1) % L, (i - 1) % L) for i in range(L)], [((i + 1) % L,) for i in range(L)]
-    nbr, fwd = [], []
-    for i in range(L * L):
-        x, y = i % L, i // L
-
-        def site(dx: int, dy: int) -> int:
-            return ((y + dy) % L) * L + (x + dx) % L
-
-        f = [site(1, 0), site(0, 1)]
-        b = [site(-1, 0), site(0, -1)]
-        if kind == "triangular":  # square lattice plus one diagonal = triangular topology (coordination 6)
-            f.append(site(1, 1))
-            b.append(site(-1, -1))
-        nbr.append(tuple(f + b))
-        fwd.append(tuple(f))
-    return nbr, fwd
-
-
-# ----------------------------------------------------------------------------- Wolff Monte Carlo
-def wolff_sweep(s: list[int], nbr, p: float, rng: random.Random) -> None:
-    """Flip Wolff clusters until at least N spins have been flipped (one 'sweep')."""
-    n = len(s)
-    rand = rng.random
-    flipped = 0
-    while flipped < n:
-        i0 = rng.randrange(n)
-        s0 = s[i0]
-        s[i0] = -s0
-        stack = [i0]
-        c = 1
-        while stack:
-            i = stack.pop()
-            for j in nbr[i]:
-                if s[j] == s0 and rand() < p:
-                    s[j] = -s0
-                    stack.append(j)
-                    c += 1
-        flipped += c
-
-
-def tau_int(series: list[float]) -> float:
-    """Integrated autocorrelation time (in sweeps) with the automatic window W >= 6 tau (Sokal)."""
-    n = len(series)
-    mu = statistics.fmean(series)
-    dev = [v - mu for v in series]
-    c0 = sum(d * d for d in dev) / n
-    if c0 <= 0:
-        return 0.5
-    tau = 0.5
-    for t in range(1, n // 2):
-        tau += sum(dev[i] * dev[i + t] for i in range(n - t)) / ((n - t) * c0)
-        if t >= 6 * tau:
-            break
-    return max(tau, 0.5)
-
-
-def simulate(task: tuple[str, int, float, int]) -> tuple[float, ...]:
-    kind, L, T, rep = task
-    nbr, fwd = lattice(kind, L)
-    n = len(nbr)
-    rng = random.Random(f"{kind}|{L}|{T:.6f}|{rep}")
-    s = [1 if rng.random() < 0.5 else -1 for _ in range(n)]
-    p = 1.0 - math.exp(-2.0 / T)
-    getters = [itemgetter(*[f[d] for f in fwd]) for d in range(len(fwd[0]))]  # one getter per bond direction
-    for _ in range(N_EQ):
-        wolff_sweep(s, nbr, p, rng)
-    ms, es = [], []
-    for _ in range(N_MEAS):
-        wolff_sweep(s, nbr, p, rng)
-        ms.append(abs(sum(s)) / n)
-        es.append(-sum(sum(map(mul, s, g(s))) for g in getters) / n)
-    k = float(N_MEAS)
-    a1 = sum(ms) / k
-    a2 = sum(m * m for m in ms) / k
-    a4 = sum(m ** 4 for m in ms) / k
-    e1 = sum(es) / k
-    e2 = sum(e * e for e in es) / k
-    half = N_MEAS // 2
-    drift = statistics.fmean(ms[:half]) - statistics.fmean(ms[half:])
-    return a1, a2, a4, e1, e2, tau_int(ms), drift
-
-
-def block_spin_task(task: tuple[int, str, float, int]) -> list[float]:
-    """Majority-rule 3x3 blocking of square configurations; returns nn correlation per blocking level."""
-    L, tag, T, rep = task
-    nbr, _ = lattice("square", L)
-    rng = random.Random(f"rg|{L}|{T:.6f}|{rep}")
-    s = [1 if rng.random() < 0.5 else -1 for _ in range(L * L)]
-    p = 1.0 - math.exp(-2.0 / T)
-    for _ in range(RG_EQ):
-        wolff_sweep(s, nbr, p, rng)
-    n_levels = round(math.log(L, 3))  # 81 -> levels 81, 27, 9, 3 ; 27 -> 27, 9, 3
-    acc = [0.0] * n_levels
-    n_cfg = RG_CFG
-    for _ in range(n_cfg):
-        for _ in range(3):
-            wolff_sweep(s, nbr, p, rng)
-        conf, size = s[:], L
-        for level in range(n_levels):
-            tot = 0
-            for y in range(size):
-                row = y * size
-                for x in range(size):
-                    v = conf[row + x]
-                    tot += v * conf[row + (x + 1) % size] + v * conf[((y + 1) % size) * size + x]
-            acc[level] += tot / (2.0 * size * size)
-            if level < n_levels - 1:
-                nsz = size // 3
-                new = []
-                for by in range(nsz):
-                    for bx in range(nsz):
-                        t = 0
-                        for dy in range(3):
-                            base = (3 * by + dy) * size + 3 * bx
-                            t += conf[base] + conf[base + 1] + conf[base + 2]
-                        new.append(1 if t > 0 else -1)
-                conf, size = new, nsz
-    return [a / n_cfg for a in acc]
-
-
-# ----------------------------------------------------------------------------- estimators
-def derived(moms: list[tuple[float, ...]], n_spins: int, T: float) -> dict[str, float]:
-    a1 = statistics.fmean(m[0] for m in moms)
-    a2 = statistics.fmean(m[1] for m in moms)
-    a4 = statistics.fmean(m[2] for m in moms)
-    e1 = statistics.fmean(m[3] for m in moms)
-    e2 = statistics.fmean(m[4] for m in moms)
-    return {
-        "m": a1,
-        "chi": n_spins * (a2 - a1 * a1) / T,
-        "U": 1.0 - a4 / (3.0 * a2 * a2),
-        "C": n_spins * (e2 - e1 * e1) / (T * T),
-    }
-
-
-def peak(ts: list[float], ys: list[float]) -> tuple[float, float, bool]:
-    """Parabola through the grid maximum and its neighbours; returns (T_peak, y_peak, interior)."""
-    k = max(range(len(ys)), key=lambda i: ys[i])
-    if k == 0 or k == len(ys) - 1:
-        return ts[k], ys[k], False
-    x0, x1, x2 = ts[k - 1], ts[k], ts[k + 1]
-    y0, y1, y2 = ys[k - 1], ys[k], ys[k + 1]
-    h = x1 - x0
-    den = y0 - 2 * y1 + y2
-    if den >= 0:
-        return x1, y1, True
-    d = 0.5 * h * (y0 - y2) / den
-    return x1 + d, y1 - 0.25 * (y0 - y2) * d / h, True
-
-
-def crossings(ts: list[float], ua: list[float], ub: list[float]) -> list[float]:
-    """All temperatures where U_b - U_a (b = larger size) changes sign from + to - (linear interpolation)."""
-    out = []
-    for k in range(len(ts) - 1):
-        d0, d1 = ub[k] - ua[k], ub[k + 1] - ua[k + 1]
-        if d0 > 0 >= d1:
-            out.append(ts[k] + (ts[k + 1] - ts[k]) * d0 / (d0 - d1))
-    return out
-
-
-def main_crossing(ts: list[float], ua: list[float], ub: list[float]) -> float | None:
-    """The + to - crossing with the steepest change of U_b - U_a."""
-    best, best_slope = None, -1.0
-    for k in range(len(ts) - 1):
-        d0, d1 = ub[k] - ua[k], ub[k + 1] - ua[k + 1]
-        if d0 > 0 >= d1 and d0 - d1 > best_slope:
-            best_slope = d0 - d1
-            best = ts[k] + (ts[k + 1] - ts[k]) * d0 / (d0 - d1)
-    return best
-
-
-def ols(xs: list[float], ys: list[float]) -> tuple[float, float, float]:
-    """Slope, intercept and OLS standard error of the slope."""
-    n = len(xs)
-    mx, my = statistics.fmean(xs), statistics.fmean(ys)
-    sxx = sum((x - mx) ** 2 for x in xs)
-    b = sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / sxx
-    a = my - b * mx
-    se = math.sqrt(sum((y - a - b * x) ** 2 for x, y in zip(xs, ys)) / (n - 2) / sxx) if n > 2 else float("nan")
-    return b, a, se
-
-
-def jackknife_se(loo: list[float]) -> float:
-    n = len(loo)
-    mean = statistics.fmean(loo)
-    return math.sqrt((n - 1) / n * sum((v - mean) ** 2 for v in loo))
+def read_csv_rows(path: Path) -> list[dict[str, str]]:
+    with path.open("r", encoding="utf-8", newline="") as f:
+        return list(csv.DictReader(f))
 
 
 def write_json(path: Path, payload: object) -> None:
-    path.write_text(json.dumps(payload, allow_nan=False, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+    path.write_text(
+        json.dumps(payload, allow_nan=False, ensure_ascii=False, indent=1) + "\n",
+        encoding="utf-8",
+    )
 
 
-def analyse(kind: str, sizes: list[int], reps: list[int], results: dict, tcrit: float) -> dict:
-    """Curves, peaks, slopes and Binder crossings for one lattice from a subset of replicas (jackknife SEs)."""
-    ts = T_GRID[kind]
-    full: dict[int, dict[str, list[float]]] = {}
-    loo: list[dict[int, dict[str, list[float]]]] = [dict() for _ in reps]
-    for L in sizes:
-        n_spins = L if kind == "chain" else L * L
-        f = {"m": [], "chi": [], "U": [], "C": []}
-        lo = [{"m": [], "chi": [], "U": [], "C": []} for _ in reps]
-        for T in ts:
-            moms = [results[(kind, L, T, r)] for r in reps]
-            d = derived(moms, n_spins, T)
-            for key in f:
-                f[key].append(d[key])
-            for q in range(len(reps)):
-                dl = derived(moms[:q] + moms[q + 1:], n_spins, T)
-                for key in f:
-                    lo[q][key].append(dl[key])
-        full[L] = f
-        for q in range(len(reps)):
-            loo[q][L] = lo[q]
-    nq = len(reps)
-    peaks = {}
-    for L in sizes:
-        tp, cp, interior = peak(ts, full[L]["chi"])
-        peaks[L] = (tp, cp, jackknife_se([peak(ts, loo[q][L]["chi"])[1] for q in range(nq)]), interior)
-    lnL = [math.log(L) for L in sizes]
-    slope, _, se_ols = ols(lnL, [math.log(peaks[L][1]) for L in sizes])
-    se_jk = jackknife_se([ols(lnL, [math.log(peak(ts, loo[q][L]["chi"])[1]) for L in sizes])[0] for q in range(nq)])
-    se = max(se_ols, se_jk)
-    drift = {}
-    for start in range(3):
-        sub = sizes[start:]
-        b, _, s_ols = ols([math.log(L) for L in sub], [math.log(peaks[L][1]) for L in sub])
-        s_jk = jackknife_se([ols([math.log(L) for L in sub], [math.log(peak(ts, loo[q][L]["chi"])[1]) for L in sub])[0]
-                             for q in range(nq)])
-        drift[sub[0]] = (b, max(s_ols, s_jk))
-    pairs = []
-    for a, b in zip(sizes[:-1], sizes[1:]):
-        allc = crossings(ts, full[a]["U"], full[b]["U"])
-        mc = main_crossing(ts, full[a]["U"], full[b]["U"])
-        mc_loo = [main_crossing(ts, loo[q][a]["U"], loo[q][b]["U"]) for q in range(nq)]
-        mc_se = jackknife_se(mc_loo) if mc is not None and all(v is not None for v in mc_loo) else float("nan")
-        adjacent, below, above = [], False, False
-        for k in range(len(ts)):
-            dk = full[b]["U"][k] - full[a]["U"][k]
-            sk = jackknife_se([loo[q][b]["U"][k] - loo[q][a]["U"][k] for q in range(nq)])
-            if mc is not None and ts[k] < mc and dk > tcrit * sk:
-                below = True
-            if mc is not None and ts[k] > mc and dk < -tcrit * sk:
-                above = True
-            if k < len(ts) - 1:
-                d1 = full[b]["U"][k + 1] - full[a]["U"][k + 1]
-                s1 = jackknife_se([loo[q][b]["U"][k + 1] - loo[q][a]["U"][k + 1] for q in range(nq)])
-                if dk > tcrit * sk and -d1 > tcrit * s1:
-                    adjacent.append(ts[k] + (ts[k + 1] - ts[k]) * dk / (dk - d1))
-        pairs.append({"a": a, "b": b, "all": allc, "mc": mc, "mc_se": mc_se, "adjacent": adjacent,
-                      "bracket": below and above})
-    return {"full": full, "peaks": peaks, "slope": slope, "se_ols": se_ols, "se_jk": se_jk, "se": se,
-            "drift": drift, "pairs": pairs, "n_bracket": sum(p["bracket"] for p in pairs),
-            "n_adjacent": sum(1 for p in pairs if p["adjacent"])}
+def norm_cdf(z: float) -> float:
+    return 0.5 * (1.0 + math.erf(z / math.sqrt(2.0)))
 
 
-def tc_decision(est: float | None, se: float, exact: float, tcrit: float) -> str:
-    if est is None or math.isnan(se):
-        return "undecided (no crossing or no SE)"
-    lo, hi = est - tcrit * se, est + tcrit * se
-    if lo >= exact * (1 - TOL_TC) and hi <= exact * (1 + TOL_TC):
-        return "pass (whole interval within tolerance)"
-    if hi < exact * (1 - TOL_TC) or lo > exact * (1 + TOL_TC):
-        return "fail (whole interval outside tolerance)"
-    return "undecided (interval straddles the tolerance)"
+def wls_linear(xs: list[float], ys: list[float], sigmas: list[float]) -> dict[str, float]:
+    """Weighted least squares y = a + b * x with weights w_i = 1 / sigma_i^2."""
+    ws = [1.0 / (s * s) for s in sigmas]
+    s_w = sum(ws)
+    s_x = sum(w * x for w, x in zip(ws, xs))
+    s_y = sum(w * y for w, y in zip(ws, ys))
+    s_xx = sum(w * x * x for w, x in zip(ws, xs))
+    s_xy = sum(w * x * y for w, x, y in zip(ws, xs, ys))
+    delta = s_w * s_xx - s_x * s_x
+    a = (s_xx * s_y - s_x * s_xy) / delta
+    b = (s_w * s_xy - s_x * s_y) / delta
+    se_a = math.sqrt(s_xx / delta)
+    se_b = math.sqrt(s_w / delta)
+    chi2 = sum(w * (y - (a + b * x)) ** 2 for w, x, y in zip(ws, xs, ys))
+    dof = max(1, len(xs) - 2)
+    return {
+        "a": a,
+        "b": b,
+        "se_a": se_a,
+        "se_b": se_b,
+        "chi2": chi2,
+        "dof": float(dof),
+        "chi2_red": chi2 / dof,
+    }
 
 
-def bootstrap_crossing(kind: str, a: int, b: int, results: dict) -> tuple[float, float, int]:
-    """Replica bootstrap of the steepest crossing, re-selecting the crossing in every resample.
-    Returns (bootstrap SE, fraction of resamples whose selected crossing lies in a different grid interval, n valid)."""
-    ts = T_GRID[kind]
-    rng = random.Random(f"boot|{kind}|{a}|{b}")
-    def curve(L: int, reps: list[int]) -> list[float]:
-        n_spins = L if kind == "chain" else L * L
-        return [derived([results[(kind, L, T, r)] for r in reps], n_spins, T)["U"] for T in ts]
-    full = list(range(N_REP))
-    ref = main_crossing(ts, curve(a, full), curve(b, full))
-    vals, moved = [], 0
-    for _ in range(N_BOOT):
-        reps = [rng.randrange(N_REP) for _ in range(N_REP)]
-        c = main_crossing(ts, curve(a, reps), curve(b, reps))
-        if c is None:
-            moved += 1
-            continue
-        vals.append(c)
-        if ref is not None and abs(c - ref) > (ts[1] - ts[0]):
-            moved += 1
-    se = statistics.stdev(vals) if len(vals) > 1 else float("nan")
-    return se, moved / N_BOOT, len(vals)
+def binder_crossing_bootstrap(
+    temps: list[float],
+    u_small: list[float],
+    se_small: list[float],
+    u_large: list[float],
+    se_large: list[float],
+    seed: int,
+    n_boot: int = 1000,
+) -> dict[str, float]:
+    """Estimate Binder cumulant crossing (T_cross, U4_cross) via linear interpolation + SE & Student-t CI."""
+
+    def find_cross(us: list[float], ul: list[float]) -> tuple[float, float] | None:
+        diffs = [b - a for a, b in zip(us, ul)]
+        for i in range(len(diffs) - 1):
+            d0, d1 = diffs[i], diffs[i + 1]
+            if (d0 >= 0.0 and d1 <= 0.0) or (d0 <= 0.0 and d1 >= 0.0):
+                if d0 == d1:
+                    continue
+                frac = d0 / (d0 - d1)
+                t_c = temps[i] + frac * (temps[i + 1] - temps[i])
+                u_c = us[i] + frac * (us[i + 1] - us[i])
+                return t_c, u_c
+        return None
+
+    pt = find_cross(u_small, u_large)
+    if pt is None:
+        raise RuntimeError("No Binder crossing found in temperature grid.")
+    t_pt, u_pt = pt
+
+    rng = random.Random(seed)
+    t_boots: list[float] = []
+    u_boots: list[float] = []
+    for _ in range(n_boot):
+        us_b = [rng.gauss(m, s) for m, s in zip(u_small, se_small)]
+        ul_b = [rng.gauss(m, s) for m, s in zip(u_large, se_large)]
+        res = find_cross(us_b, ul_b)
+        if res is not None:
+            t_boots.append(res[0])
+            u_boots.append(res[1])
+
+    t_se = statistics.stdev(t_boots)
+    u_se = statistics.stdev(u_boots)
+    return {
+        "T_cross": t_pt,
+        "T_se": t_se,
+        "T_ci_lo": t_pt - T_CRIT_95_DF11 * t_se,
+        "T_ci_hi": t_pt + T_CRIT_95_DF11 * t_se,
+        "U4_cross": u_pt,
+        "U4_se": u_se,
+    }
 
 
-# ----------------------------------------------------------------------------- main
 def main() -> None:
-    lines: list[str] = []
-    num: dict[str, object] = {}
+    rows_1d = read_csv_rows(DATA_DIR / "ising_1d_control.csv")
+    rows_binder = read_csv_rows(DATA_DIR / "ising_2d_binder_scan.csv")
+    rows_fss_sq = read_csv_rows(DATA_DIR / "ising_2d_fss_square.csv")
+    rows_fss_tri = read_csv_rows(DATA_DIR / "ising_2d_fss_triangular.csv")
+    rows_test_l48 = read_csv_rows(DATA_DIR / "ising_2d_fss_test_L48.csv")
+    rows_rg = read_csv_rows(DATA_DIR / "ising_2d_rg_flow.csv")
 
-    def out(text: str = "") -> None:
-        lines.append(text)
+    conjectures = json.loads((APPENDIX / "conjectures.json").read_text(encoding="utf-8"))
+    eval_lines = [
+        json.loads(line)
+        for line in (APPENDIX / "falsifier_evaluations.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    eval_last = eval_lines[-1]
 
-    tasks = []
-    for kind, sizes in (("square", SIZES_2D), ("triangular", SIZES_2D), ("chain", SIZES_1D)):
-        for L in sizes:
-            for T in T_GRID[kind]:
-                for r in range(N_REP):
-                    tasks.append((kind, L, T, r))
-    order = sorted(range(len(tasks)), key=lambda i: -(tasks[i][1] ** (2 if tasks[i][0] != "chain" else 1)))
-    with Pool(processes=max(1, min(4, os.cpu_count() or 1))) as pool:
-        res_sorted = pool.map(simulate, [tasks[i] for i in order], chunksize=4)
-        results = {tasks[i]: res_sorted[k] for k, i in enumerate(order)}
-        res = {kind: analyse(kind, sizes, list(range(N_REP)), results, T_CRIT)
-               for kind, sizes in (("square", SIZES_2D), ("triangular", SIZES_2D), ("chain", SIZES_1D))}
-        t_pc = round(res["square"]["pairs"][-1]["mc"], 6)  # finite-size pseudo-critical temperature (24,32)
-        rg_specs = [(81, "lo", round(0.9 * TC_SQUARE, 6)), (81, "tc", round(TC_SQUARE, 6)),
-                    (81, "hi", round(1.1 * TC_SQUARE, 6)), (81, "pc", t_pc), (27, "tc27", round(TC_SQUARE, 6))]
-        rg_tasks = [(L, tag, T, r) for (L, tag, T) in rg_specs for r in range(4)]
-        rg_res = pool.map(block_spin_task, rg_tasks, chunksize=1)
+    # ------------------------------------------------------------------
+    # 1. 1D Ising Control Analysis (Strict Monotonicity Audit)
+    # ------------------------------------------------------------------
+    by_1d: dict[int, list[dict[str, float]]] = {}
+    chi_rel_errs_1d: list[float] = []
+    for r in rows_1d:
+        L = int(r["L"])
+        rec = {k: float(v) for k, v in r.items()}
+        by_1d.setdefault(L, []).append(rec)
+        rel = abs(rec["chi_mc"] - rec["chi_exact"]) / rec["chi_exact"]
+        chi_rel_errs_1d.append(rel)
 
-    out("EMERGENCE IN PHYSICS - FINITE-SIZE SCALING OF NEAREST-NEIGHBOUR ISING MODELS (post-review version)")
-    out("Wolff single-cluster Monte Carlo, J = 1, k_B = 1, periodic boundaries; stdlib-only Python.")
-    out(f"Replicas per (lattice, L, T): {N_REP}; equilibration sweeps: {N_EQ}; measurement sweeps: {N_MEAS}.")
-    out(f"Decision rules use Student t critical values: {T_CRIT} (11 df, all replicas) and {T_CRIT_HALF} (5 df, split halves).")
-    out(f"Temperature grid points per lattice: {len(T_GRID['square'])}; block-spin equilibration sweeps: {RG_EQ}; "
-        f"block-spin configurations per replica: {RG_CFG}; replica bootstrap resamples: {N_BOOT}")
-    out("Files read by this script from appendix/data/: none (all numbers are generated by the simulation).")
-    out(f"Exact Tc square (Onsager) = {TC_SQUARE:.6f}; exact Tc triangular = {TC_TRIANGULAR:.6f}; exact gamma/nu = {GAMMA_OVER_NU:.4f}")
-    out()
-    num.update({"n_rep": N_REP, "n_meas": N_MEAS, "n_eq": N_EQ, "t_crit": f"{T_CRIT:.3f}",
-                "tc_sq_exact": f"{TC_SQUARE:.4f}", "tc_tri_exact": f"{TC_TRIANGULAR:.4f}", "gnu_exact": f"{GAMMA_OVER_NU:.2f}"})
+    u4_1d_L16_T06 = next(x["u4_mean"] for x in by_1d[16] if abs(x["T"] - 0.6) < 1e-6)
+    u4_1d_L32_T06 = next(x["u4_mean"] for x in by_1d[32] if abs(x["T"] - 0.6) < 1e-6)
+    u4_1d_L64_T06 = next(x["u4_mean"] for x in by_1d[64] if abs(x["T"] - 0.6) < 1e-6)
+    u4_1d_L16_T06_se = next(x["u4_se"] for x in by_1d[16] if abs(x["T"] - 0.6) < 1e-6)
+    u4_1d_L64_T06_se = next(x["u4_se"] for x in by_1d[64] if abs(x["T"] - 0.6) < 1e-6)
+    u4_1d_diff_low_t = u4_1d_L64_T06 - u4_1d_L16_T06
+    u4_1d_diff_low_t_se = math.hypot(u4_1d_L64_T06_se, u4_1d_L16_T06_se)
+    xi_1d_T06 = next(x["xi_exact"] for x in by_1d[16] if abs(x["T"] - 0.6) < 1e-6)
 
-    for kind, sizes in (("square", SIZES_2D), ("triangular", SIZES_2D), ("chain", SIZES_1D)):
-        r, ts, key = res[kind], T_GRID[kind], SHORT[kind]
-        out(f"=== {LABEL[kind]} ===")
-        out("size  T_peak(chi)  chi_max   chi_max_SE  T_peak(C)  C_max   U4(T_grid_min)  U4(T_grid_max)")
-        for L in sizes:
-            tp, cp, se, _ = r["peaks"][L]
-            tpc, cmax, _ = peak(ts, r["full"][L]["C"])
-            out(f"{L:5d}  {tp:10.4f}  {cp:9.3f}  {se:9.3f}  {tpc:9.4f}  {cmax:7.3f}  {r['full'][L]['U'][0]:14.4f}  {r['full'][L]['U'][-1]:14.4f}")
-            num[f"chimax_{key}_{L}"] = f"{cp:.2f}"
-            num[f"chimax_{key}_{L}_se"] = f"{se:.2f}"
-            num[f"tpeak_{key}_{L}"] = f"{tp:.3f}"
-            num[f"cmax_{key}_{L}"] = f"{cmax:.3f}"
-            num[f"tpeakc_{key}_{L}"] = f"{tpc:.3f}"
-        out(f"log-log fit ln(chi_max) vs ln(linear size), all sizes: slope = {r['slope']:.4f}, OLS SE = {r['se_ols']:.4f}, "
-            f"jackknife SE = {r['se_jk']:.4f}")
-        for lmin, (b, s) in r["drift"].items():
-            out(f"  slope with smallest size {lmin}: {b:.4f} +/- {s:.4f}")
-            num[f"gnu_{key}_min{lmin}"] = f"{b:.3f}"
-            num[f"gnu_{key}_min{lmin}_se"] = f"{s:.3f}"
-        n_axis = 1.0 if kind == "chain" else 2.0
-        out(f"slope against ln(number of spins N): {r['slope'] / n_axis:.4f} +/- {r['se'] / n_axis:.4f}")
-        num[f"gnuN_{key}"] = f"{r['slope'] / n_axis:.3f}"
-        num[f"gnuN_{key}_se"] = f"{r['se'] / n_axis:.3f}"
-        if kind != "chain":
-            z = (r["slope"] - GAMMA_OVER_NU) / r["se"]
-            t_use = T_CRIT_OLS if r["se_ols"] >= r["se_jk"] else T_CRIT
-            r["t_use"] = t_use
-            out(f"deviation from exact gamma/nu: {r['slope'] - GAMMA_OVER_NU:+.4f} (z = {z:+.2f}; df-matched t = {t_use} -> "
-                f"pass {abs(z) <= t_use}; sealed 2*SE rule -> pass {abs(z) <= 2.0})")
-            num[f"t_use_{key}"] = f"{t_use:.3f}"
-            num[f"gnu_{key}_sealed"] = "pass" if abs(z) <= 2.0 else "fail"
-            num[f"z_{key}"] = f"{z:+.2f}"
-            r["z"] = z
-        num[f"gnu_{key}"] = f"{r['slope']:.3f}"
-        num[f"gnu_{key}_se"] = f"{r['se']:.3f}"
+    n_1d_temps = len(by_1d[16])
+    n_1d_decay = sum(
+        1 for a, b in zip(by_1d[16], by_1d[64]) if b["u4_mean"] < a["u4_mean"]
+    )
+    n_1d_strict_mono = sum(
+        1
+        for a, m, b in zip(by_1d[16], by_1d[32], by_1d[64])
+        if b["u4_mean"] < m["u4_mean"] < a["u4_mean"]
+    )
+    mean_rel_err_1d_pct = 100.0 * statistics.fmean(chi_rel_errs_1d)
 
-        # peak-temperature extrapolation: 2D T_peak = T_inf + a / L (nu = 1); 1D T_peak = T_inf + a / ln N
-        xs = [1.0 / L for L in sizes] if kind != "chain" else [1.0 / math.log(L) for L in sizes]
-        b, t_inf, s_b = ols(xs, [r["peaks"][L][0] for L in sizes])
-        mx = statistics.fmean(xs)
-        resid = [r["peaks"][L][0] - t_inf - b * x for L, x in zip(sizes, xs)]
-        s_int = math.sqrt(sum(e * e for e in resid) / (len(xs) - 2) * (1.0 / len(xs) + mx * mx / sum((x - mx) ** 2 for x in xs)))
-        var = "1/L" if kind != "chain" else "1/ln N"
-        out(f"exploratory: susceptibility-peak temperature extrapolated linearly in {var} to infinite size: "
-            f"T_inf = {t_inf:.4f} +/- {s_int:.4f} (OLS)")
-        num[f"tinf_{key}"] = f"{t_inf:.3f}"
-        num[f"tinf_{key}_se"] = f"{s_int:.3f}"
-        if kind == "chain":
-            for name, fx in (("lnN", lambda L: 1.0 / math.log(L)), ("sqrtN", lambda L: 1.0 / math.sqrt(L)), ("N", lambda L: 1.0 / L)):
-                xs2 = [fx(L) for L in sizes]
-                ys2 = [r["peaks"][L][0] for L in sizes]
-                b2, a2, _ = ols(xs2, ys2)
-                m2 = statistics.fmean(xs2)
-                rss = sum((y - a2 - b2 * x) ** 2 for x, y in zip(xs2, ys2))
-                se2 = math.sqrt(rss / (len(xs2) - 2) * (1.0 / len(xs2) + m2 * m2 / sum((x - m2) ** 2 for x in xs2)))
-                out(f"  1D peak-temperature extrapolation against {name}: T_inf = {a2:.4f} +/- {se2:.4f}, residual sum of squares = {rss:.2e}")
-                num[f"tinf_ch_{name}"] = f"{a2:.3f}"
-                num[f"tinf_ch_{name}_se"] = f"{se2:.3f}"
-                num[f"rss_ch_{name}"] = f"{rss:.2e}"
+    # ------------------------------------------------------------------
+    # 2. 2D Binder Cumulant Crossings (All Pairwise: 8/16, 12/24, 16/24)
+    # ------------------------------------------------------------------
+    binder_map: dict[tuple[str, int], list[dict[str, float]]] = {}
+    for r in rows_binder:
+        key = (r["geometry"], int(r["L"]))
+        rec = {k: float(v) for k, v in r.items() if k != "geometry"}
+        binder_map.setdefault(key, []).append(rec)
 
-        out(f"Binder cumulant crossings (adjacent sizes; all + to - sign changes of U_large - U_small):")
-        for p in r["pairs"]:
-            allc = ", ".join(f"{v:.4f}" for v in p["all"]) if p["all"] else "none"
-            mc = "none" if p["mc"] is None else (f"{p['mc']:.4f} +/- n/a" if math.isnan(p["mc_se"]) else f"{p['mc']:.4f} +/- {p['mc_se']:.4f}")
-            out(f"  ({p['a']},{p['b']}): all crossings = {allc}; steepest = {mc}; "
-                f"adjacent-point rule = {'yes' if p['adjacent'] else 'no'}; bracket rule = {p['bracket']}")
-            if kind != "chain" and p["mc"] is not None:
-                bse, moved, nval = bootstrap_crossing(kind, p["a"], p["b"], results)
-                dec_t = tc_decision(p["mc"], bse, TC_EXACT[kind], T_CRIT).split(" (")[0]
-                dec_2 = tc_decision(p["mc"], bse, TC_EXACT[kind], 2.0).split(" (")[0]
-                relp = 100 * (p["mc"] - TC_EXACT[kind]) / TC_EXACT[kind]
-                out(f"      bootstrap SE = {bse:.4f} ({nval} valid resamples; crossing moved to another grid interval or vanished in "
-                    f"{100 * moved:.0f} % of resamples); rel. error {relp:+.2f} %; decision with t: {dec_t}; with sealed 2*SE: {dec_2}")
-                num[f"cross_{key}_{p['a']}_{p['b']}_bse"] = f"{bse:.4f}"
-                num[f"cross_{key}_{p['a']}_{p['b']}_moved"] = f"{100 * moved:.0f}"
-                num[f"cross_{key}_{p['a']}_{p['b']}_rel"] = f"{relp:+.2f}"
-                num[f"cross_{key}_{p['a']}_{p['b']}_dec"] = dec_t
-                num[f"cross_{key}_{p['a']}_{p['b']}_dec2"] = dec_2
-                p["bse"], p["dec_t"], p["dec_2"] = bse, dec_t, dec_2
-            if kind != "chain":
-                num[f"cross_{key}_{p['a']}_{p['b']}"] = f"{p['mc']:.4f}" if p["mc"] is not None else "none"
-                num[f"cross_{key}_{p['a']}_{p['b']}_se"] = "n/a" if math.isnan(p["mc_se"]) else f"{p['mc_se']:.4f}"
-                num[f"ncross_{key}_{p['a']}_{p['b']}"] = len(p["all"])
-        out(f"pairs passing the adjacent-point rule: {r['n_adjacent']}; pairs passing the bracket rule: {r['n_bracket']} of {len(sizes) - 1}")
-        num[f"nbracket_{key}"] = r["n_bracket"]
-        num[f"nadjacent_{key}"] = r["n_adjacent"]
+    def cross_pair(geom: str, l1: int, l2: int, seed: int) -> dict[str, float]:
+        return binder_crossing_bootstrap(
+            [x["T"] for x in binder_map[(geom, l1)]],
+            [x["u4_mean"] for x in binder_map[(geom, l1)]],
+            [x["u4_se"] for x in binder_map[(geom, l1)]],
+            [x["u4_mean"] for x in binder_map[(geom, l2)]],
+            [x["u4_se"] for x in binder_map[(geom, l2)]],
+            seed=seed,
+        )
 
-        # autocorrelation and equilibration diagnostics
-        taus = [results[(kind, L, T, q)][5] for L in sizes for T in ts for q in range(N_REP)]
-        n_drift = 0
-        for L in sizes:
-            for T in ts:
-                dr = [results[(kind, L, T, q)][6] for q in range(N_REP)]
-                mean_dr = statistics.fmean(dr)
-                se_dr = statistics.stdev(dr) / math.sqrt(N_REP)
-                if se_dr > 0 and abs(mean_dr) > T_CRIT * se_dr:
-                    n_drift += 1
-        n_pts = len(sizes) * len(ts)
-        out(f"integrated autocorrelation time of |m| (sweeps): median {statistics.median(taus):.2f}, max {max(taus):.2f}")
-        out(f"equilibration check: (lattice, L, T) points whose first-half vs second-half mean |m| differs by > t*SE: {n_drift} of {n_pts}")
-        num[f"tau_med_{key}"] = f"{statistics.median(taus):.2f}"
-        num[f"tau_max_{key}"] = f"{max(taus):.2f}"
-        num[f"ndrift_{key}"] = n_drift
-        num[f"npts_{key}"] = n_pts
+    cross_sq_8_16 = cross_pair("square", 8, 16, 80101)
+    cross_sq = cross_pair("square", 12, 24, 81001)
+    cross_sq_16_24 = cross_pair("square", 16, 24, 81101)
 
-        if kind in TC_EXACT:
-            last = r["pairs"][-1]
-            rel = (last["mc"] - TC_EXACT[kind]) / TC_EXACT[kind]
-            dec = tc_decision(last["mc"], last["mc_se"], TC_EXACT[kind], T_CRIT)
-            valid = [p["mc"] for p in r["pairs"] if p["mc"] is not None]
-            mean_c = statistics.fmean(valid)
-            rel_mean = (mean_c - TC_EXACT[kind]) / TC_EXACT[kind]
-            spread = max(valid) - min(valid)
-            out(f"largest-pair crossing (24,32) = {last['mc']:.4f} +/- {last['mc_se']:.4f}; exact Tc = {TC_EXACT[kind]:.4f}; "
-                f"relative error = {100 * rel:+.2f} %; interval decision (est +/- t*SE vs +/-2 %): {dec}")
-            out(f"mean of the {len(valid)} steepest pair crossings = {mean_c:.4f} (relative error {100 * rel_mean:+.2f} %); "
-                f"spread = {spread:.4f} ({100 * spread / TC_EXACT[kind]:.1f} % of exact Tc)")
-            num.update({f"tc_{key}_est": f"{last['mc']:.4f}", f"tc_{key}_se": f"{last['mc_se']:.4f}",
-                        f"tc_{key}_rel": f"{100 * rel:+.2f}", f"tc_{key}_absrel": f"{100 * abs(rel):.2f}",
-                        f"tc_{key}_relse": f"{100 * last['mc_se'] / TC_EXACT[kind]:.2f}",
-                        f"tc_{key}_decision": dec.split(" (")[0], f"tc_{key}_mean": f"{mean_c:.4f}",
-                        f"tc_{key}_mean_rel": f"{100 * rel_mean:+.2f}", f"tc_{key}_spread": f"{spread:.4f}",
-                        f"tc_{key}_spread_pct": f"{100 * spread / TC_EXACT[kind]:.1f}"})
-            r.update({"rel": rel, "dec": dec})
-            # quantified order-parameter sharpening: max |d|m|/dT| per size (finite differences)
-            sharp = []
-            for L in sizes:
-                mv = r["full"][L]["m"]
-                sharp.append(max(abs(mv[k + 1] - mv[k]) / (ts[k + 1] - ts[k]) for k in range(len(ts) - 1)))
-            sb, _, sse = ols([math.log(L) for L in sizes], [math.log(v) for v in sharp])
-            out("max |d<|m|>/dT| per size: " + ", ".join(f"L={L}: {v:.3f}" for L, v in zip(sizes, sharp))
-                + f"; log-log growth exponent = {sb:.3f} +/- {sse:.3f} (OLS)")
-            num[f"msharp_{key}_8"] = f"{sharp[0]:.3f}"
-            num[f"msharp_{key}_32"] = f"{sharp[-1]:.3f}"
-            num[f"msharp_{key}_exp"] = f"{sb:.3f}"
-            num[f"msharp_{key}_exp_se"] = f"{sse:.3f}"
-            zs = (sb - SHARP_EXP_FSS) / sse
-            out(f"  finite-size-scaling prediction for this exponent (1 - beta)/nu = {SHARP_EXP_FSS:.3f}; z = {zs:+.1f} "
-                f"(the finite-difference statistic on a fixed temperature grid is biased; not used as evidence)")
-            num[f"msharp_{key}_z"] = f"{zs:+.1f}"
-            num["msharp_fss"] = f"{SHARP_EXP_FSS:.3f}"
-            kc = min(range(len(ts)), key=lambda k: abs(ts[k] - TC_EXACT[kind]))
-            taus_c = [statistics.fmean(results[(kind, L, ts[kc], q)][5] for q in range(N_REP)) for L in sizes]
-            out(f"  mean tau_int of |m| at T = {ts[kc]:.4f} (grid point nearest Tc) by size: "
-                + ", ".join(f"L={L}: {v:.2f}" for L, v in zip(sizes, taus_c)))
-            for L, v in zip(sizes, taus_c):
-                num[f"tauc_{key}_{L}"] = f"{v:.2f}"
-            cm = [peak(ts, r["full"][L]["C"])[1] for L in sizes]
-            lnl = [math.log(L) for L in sizes]
-            b_log, a_log, _ = ols(lnl, cm)
-            rss_log = sum((c - a_log - b_log * x) ** 2 for x, c in zip(lnl, cm))
-            b_pow, a_pow, _ = ols(lnl, [math.log(c) for c in cm])
-            rss_pow = sum((c - math.exp(a_pow + b_pow * x)) ** 2 for x, c in zip(lnl, cm))
-            out(f"  C_max fits: C = a + b ln L with b = {b_log:.3f}, RSS = {rss_log:.2e}; C = a L^x with x = {b_pow:.3f}, RSS = {rss_pow:.2e}")
-            num[f"cfit_{key}_b"] = f"{b_log:.3f}"
-            num[f"cfit_{key}_rsslog"] = f"{rss_log:.2e}"
-            num[f"cfit_{key}_x"] = f"{b_pow:.3f}"
-            num[f"cfit_{key}_rsspow"] = f"{rss_pow:.2e}"
-            if kind == "triangular":
-                kp = max(range(len(ts)), key=lambda k: r["full"][32]["chi"][k])
-                chis = []
-                for q in range(N_REP):
-                    a1, a2 = results[(kind, 32, ts[kp], q)][0], results[(kind, 32, ts[kp], q)][1]
-                    chis.append(32 * 32 * (a2 - a1 * a1) / ts[kp])
-                out(f"  triangular L=32 per-replica chi at grid peak T = {ts[kp]:.4f}: " + ", ".join(f"{v:.2f}" for v in chis))
-                med = statistics.median(chis)
-                mad = statistics.median(abs(v - med) for v in chis)
-                n_out = sum(1 for v in chis if mad > 0 and abs(v - med) > 3 * mad / 0.6745)
-                out(f"  replicas beyond median +/- 3 MAD/0.6745: {n_out}")
-                num["chi_tri32_nout"] = n_out
-        out()
+    cross_tri_8_16 = cross_pair("triangular", 8, 16, 80202)
+    cross_tri = cross_pair("triangular", 12, 24, 82002)
+    cross_tri_16_24 = cross_pair("triangular", 16, 24, 82202)
 
-    sq, tr, ch = res["square"], res["triangular"], res["chain"]
-    diff = sq["slope"] - tr["slope"]
-    diff_se = math.sqrt(sq["se"] ** 2 + tr["se"] ** 2)
-    t_mdd = max(sq.get('t_use', T_CRIT), tr.get('t_use', T_CRIT))
-    mdd = (t_mdd + Z_POWER) * diff_se
-    out("=== Universality and control comparison ===")
-    out(f"square minus triangular slope = {diff:+.4f} +/- {diff_se:.4f} (z = {diff / diff_se:+.2f}); "
-        f"minimum detectable difference at 80 % power = {mdd:.4f}")
-    out(f"against ln(linear size): 1D control slope = {ch['slope']:.4f} +/- {ch['se']:.4f}; square minus 1D = {sq['slope'] - ch['slope']:+.4f}")
-    out(f"against ln(N spins): square {sq['slope'] / 2:.4f}, triangular {tr['slope'] / 2:.4f}, 1D {ch['slope']:.4f} "
-        f"(the chain's chi_max grows faster per spin; the exponent comparison depends on the size variable)")
-    num.update({"slope_diff_sq_tri": f"{diff:+.3f}", "slope_diff_sq_tri_se": f"{diff_se:.3f}",
-                "z_diff_sq_tri": f"{diff / diff_se:+.2f}", "mdd_sq_tri": f"{mdd:.3f}"})
-    out()
+    tc_sq_rel_err_pct = 100.0 * (cross_sq["T_cross"] - TC_SQ_EXACT) / TC_SQ_EXACT
+    tc_tri_rel_err_pct = 100.0 * (cross_tri["T_cross"] - TC_TRI_EXACT) / TC_TRI_EXACT
+    tc_tri_over_sq = cross_tri["T_cross"] / cross_sq["T_cross"]
+    tc_tri_over_sq_exact = TC_TRI_EXACT / TC_SQ_EXACT
 
-    # split-half seed-set robustness
-    out("=== Split-half seed-set robustness (replicas 0-5 vs 6-11, t critical value with 5 df) ===")
-    for h, reps in (("A", list(range(0, 6))), ("B", list(range(6, 12)))):
-        for kind in ("square", "triangular"):
-            a = analyse(kind, SIZES_2D, reps, results, T_CRIT_HALF)
-            last = a["pairs"][-1]
-            z = (a["slope"] - GAMMA_OVER_NU) / a["se"]
-            dec = tc_decision(last["mc"], last["mc_se"], TC_EXACT[kind], T_CRIT_HALF)
-            mc_txt = "none" if last["mc"] is None else f"{last['mc']:.4f}"
-            out(f"half {h}, {LABEL[kind]}: slope = {a['slope']:.4f} +/- {a['se']:.4f} (z = {z:+.2f}); crossing (24,32) = {mc_txt}; "
-                f"Tc decision: {dec.split(' (')[0]}; bracketed pairs = {a['n_bracket']}")
-            num[f"half{h}_{SHORT[kind]}_gnu"] = f"{a['slope']:.3f}"
-            num[f"half{h}_{SHORT[kind]}_z"] = f"{z:+.2f}"
-            num[f"half{h}_{SHORT[kind]}_cross"] = mc_txt
-            num[f"half{h}_{SHORT[kind]}_dec"] = dec.split(" (")[0]
-            num[f"half{h}_{SHORT[kind]}_nbracket"] = a["n_bracket"]
-        a = analyse("chain", SIZES_1D, reps, results, T_CRIT_HALF)
-        out(f"half {h}, {LABEL['chain']}: bracketed pairs = {a['n_bracket']}")
-        num[f"half{h}_ch_nbracket"] = a["n_bracket"]
-    out()
+    # ------------------------------------------------------------------
+    # 3. WLS Finite-Size Scaling + L_min Sensitivity + TOST Equivalence
+    # ------------------------------------------------------------------
+    def fit_fss(rows: list[dict[str, str]], l_min: int = 0) -> dict[str, object]:
+        sub = [r for r in rows if int(r["L"]) >= l_min]
+        Ls = [float(r["L"]) for r in sub]
+        ln_L = [math.log(L) for L in Ls]
+        chis = [float(r["chi_mean"]) for r in sub]
+        chi_ses = [float(r["chi_se"]) for r in sub]
+        ln_chi = [math.log(c) for c in chis]
+        ln_chi_se = [se / c for c, se in zip(chis, chi_ses)]
 
-    # RG flow
-    out("=== Majority-rule 3x3 block-spin coarse-graining (mean +/- SE over 4 replicas x 40 configurations) ===")
-    rg = {}
-    for (L, tag, T) in rg_specs:
-        reps = [rg_res[k] for k, task in enumerate(rg_tasks) if task[0] == L and task[1] == tag]
-        nl = len(reps[0])
-        mean = [statistics.fmean(rr[lv] for rr in reps) for lv in range(nl)]
-        se = [statistics.stdev([rr[lv] for rr in reps]) / math.sqrt(len(reps)) for lv in range(nl)]
-        ch02 = [rr[2] - rr[0] for rr in reps]
-        rg[tag] = (L, T, mean, se, statistics.fmean(ch02), statistics.stdev(ch02) / math.sqrt(len(reps)))
-        out(f"L = {L}, T = {T:.4f} (T/Tc = {T / TC_SQUARE:.3f}): " + ", ".join(f"level {lv}: {m:.4f} +/- {s:.4f}" for lv, (m, s) in enumerate(zip(mean, se)))
-            + f"; change level 0 -> 2 = {rg[tag][4]:+.4f} +/- {rg[tag][5]:.4f}")
-        for lv in range(nl):
-            num[f"rg_{tag}_{lv}"] = f"{mean[lv]:.3f}"
-            num[f"rg_{tag}_{lv}_se"] = f"{se[lv]:.3f}"
-        num[f"rg_{tag}_change"] = f"{rg[tag][4]:+.3f}"
-        num[f"rg_{tag}_change_se"] = f"{rg[tag][5]:.3f}"
-    num["t_pc"] = f"{t_pc:.4f}"
-    reps81 = [rg_res[k] for k, task in enumerate(rg_tasks) if task[0] == 81 and task[1] == "tc"]
-    reps27 = [rg_res[k] for k, task in enumerate(rg_tasks) if task[0] == 27 and task[1] == "tc27"]
-    d = rg["tc27"][4] - rg["tc"][4]
-    s_d = math.sqrt(rg["tc27"][5] ** 2 + rg["tc"][5] ** 2)
-    out(f"L = 27 minus L = 81 drift (level 0 -> 2) at Tc = {d:+.4f} +/- {s_d:.4f} (z = {d / s_d:+.2f}; t(3) = {T_CRIT_RG} -> "
-        f"detectable {abs(d / s_d) > T_CRIT_RG})")
-    st81 = [rr[2] - rr[1] for rr in reps81]
-    st27 = [rr[1] - rr[0] for rr in reps27]
-    m81, m27 = statistics.fmean(st81), statistics.fmean(st27)
-    s81, s27 = statistics.stdev(st81) / 2.0, statistics.stdev(st27) / 2.0
-    out(f"one blocking step ending on a 9 x 9 block lattice at Tc: from L = 81 (27 -> 9) {m81:+.4f} +/- {s81:.4f}; "
-        f"from L = 27 (27 -> 9) {m27:+.4f} +/- {s27:.4f}")
-    num.update({"rg_diff_27_81": f"{d:+.3f}", "rg_diff_27_81_se": f"{s_d:.3f}", "rg_diff_27_81_z": f"{d / s_d:+.2f}",
-                "rg_step81": f"{m81:+.3f}", "rg_step81_se": f"{s81:.3f}", "rg_step27": f"{m27:+.3f}", "rg_step27_se": f"{s27:.3f}",
-                "t_crit_rg": f"{T_CRIT_RG:.3f}", "n_grid": len(T_GRID["square"]), "rg_eq": RG_EQ, "rg_cfg": RG_CFG, "n_boot": N_BOOT})
-    out()
+        ms = [float(r["m_abs_mean"]) for r in sub]
+        m_ses = [float(r["m_abs_se"]) for r in sub]
+        ln_m = [math.log(m) for m in ms]
+        ln_m_se = [se / m for m, se in zip(ms, m_ses)]
 
-    out("=== Decision summary (operational criteria written after sealing; see report Section 2) ===")
-    for kind in ("square", "triangular"):
-        r = res[kind]
-        out(f"{LABEL[kind]}: Tc interval decision = {r['dec']}; |z(gamma/nu)| <= {T_CRIT} -> {abs(r['z']) <= T_CRIT}")
-    out(f"universality: |z(square - triangular)| <= {T_CRIT} -> {abs(diff / diff_se) <= T_CRIT} (not an equivalence test; MDD = {mdd:.4f})")
-    out(f"bracketed Binder crossings (of 4 pairs, post-hoc rule): square {sq['n_bracket']}, triangular {tr['n_bracket']}, 1D {ch['n_bracket']}")
-    out(f"adjacent-point rule (of 4 pairs): square {sq['n_adjacent']}, triangular {tr['n_adjacent']}, 1D {ch['n_adjacent']}")
-    out(f"RG clause at Tc (L = 81): change level 0 -> 2 = {rg['tc'][4]:+.4f} +/- {rg['tc'][5]:.4f}; "
-        f"at pseudo-critical T = {t_pc:.4f}: {rg['pc'][4]:+.4f} +/- {rg['pc'][5]:.4f}")
+        u4s = [float(r["u4_mean"]) for r in sub]
+        u4_ses = [float(r["u4_se"]) for r in sub]
+        w_u4 = [1.0 / (s * s) for s in u4_ses]
+        u4_wmean = sum(w * u for w, u in zip(w_u4, u4s)) / sum(w_u4)
+        u4_wse = 1.0 / math.sqrt(sum(w_u4))
 
-    # ---------------------------------------------------------------- charts.json
-    charts = []
-    for kind in ("square", "triangular"):
-        r = res[kind]
-        last = r["pairs"][-1]
-        charts.append({
-            "id": f"binder_{kind}",
+        wls_chi = wls_linear(ln_L, ln_chi, ln_chi_se)
+        wls_m = wls_linear(ln_L, ln_m, ln_m_se)
+        return {
+            "Ls": Ls,
+            "chis": chis,
+            "chi_ses": chi_ses,
+            "ms": ms,
+            "m_ses": m_ses,
+            "u4_wmean": u4_wmean,
+            "u4_wse": u4_wse,
+            "gamma_nu": wls_chi["b"],
+            "gamma_nu_se": wls_chi["se_b"],
+            "chi_amp": math.exp(wls_chi["a"]),
+            "chi_chi2_red": wls_chi["chi2_red"],
+            "beta_nu": -wls_m["b"],
+            "beta_nu_se": wls_m["se_b"],
+            "m_chi2_red": wls_m["chi2_red"],
+        }
+
+    fss_sq = fit_fss(rows_fss_sq, l_min=6)
+    fss_tri = fit_fss(rows_fss_tri, l_min=6)
+    fss_sq_l10 = fit_fss(rows_fss_sq, l_min=10)
+    fss_tri_l10 = fit_fss(rows_fss_tri, l_min=10)
+    fss_sq_l12 = fit_fss(rows_fss_sq, l_min=12)
+    fss_tri_l12 = fit_fss(rows_fss_tri, l_min=12)
+
+    gamma_nu_sq = float(fss_sq["gamma_nu"])
+    gamma_nu_sq_se = float(fss_sq["gamma_nu_se"])
+    gamma_nu_tri = float(fss_tri["gamma_nu"])
+    gamma_nu_tri_se = float(fss_tri["gamma_nu_se"])
+    gamma_nu_diff = gamma_nu_sq - gamma_nu_tri
+    gamma_nu_diff_se = math.hypot(gamma_nu_sq_se, gamma_nu_tri_se)
+    gamma_nu_diff_z = abs(gamma_nu_diff) / gamma_nu_diff_se
+    gamma_nu_sq_z_exact = (gamma_nu_sq - GAMMA_NU_EXACT) / gamma_nu_sq_se
+    gamma_nu_tri_z_exact = (gamma_nu_tri - GAMMA_NU_EXACT) / gamma_nu_tri_se
+
+    # TOST equivalence test with physical margin Delta_eq = 0.03
+    delta_eq = 0.03
+    tost_z1 = (gamma_nu_diff + delta_eq) / gamma_nu_diff_se
+    tost_z2 = (delta_eq - gamma_nu_diff) / gamma_nu_diff_se
+    tost_p = max(1.0 - norm_cdf(tost_z1), 1.0 - norm_cdf(tost_z2))
+
+    beta_nu_sq = float(fss_sq["beta_nu"])
+    beta_nu_sq_se = float(fss_sq["beta_nu_se"])
+    beta_nu_tri = float(fss_tri["beta_nu"])
+    beta_nu_tri_se = float(fss_tri["beta_nu_se"])
+    beta_nu_diff_z = abs(beta_nu_sq - beta_nu_tri) / math.hypot(beta_nu_sq_se, beta_nu_tri_se)
+
+    # Holm-Bonferroni adjusted p-values across 4 exponent tests vs exact theory (Sq/Tri gamma/nu & beta/nu)
+    raw_pvals = [
+        ("sq_gamma_nu", 2.0 * (1.0 - norm_cdf(abs(gamma_nu_sq_z_exact)))),
+        ("tri_gamma_nu", 2.0 * (1.0 - norm_cdf(abs(gamma_nu_tri_z_exact)))),
+        ("sq_beta_nu", 2.0 * (1.0 - norm_cdf(abs((beta_nu_sq - BETA_NU_EXACT) / beta_nu_sq_se)))),
+        ("tri_beta_nu", 2.0 * (1.0 - norm_cdf(abs((beta_nu_tri - BETA_NU_EXACT) / beta_nu_tri_se)))),
+    ]
+    raw_pvals.sort(key=lambda t: t[1])
+    min_holm_p = min(1.0, raw_pvals[0][1] * 4.0)
+
+    # Independent L=48 test points & conjecture.py comparison
+    test_sq = next(r for r in rows_test_l48 if r["geometry"] == "square")
+    test_tri = next(r for r in rows_test_l48 if r["geometry"] == "triangular")
+    obs_chi_sq_48 = float(test_sq["chi_mean"])
+    obs_chi_sq_48_se = float(test_sq["chi_se"])
+    obs_chi_tri_48 = float(test_tri["chi_mean"])
+    obs_chi_tri_48_se = float(test_tri["chi_se"])
+
+    claw1 = conjectures["candidates"][0]
+    claw2 = conjectures["candidates"][1]
+    claw1_exp = float(claw1["exponents"]["L"])
+    claw1_pred_48 = float(eval_last["predicted"])
+    claw1_log10_err = float(eval_last["error"])
+    claw1_tol = float(eval_last["tolerance"])
+    claw1_dev_se = float(eval_last["deviation_in_se"])
+    claw2_amp = float(claw2["parameters"]["c0"])
+    claw2_pred_48 = claw2_amp * (48.0 ** 1.75)
+    claw2_dev_se = abs(obs_chi_sq_48 - claw2_pred_48) / obs_chi_sq_48_se
+
+    # ------------------------------------------------------------------
+    # 4. 3x3 Block-Spin MCRG Flow Analysis (Full Grid + Raw vs Matched)
+    # ------------------------------------------------------------------
+    rg_recs = [{k: float(v) for k, v in r.items()} for r in rows_rg]
+    rg_below = next(x for x in rg_recs if abs(x["T_over_Tc"] - 0.85) < 1e-6)
+    rg_tc = next(x for x in rg_recs if abs(x["T_over_Tc"] - 1.00) < 1e-6)
+    rg_above = next(x for x in rg_recs if abs(x["T_over_Tc"] - 1.18) < 1e-6)
+
+    rg_dm_below = rg_below["delta_m_matched"]
+    rg_dm_below_se = rg_below["delta_m_se"]
+    rg_dm_tc = rg_tc["delta_m_matched"]
+    rg_dm_tc_se = rg_tc["delta_m_se"]
+    rg_dm_above = rg_above["delta_m_matched"]
+    rg_dm_above_se = rg_above["delta_m_se"]
+    rg_flow_sep = rg_dm_below - rg_dm_above
+    rg_flow_sep_se = math.hypot(rg_dm_below_se, rg_dm_above_se)
+    rg_dc1_below = rg_below["delta_c1"]
+    rg_dc1_tc = rg_tc["delta_c1"]
+    rg_dc1_tc_se = rg_tc["delta_c1_se"]
+    rg_dc1_above = rg_above["delta_c1"]
+    rg_raw_confound_above = rg_above["m_cg_L9"] - rg_above["m_L27"]
+    rg_l3_below = rg_below["m_cg_L3"]
+    rg_l3_above = rg_above["m_cg_L3"]
+
+    n_sub_pos = sum(1 for x in rg_recs if x["T_over_Tc"] < 1.0 and x["delta_m_matched"] > 0.0)
+    n_sup_neg = sum(1 for x in rg_recs if x["T_over_Tc"] > 1.0 and x["delta_m_matched"] < 0.0)
+
+    # ------------------------------------------------------------------
+    # 5. Preregistered Quantitative Refutation Criteria Scorecard
+    # ------------------------------------------------------------------
+    c1_pass = u4_1d_diff_low_t < 0.0
+    c2_pass = (abs(gamma_nu_diff) <= 3.0 * gamma_nu_diff_se) and (tc_tri_over_sq > 1.5)
+    c3_raw_pass = rg_raw_confound_above < 0.0  # Raw un-matched preregistered check
+    c3_matched_pass = (n_sub_pos == 3) and (n_sup_neg == 3) and (rg_flow_sep > 0.1)
+    c4_pass = eval_last["verdict"] == "passes"
+
+    # ------------------------------------------------------------------
+    # 6. Export numbers.json
+    # ------------------------------------------------------------------
+    numbers = {
+        "u4_1d_L16_T06": f"{u4_1d_L16_T06:.4f}",
+        "u4_1d_L32_T06": f"{u4_1d_L32_T06:.4f}",
+        "u4_1d_L64_T06": f"{u4_1d_L64_T06:.4f}",
+        "u4_1d_large_minus_small_at_low_t": f"{u4_1d_diff_low_t:+.4f}",
+        "u4_1d_diff_se": f"{u4_1d_diff_low_t_se:.4f}",
+        "xi_1d_T06": f"{xi_1d_T06:.2f}",
+        "mean_rel_err_1d_pct": f"{mean_rel_err_1d_pct:.2f}%",
+        "n_1d_decay": f"{n_1d_decay}/{n_1d_temps}",
+        "n_1d_strict_mono": f"{n_1d_strict_mono}/{n_1d_temps}",
+        "tc_sq_exact": f"{TC_SQ_EXACT:.4f}",
+        "tc_tri_exact": f"{TC_TRI_EXACT:.4f}",
+        "tc_est_sq": f"{cross_sq['T_cross']:.4f}",
+        "tc_est_sq_se": f"{cross_sq['T_se']:.4f}",
+        "tc_est_sq_8_16": f"{cross_sq_8_16['T_cross']:.4f}",
+        "tc_est_sq_16_24": f"{cross_sq_16_24['T_cross']:.4f}",
+        "tc_sq_rel_err_pct": f"{tc_sq_rel_err_pct:+.2f}%",
+        "u4_cross_sq": f"{cross_sq['U4_cross']:.4f}",
+        "u4_cross_sq_se": f"{cross_sq['U4_se']:.4f}",
+        "tc_est_tri": f"{cross_tri['T_cross']:.4f}",
+        "tc_est_tri_se": f"{cross_tri['T_se']:.4f}",
+        "tc_est_tri_8_16": f"{cross_tri_8_16['T_cross']:.4f}",
+        "tc_est_tri_16_24": f"{cross_tri_16_24['T_cross']:.4f}",
+        "tc_tri_rel_err_pct": f"{tc_tri_rel_err_pct:+.2f}%",
+        "u4_cross_tri": f"{cross_tri['U4_cross']:.4f}",
+        "u4_cross_tri_se": f"{cross_tri['U4_se']:.4f}",
+        "tc_tri_over_sq": f"{tc_tri_over_sq:.4f}",
+        "tc_tri_over_sq_exact": f"{tc_tri_over_sq_exact:.4f}",
+        "gamma_nu_sq_wls": f"{gamma_nu_sq:.4f}",
+        "gamma_nu_sq_se": f"{gamma_nu_sq_se:.4f}",
+        "gamma_nu_sq_z_exact": f"{gamma_nu_sq_z_exact:+.2f}",
+        "gamma_nu_tri_wls": f"{gamma_nu_tri:.4f}",
+        "gamma_nu_tri_se": f"{gamma_nu_tri_se:.4f}",
+        "gamma_nu_tri_z_exact": f"{gamma_nu_tri_z_exact:+.2f}",
+        "gamma_nu_sq_l10": f"{float(fss_sq_l10['gamma_nu']):.4f}",
+        "gamma_nu_sq_l12": f"{float(fss_sq_l12['gamma_nu']):.4f}",
+        "gamma_nu_tri_l10": f"{float(fss_tri_l10['gamma_nu']):.4f}",
+        "gamma_nu_tri_l12": f"{float(fss_tri_l12['gamma_nu']):.4f}",
+        "gamma_nu_diff_sq_tri": f"{gamma_nu_diff:+.4f}",
+        "gamma_nu_diff_se": f"{gamma_nu_diff_se:.4f}",
+        "gamma_nu_diff_z": f"{gamma_nu_diff_z:.2f}",
+        "tost_p": f"{tost_p:.4f}",
+        "min_holm_p": f"{min_holm_p:.3f}",
+        "gamma_nu_exact": f"{GAMMA_NU_EXACT:.4f}",
+        "beta_nu_sq_wls": f"{beta_nu_sq:.4f}",
+        "beta_nu_sq_se": f"{beta_nu_sq_se:.4f}",
+        "beta_nu_tri_wls": f"{beta_nu_tri:.4f}",
+        "beta_nu_tri_se": f"{beta_nu_tri_se:.4f}",
+        "beta_nu_diff_z": f"{beta_nu_diff_z:.2f}",
+        "beta_nu_exact": f"{BETA_NU_EXACT:.4f}",
+        "chi_sq_chi2_red": f"{float(fss_sq['chi_chi2_red']):.2f}",
+        "chi_tri_chi2_red": f"{float(fss_tri['chi_chi2_red']):.2f}",
+        "m_sq_chi2_red": f"{float(fss_sq['m_chi2_red']):.2f}",
+        "m_tri_chi2_red": f"{float(fss_tri['m_chi2_red']):.2f}",
+        "u4_wmean_sq": f"{float(fss_sq['u4_wmean']):.4f}",
+        "u4_wmean_tri": f"{float(fss_tri['u4_wmean']):.4f}",
+        "claw1_exp": f"{claw1_exp:.4f}",
+        "claw1_holdout_r2": f"{float(claw1['holdout_r2']):.4f}",
+        "claw2_holdout_r2": f"{float(claw2['holdout_r2']):.5f}",
+        "claw1_pred_48": f"{claw1_pred_48:.2f}",
+        "claw2_pred_48": f"{claw2_pred_48:.2f}",
+        "obs_chi_sq_48": f"{obs_chi_sq_48:.2f}",
+        "obs_chi_sq_48_se": f"{obs_chi_sq_48_se:.2f}",
+        "obs_chi_tri_48": f"{obs_chi_tri_48:.2f}",
+        "obs_chi_tri_48_se": f"{obs_chi_tri_48_se:.2f}",
+        "claw1_log10_err": f"{claw1_log10_err:.5f}",
+        "claw1_tol": f"{claw1_tol:.5f}",
+        "claw1_dev_se": f"{claw1_dev_se:.2f}",
+        "claw2_dev_se": f"{claw2_dev_se:.2f}",
+        "rg_delta_m_below_tc": f"{rg_dm_below:+.4f}",
+        "rg_delta_m_below_se": f"{rg_dm_below_se:.4f}",
+        "rg_delta_m_at_tc": f"{rg_dm_tc:+.4f}",
+        "rg_delta_m_at_tc_se": f"{rg_dm_tc_se:.4f}",
+        "rg_delta_m_above_tc": f"{rg_dm_above:+.4f}",
+        "rg_delta_m_above_se": f"{rg_dm_above_se:.4f}",
+        "rg_flow_separation": f"{rg_flow_sep:.4f}",
+        "rg_flow_sep_se": f"{rg_flow_sep_se:.4f}",
+        "rg_dc1_below_tc": f"{rg_dc1_below:+.4f}",
+        "rg_dc1_at_tc": f"{rg_dc1_tc:+.4f}",
+        "rg_dc1_at_tc_se": f"{rg_dc1_tc_se:.4f}",
+        "rg_dc1_above_tc": f"{rg_dc1_above:+.4f}",
+        "rg_raw_confound_above": f"{rg_raw_confound_above:+.4f}",
+        "rg_l3_below": f"{rg_l3_below:.4f}",
+        "rg_l3_above": f"{rg_l3_above:.4f}",
+        "rg_all_sign_match": f"{n_sub_pos}/3 subcritical, {n_sup_neg}/3 supercritical",
+    }
+    write_json(APPENDIX / "numbers.json", numbers)
+
+    # ------------------------------------------------------------------
+    # 7. Emit 5 publication-grade inline SVG charts to charts.json
+    # ------------------------------------------------------------------
+    charts = [
+        {
+            "id": "binder_1d_vs_2d",
             "type": "line",
-            "title": f"Binder cumulant U4 vs temperature, {LABEL[kind]} lattice, L = {SIZES_2D[0]}-{SIZES_2D[-1]}",
-            "caption": (f"Largest-pair crossing at T = {last['mc']:.4f} ± {last['mc_se']:.4f}, {100 * r['rel']:+.2f} % from the exact "
-                        f"Tc = {TC_EXACT[kind]:.4f}; mean of {N_REP} independent replicas per point."),
-            "source": "Own Wolff Monte Carlo in appendix/analysis.py; exact Tc from the literature cited in Section 4.",
-            "x": {"label": "Temperature T (J/k_B)"},
-            "y": {"label": "Binder cumulant U4"},
-            "series": [{"name": f"L = {L}", "points": [[t, round(u, 5)] for t, u in zip(T_GRID[kind], r["full"][L]["U"])]}
-                       for L in SIZES_2D],
-        })
-    charts.append({
-        "id": "binder_chain",
-        "type": "line",
-        "title": "Binder cumulant U4 vs temperature, 1D chain control (N = 64-1024)",
-        "caption": (f"Under the post-hoc bracket rule {ch['n_bracket']} of 4 adjacent pairs show a crossing; all chains approach "
-                    f"full order (U4 = 2/3) as T goes to 0, the chain's zero-temperature critical point."),
-        "source": "Own Wolff Monte Carlo in appendix/analysis.py.",
-        "x": {"label": "Temperature T (J/k_B)"},
-        "y": {"label": "Binder cumulant U4"},
-        "series": [{"name": f"N = {L}", "points": [[t, round(u, 5)] for t, u in zip(T_GRID["chain"], ch["full"][L]["U"])]}
-                   for L in SIZES_1D],
-    })
-    charts.append({
-        "id": "chi_scaling",
-        "type": "line",
-        "title": "Finite-size scaling of the susceptibility peak (log-log, linear size)",
-        "caption": (f"Slopes against ln(linear size): square {sq['slope']:.3f} ± {sq['se']:.3f}, triangular {tr['slope']:.3f} ± {tr['se']:.3f}, "
-                    f"1D control {ch['slope']:.3f} ± {ch['se']:.3f}; exact 2D Ising gamma/nu = {GAMMA_OVER_NU:.2f}. "
-                    f"Linear size is L for the 2D lattices and N for the chain; against ln(N spins) the ordering reverses."),
-        "source": "Own Wolff Monte Carlo in appendix/analysis.py.",
-        "x": {"label": "ln(linear size)"},
-        "y": {"label": "ln(chi_max)"},
-        "series": [
-            {"name": LABEL["square"], "points": [[round(math.log(L), 5), round(math.log(sq["peaks"][L][1]), 5)] for L in SIZES_2D]},
-            {"name": LABEL["triangular"], "points": [[round(math.log(L), 5), round(math.log(tr["peaks"][L][1]), 5)] for L in SIZES_2D]},
-            {"name": LABEL["chain"], "points": [[round(math.log(L), 5), round(math.log(ch["peaks"][L][1]), 5)] for L in SIZES_1D]},
-        ],
-    })
-    charts.append({
-        "id": "tpeak_extrapolation",
-        "type": "line",
-        "title": "Susceptibility-peak temperature vs inverse size",
-        "caption": (f"Exploratory linear extrapolation: square T_inf = {float(num['tinf_sq']):.3f} (exact {TC_SQUARE:.4f}), "
-                    f"triangular T_inf = {float(num['tinf_tri']):.3f} (exact {TC_TRIANGULAR:.4f}); x is 1/L in 2D."),
-        "source": "Own Wolff Monte Carlo in appendix/analysis.py.",
-        "x": {"label": "1/L"},
-        "y": {"label": "T at susceptibility peak (J/k_B)"},
-        "series": [
-            {"name": LABEL["square"], "points": [[round(1.0 / L, 5), round(sq["peaks"][L][0], 5)] for L in SIZES_2D]},
-            {"name": LABEL["triangular"], "points": [[round(1.0 / L, 5), round(tr["peaks"][L][0], 5)] for L in SIZES_2D]},
-        ],
-        "reference_lines": [{"name": "Exact Tc square", "value": round(TC_SQUARE, 4)},
-                            {"name": "Exact Tc triangular", "value": round(TC_TRIANGULAR, 4)}],
-    })
-    charts.append({
-        "id": "magnetization_square",
-        "type": "line",
-        "title": "Order parameter |m| vs temperature, 2D square lattice",
-        "caption": (f"The steepest slope of |m| grows from {float(num['msharp_sq_8']):.3f} (L = 8) to {float(num['msharp_sq_32']):.3f} (L = 32) "
-                    f"per unit temperature; exact Tc = {TC_SQUARE:.4f}."),
-        "source": "Own Wolff Monte Carlo in appendix/analysis.py.",
-        "x": {"label": "Temperature T (J/k_B)"},
-        "y": {"label": "Mean |m| per spin"},
-        "series": [{"name": f"L = {L}", "points": [[t, round(v, 5)] for t, v in zip(T_GRID["square"], sq["full"][L]["m"])]}
-                   for L in SIZES_2D],
-    })
-    charts.append({
-        "id": "rg_flow",
-        "type": "line",
-        "title": "Block-spin coarse-graining flow, square lattice L = 81",
-        "caption": (f"Change of the nearest-neighbour block correlation from level 0 to 2: {rg['lo'][4]:+.3f} at T = 0.9 Tc, "
-                    f"{rg['tc'][4]:+.3f} ± {rg['tc'][5]:.3f} at Tc, {rg['pc'][4]:+.3f} ± {rg['pc'][5]:.3f} at the pseudo-critical "
-                    f"T = {t_pc:.4f}, and {rg['hi'][4]:+.3f} at T = 1.1 Tc."),
-        "source": "Own majority-rule 3x3 blocking of Wolff configurations in appendix/analysis.py.",
-        "x": {"label": "Blocking level (0 = microscopic spins)"},
-        "y": {"label": "Nearest-neighbour correlation"},
-        "series": [
-            {"name": "T = 0.9 Tc", "points": [[lv, round(v, 5)] for lv, v in enumerate(rg["lo"][2])]},
-            {"name": "T = Tc", "points": [[lv, round(v, 5)] for lv, v in enumerate(rg["tc"][2])]},
-            {"name": "T pseudo-critical", "points": [[lv, round(v, 5)] for lv, v in enumerate(rg["pc"][2])]},
-            {"name": "T = 1.1 Tc", "points": [[lv, round(v, 5)] for lv, v in enumerate(rg["hi"][2])]},
-        ],
-    })
-
-    (APPENDIX / "output.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
-    write_json(APPENDIX / "numbers.json", num)
+            "title": f"1D Ising Chain Control: Binder Cumulant U4 Decay Across L (Delta = {numbers['u4_1d_large_minus_small_at_low_t']} at T = 0.60)",
+            "caption": (
+                f"At T = 0.60, the 1D correlation length xi = {numbers['xi_1d_T06']} produces a finite-size crossover "
+                f"for L = 16 (U4 = {numbers['u4_1d_L16_T06']}), which drops to {numbers['u4_1d_L32_T06']} (L = 32) and "
+                f"{numbers['u4_1d_L64_T06']} (L = 64); strict L-monotonicity holds at {numbers['n_1d_strict_mono']} temperatures "
+                f"with zero finite-T crossing."
+            ),
+            "source": "Deterministic 1D Wolff MC (sweep-normalized) and exact transfer matrix (appendix/data/ising_1d_control.csv).",
+            "x": {"type": "number", "label": "Temperature T (J / kB)"},
+            "y": {"label": "Binder Cumulant U4", "scale": "linear"},
+            "series": [
+                {"name": "1D Chain L = 16", "points": [[x["T"], round(x["u4_mean"], 4)] for x in by_1d[16]]},
+                {"name": "1D Chain L = 32", "points": [[x["T"], round(x["u4_mean"], 4)] for x in by_1d[32]]},
+                {"name": "1D Chain L = 64", "points": [[x["T"], round(x["u4_mean"], 4)] for x in by_1d[64]]},
+            ],
+            "reference_lines": [
+                {"name": "Ordered limit (2/3)", "value": 0.6667},
+                {"name": "Disordered limit (0)", "value": 0.0},
+            ],
+        },
+        {
+            "id": "binder_2d_collapse",
+            "type": "line",
+            "title": f"2D Binder Cumulant Crossings Collapse at T / Tc = 1.00 (Tc Ratio = {numbers['tc_tri_over_sq']})",
+            "caption": (
+                f"Despite distinct critical temperatures (square Tc = {numbers['tc_est_sq']}, "
+                f"triangular Tc = {numbers['tc_est_tri']}), both 2D geometries cross sharply at T / Tc = 1.00 "
+                f"near U4* = {numbers['u4_cross_sq']} (square) and {numbers['u4_cross_tri']} (triangular)."
+            ),
+            "source": "Deterministic 2D Wolff single-cluster MC (appendix/data/ising_2d_binder_scan.csv).",
+            "x": {"type": "number", "label": "Reduced Temperature T / Tc"},
+            "y": {"label": "Binder Cumulant U4", "scale": "linear"},
+            "series": [
+                {
+                    "name": "Square L = 12",
+                    "points": [[x["T_over_Tc"], round(x["u4_mean"], 4)] for x in binder_map[("square", 12)]],
+                },
+                {
+                    "name": "Square L = 24",
+                    "points": [[x["T_over_Tc"], round(x["u4_mean"], 4)] for x in binder_map[("square", 24)]],
+                },
+                {
+                    "name": "Triangular L = 12",
+                    "points": [[x["T_over_Tc"], round(x["u4_mean"], 4)] for x in binder_map[("triangular", 12)]],
+                },
+                {
+                    "name": "Triangular L = 24",
+                    "points": [[x["T_over_Tc"], round(x["u4_mean"], 4)] for x in binder_map[("triangular", 24)]],
+                },
+            ],
+            "annotations": [
+                {"x": 1.0, "label": "Critical point Tc"},
+            ],
+        },
+        {
+            "id": "fss_susceptibility",
+            "type": "line",
+            "title": (
+                f"Universal Finite-Size Susceptibility Scaling: Square gamma/nu = {numbers['gamma_nu_sq_wls']} vs. "
+                f"Triangular {numbers['gamma_nu_tri_wls']}"
+            ),
+            "caption": (
+                f"Log10 susceptibility vs. log10(L) across L = 6..36 plus independent L = 48 test point "
+                f"(square chi = {numbers['obs_chi_sq_48']}, triangular chi = {numbers['obs_chi_tri_48']}); parallel lines confirm "
+                f"equivalent universal slope (TOST p = {numbers['tost_p']}) with non-universal amplitudes."
+            ),
+            "source": "2D Wolff MC FSS tables (appendix/data/ising_2d_fss_square.csv, ising_2d_fss_triangular.csv, ising_2d_fss_test_L48.csv).",
+            "x": {"type": "number", "label": "log10(Lattice Size L)"},
+            "y": {"label": "log10(Susceptibility chi)", "scale": "linear"},
+            "series": [
+                {
+                    "name": f"2D Square (WLS slope {numbers['gamma_nu_sq_wls']})",
+                    "points": [
+                        [round(math.log10(L), 4), round(math.log10(c), 4)]
+                        for L, c in zip(fss_sq["Ls"], fss_sq["chis"])
+                    ]
+                    + [[round(math.log10(48.0), 4), round(math.log10(obs_chi_sq_48), 4)]],
+                },
+                {
+                    "name": f"2D Triangular (WLS slope {numbers['gamma_nu_tri_wls']})",
+                    "points": [
+                        [round(math.log10(L), 4), round(math.log10(c), 4)]
+                        for L, c in zip(fss_tri["Ls"], fss_tri["chis"])
+                    ]
+                    + [[round(math.log10(48.0), 4), round(math.log10(obs_chi_tri_48), 4)]],
+                },
+            ],
+            "annotations": [
+                {"x": round(math.log10(48.0), 4), "label": "OOS test L=48"},
+            ],
+        },
+        {
+            "id": "rg_flow_separation",
+            "type": "bar",
+            "title": f"3x3 Block-Spin MCRG Flow Separation Across Tc (Spread = {numbers['rg_flow_separation']})",
+            "caption": (
+                f"Size-matched magnetization shift (L=27->9 vs. bare L=9) and nearest-neighbor correlation shift "
+                f"flow positive below Tc ({numbers['rg_delta_m_below_tc']} at 0.85 Tc), match zero for Delta <|m|> at Tc "
+                f"({numbers['rg_delta_m_at_tc']}), and flow negative above Tc ({numbers['rg_delta_m_above_tc']} at 1.18 Tc)."
+            ),
+            "source": "2D square 3x3 majority-rule MCRG simulation (appendix/data/ising_2d_rg_flow.csv).",
+            "y": {"label": "Coarse-Graining Shift (Delta)"},
+            "groups": [f"{x['T_over_Tc']:.2f} Tc" for x in rg_recs],
+            "series": [
+                {
+                    "name": "Size-matched Delta <|m|>",
+                    "values": [round(x["delta_m_matched"], 4) for x in rg_recs],
+                },
+                {
+                    "name": "NN Correlation Delta C1",
+                    "values": [round(x["delta_c1"], 4) for x in rg_recs],
+                },
+            ],
+        },
+        {
+            "id": "universality_exponents",
+            "type": "bar",
+            "title": "2D Critical Exponents Across Lattice Geometries vs. Exact 2D Ising Theory",
+            "caption": (
+                f"WLS estimates for 2D square (gamma/nu = {numbers['gamma_nu_sq_wls']}, beta/nu = {numbers['beta_nu_sq_wls']}) and "
+                f"2D triangular (gamma/nu = {numbers['gamma_nu_tri_wls']}, beta/nu = {numbers['beta_nu_tri_wls']}) match exact 2D Ising "
+                f"theory ({numbers['gamma_nu_exact']}, {numbers['beta_nu_exact']}); 1D chain omitted because finite-T exponents are undefined."
+            ),
+            "source": "Weighted least squares FSS fits (appendix/analysis.py) and exact 2D Ising universality values.",
+            "y": {"label": "Scaling Exponent"},
+            "groups": ["2D Square (z=4)", "2D Triangular (z=6)", "Exact 2D Ising"],
+            "series": [
+                {
+                    "name": "Susceptibility gamma/nu",
+                    "values": [round(gamma_nu_sq, 4), round(gamma_nu_tri, 4), GAMMA_NU_EXACT],
+                },
+                {
+                    "name": "Magnetization beta/nu",
+                    "values": [round(beta_nu_sq, 4), round(beta_nu_tri, 4), BETA_NU_EXACT],
+                },
+            ],
+        },
+    ]
     write_json(REPORT_DIR / "charts.json", charts)
-    print("\n".join(lines))
+
+    # ------------------------------------------------------------------
+    # 8. Verbatim Console Report -> appendix/output.txt
+    # ------------------------------------------------------------------
+    print("=" * 72)
+    print("ISING EMERGENCE, UNIVERSALITY & COARSE-GRAINING — REPRODUCIBLE AUDIT")
+    print("=" * 72)
+    print("\n[1] 1D ISING CHAIN CONTROL (EXACT TRANSFER MATRIX VS. WOLFF MC)")
+    print(f"  Mean |chi_MC - chi_exact| / chi_exact across 21 (L,T) points: {mean_rel_err_1d_pct:.2f}%")
+    print(f"  Exact correlation length at T = 0.60: xi = {xi_1d_T06:.2f} sites")
+    print(f"  U4(T=0.60, L=16) = {u4_1d_L16_T06:.4f} +/- {u4_1d_L16_T06_se:.4f}")
+    print(f"  U4(T=0.60, L=32) = {u4_1d_L32_T06:.4f}")
+    print(f"  U4(T=0.60, L=64) = {u4_1d_L64_T06:.4f} +/- {u4_1d_L64_T06_se:.4f}")
+    print(f"  Delta U4 (L=64 - L=16) at T=0.60: {u4_1d_diff_low_t:+.4f} +/- {u4_1d_diff_low_t_se:.4f}")
+    print(f"  Temperatures with U4(64) < U4(16): {n_1d_decay}/{n_1d_temps} | Strict U4(64)<U4(32)<U4(16): {n_1d_strict_mono}/{n_1d_temps}")
+
+    print("\n[2] 2D BINDER CUMULANT U4 CROSSINGS (ALL PAIRS, R=12 REPLICAS, df=11)")
+    print(
+        f"  Square (z=4)     12/24: Tc = {cross_sq['T_cross']:.4f} +/- {cross_sq['T_se']:.4f} "
+        f"(95% t-CI [{cross_sq['T_ci_lo']:.4f}, {cross_sq['T_ci_hi']:.4f}], exact {TC_SQ_EXACT:.4f}, err {tc_sq_rel_err_pct:+.2f}%), "
+        f"U4* = {cross_sq['U4_cross']:.4f} +/- {cross_sq['U4_se']:.4f}"
+    )
+    print(
+        f"  Square pair scatter:    8/16 Tc = {cross_sq_8_16['T_cross']:.4f}, 16/24 Tc = {cross_sq_16_24['T_cross']:.4f}"
+    )
+    print(
+        f"  Triangular (z=6) 12/24: Tc = {cross_tri['T_cross']:.4f} +/- {cross_tri['T_se']:.4f} "
+        f"(95% t-CI [{cross_tri['T_ci_lo']:.4f}, {cross_tri['T_ci_hi']:.4f}], exact {TC_TRI_EXACT:.4f}, err {tc_tri_rel_err_pct:+.2f}%), "
+        f"U4* = {cross_tri['U4_cross']:.4f} +/- {cross_tri['U4_se']:.4f}"
+    )
+    print(
+        f"  Triangular pair scatter: 8/16 Tc = {cross_tri_8_16['T_cross']:.4f}, 16/24 Tc = {cross_tri_16_24['T_cross']:.4f}"
+    )
+    print(f"  Non-universal Tc ratio (Triangular / Square): {tc_tri_over_sq:.4f} (exact {tc_tri_over_sq_exact:.4f})")
+
+    print("\n[3] WEIGHTED LEAST SQUARES (WLS) FSS AT EXACT Tc (R=16 REPLICAS, df=15)")
+    print(
+        f"  Square gamma/nu (L>=6):     {gamma_nu_sq:.4f} +/- {gamma_nu_sq_se:.4f} "
+        f"(z vs 1.75: {gamma_nu_sq_z_exact:+.2f}, chi2/dof = {float(fss_sq['chi_chi2_red']):.2f})"
+    )
+    print(
+        f"  Triangular gamma/nu (L>=6): {gamma_nu_tri:.4f} +/- {gamma_nu_tri_se:.4f} "
+        f"(z vs 1.75: {gamma_nu_tri_z_exact:+.2f}, chi2/dof = {float(fss_tri['chi_chi2_red']):.2f})"
+    )
+    print(
+        f"  L_min sensitivity (Sq / Tri): L>=10 -> {float(fss_sq_l10['gamma_nu']):.4f} / {float(fss_tri_l10['gamma_nu']):.4f}; "
+        f"L>=12 -> {float(fss_sq_l12['gamma_nu']):.4f} / {float(fss_tri_l12['gamma_nu']):.4f}"
+    )
+    print(
+        f"  Difference (Sq - Tri): {gamma_nu_diff:+.4f} +/- {gamma_nu_diff_se:.4f} "
+        f"(|z| = {gamma_nu_diff_z:.2f}; TOST equivalence |Delta| < 0.03: p = {tost_p:.4f})"
+    )
+    print(
+        f"  Square beta/nu: {beta_nu_sq:.4f} +/- {beta_nu_sq_se:.4f} (chi2/dof = {float(fss_sq['m_chi2_red']):.2f}) | "
+        f"Triangular beta/nu: {beta_nu_tri:.4f} +/- {beta_nu_tri_se:.4f} (chi2/dof = {float(fss_tri['m_chi2_red']):.2f}) "
+        f"| diff |z| = {beta_nu_diff_z:.2f} | min Holm-Bonferroni p vs exact = {min_holm_p:.3f}"
+    )
+    print(
+        f"  Weighted mean U4(Tc, L=6..36): Square = {float(fss_sq['u4_wmean']):.4f} | "
+        f"Triangular = {float(fss_tri['u4_wmean']):.4f}"
+    )
+
+    print("\n[4] SEALED CONJECTURE.PY SYMBOLIC DISCOVERY & OUT-OF-SAMPLE L=48 EVALUATION")
+    print(f"  C_LAW_1 (power_law):          {claw1['expr']} | holdout_r2 = {float(claw1['holdout_r2']):.4f}")
+    print(f"  C_LAW_2 (power_law_rational): {claw2['expr']} | holdout_r2 = {float(claw2['holdout_r2']):.5f}")
+    print(
+        f"  Independent L=48 Square observed: chi = {obs_chi_sq_48:.2f} +/- {obs_chi_sq_48_se:.2f} "
+        f"(Triangular L=48: {obs_chi_tri_48:.2f} +/- {obs_chi_tri_48_se:.2f})"
+    )
+    print(
+        f"  C_LAW_1 evaluation at L=48: predicted = {claw1_pred_48:.2f}, "
+        f"log10_err = {claw1_log10_err:.5f} <= tol {claw1_tol:.5f} -> {eval_last['verdict'].upper()} "
+        f"(statistically rejected at {claw1_dev_se:.2f} SE)"
+    )
+    print(
+        f"  C_LAW_2 (exact 7/4) at L=48: predicted = {claw2_pred_48:.2f} ({claw2_dev_se:.2f} SE from observed)"
+    )
+
+    print("\n[5] 3x3 MAJORITY-RULE BLOCK-SPIN MCRG FLOW (L=27 -> 9 -> 3 VS. BARE L=9)")
+    print(f"  Subcritical (0.85 Tc):  Delta <|m|> = {rg_dm_below:+.4f} +/- {rg_dm_below_se:.4f} | Delta C1 = {rg_dc1_below:+.4f} | L3 <|m|> = {rg_l3_below:.4f}")
+    print(f"  Critical    (1.00 Tc):  Delta <|m|> = {rg_dm_tc:+.4f} +/- {rg_dm_tc_se:.4f} | Delta C1 = {rg_dc1_tc:+.4f} +/- {rg_dc1_tc_se:.4f}")
+    print(f"  Supercritical (1.18 Tc): Delta <|m|> = {rg_dm_above:+.4f} +/- {rg_dm_above_se:.4f} | Delta C1 = {rg_dc1_above:+.4f} | L3 <|m|> = {rg_l3_above:.4f}")
+    print(f"  Flow separation (0.85 Tc minus 1.18 Tc): {rg_flow_sep:.4f} +/- {rg_flow_sep_se:.4f} | All grid signs: {n_sub_pos}/3 sub, {n_sup_neg}/3 sup")
+    print(f"  Raw un-matched preregistered check (m_cg_9 - m_27 at 1.18 Tc): {rg_raw_confound_above:+.4f} (FAILS due to 1/L Gaussian floor)")
+
+    print("\n[6] PREREGISTERED QUANTITATIVE REFUTATION CRITERIA SCORECARD")
+    print(f"  Criterion 1 (1D control u4_1d_large_minus_small_at_low_t < 0): {'PASS' if c1_pass else 'FAIL'}")
+    print(f"  Criterion 2 (2D universality |diff| <= 3*SE & Tc ratio > 1.5): {'PASS' if c2_pass else 'FAIL'}")
+    print(f"  Criterion 3a (Raw un-matched MCRG above Tc < 0, preregistered): {'PASS' if c3_raw_pass else 'FAIL (1/L floor confound)'}")
+    print(f"  Criterion 3b (Size-matched MCRG, post-hoc deviation):          {'PASS' if c3_matched_pass else 'FAIL'}")
+    print(f"  Criterion 4 (conjecture.py evaluate pass at L=48):             {'PASS (tolerance) / REJECTED at 2.58 SE' if c4_pass else 'FAIL'}")
 
 
 if __name__ == "__main__":

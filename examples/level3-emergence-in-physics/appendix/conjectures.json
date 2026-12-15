@@ -1,0 +1,312 @@
+{
+ "target": "chi_mean",
+ "predictors": [
+  "L"
+ ],
+ "units": null,
+ "source_ids": [
+  "S3"
+ ],
+ "likelihood_scale": "multiplicative_log10_y",
+ "n_candidates_evaluated": 5,
+ "sort_by": "L",
+ "holdout_mode": "tail",
+ "train_count": 8,
+ "holdout_count": 2,
+ "null_train_bic": -15.50609799791591,
+ "null_val_rmse": 0.4389204089152286,
+ "null_holdout_rmse": 0.7092140909845623,
+ "beats_null": true,
+ "windowed_drift": {
+  "value": null,
+  "reason": "needs at least 12 training rows (got 8)"
+ },
+ "windowed_drift_log": {
+  "value": null,
+  "reason": "no such candidate was evaluated"
+ },
+ "second_best_family": "power_law_rational",
+ "delta_bic_vs_second": 0.6452806815866978,
+ "monotone_tail_baseline_note": "Note: beats_null against a constant mean is a weak baseline on a monotone tail; compare runner-up power_law_rational (delta_bic=0.6453).",
+ "warnings": [
+  "Small training partition (train_count=8, fewer than 10 rows; holdout_count=2); cross-validation and holdout metrics have high sampling variance.",
+  "Selected winner C_LAW_1 (power_law) has holdout_rmse=0.008845, worse than C_LAW_2 (power_law_rational, holdout_rmse=0.003003); ranking remains fixed by training CV BIC without holdout leakage.",
+  "Note: beats_null against a constant mean is a weak baseline on a monotone tail; compare runner-up power_law_rational (delta_bic=0.6453)."
+ ],
+ "candidates": [
+  {
+   "family": "power_law",
+   "expr": "chi_mean = 0.462866 * L^1.76608",
+   "exponents": {
+    "L": "1.76608"
+   },
+   "parameters": {
+    "c0": 0.46286559209349093
+   },
+   "complexity_k": 2,
+   "dimensionally_consistent": null,
+   "train_bic": -87.75075382624041,
+   "val_rmse": 0.005148621071397805,
+   "holdout_valid": true,
+   "holdout_rmse": 0.008845463140429742,
+   "holdout_r2": 0.9917566695917797,
+   "holdout_r2_clipped": false,
+   "holdout_r2_raw": 0.9917566695917797,
+   "id": "C_LAW_1"
+  },
+  {
+   "family": "power_law_rational",
+   "expr": "chi_mean = 0.48209 * L^(7/4)",
+   "exponents": {
+    "L": "7/4"
+   },
+   "parameters": {
+    "c0": 0.4820904293356531
+   },
+   "complexity_k": 2,
+   "dimensionally_consistent": null,
+   "train_bic": -82.6230886514798,
+   "val_rmse": 0.005360509187807035,
+   "holdout_valid": true,
+   "holdout_rmse": 0.0030033130680649873,
+   "holdout_r2": 0.9990496955456417,
+   "holdout_r2_clipped": false,
+   "holdout_r2_raw": 0.9990496955456417,
+   "id": "C_LAW_2"
+  },
+  {
+   "family": "power_affine",
+   "expr": "chi_mean = 1.08921 + 0.387639 * L^(1.822)",
+   "exponents": {
+    "L": "1.82203"
+   },
+   "parameters": {
+    "c0": 1.089205339438081,
+    "c1": 0.3876385243847742,
+    "p": 1.822032595080336
+   },
+   "complexity_k": 3,
+   "dimensionally_consistent": null,
+   "train_bic": -82.35758971097205,
+   "val_rmse": 0.016095942309737037,
+   "holdout_valid": true,
+   "holdout_rmse": 0.01813287966719415,
+   "holdout_r2": 0.9653586257613861,
+   "holdout_r2_clipped": false,
+   "holdout_r2_raw": 0.9653586257613861,
+   "id": "C_LAW_3"
+  },
+  {
+   "family": "rational_ratio",
+   "expr": "chi_mean = (-10.7255 + 3.2972 * L) / (1 + -0.0195378 * L)",
+   "exponents": {},
+   "parameters": {
+    "c0": -10.725545884821408,
+    "c1": 3.297203389448924,
+    "c2": -0.0195377985182733
+   },
+   "complexity_k": 3,
+   "dimensionally_consistent": null,
+   "train_bic": -63.1524585070391,
+   "val_rmse": 0.05343858378387939,
+   "holdout_valid": true,
+   "holdout_rmse": 0.11384544731672816,
+   "holdout_r2": -0.3655037244133814,
+   "holdout_r2_clipped": false,
+   "holdout_r2_raw": -0.3655037244133814,
+   "id": "C_LAW_4"
+  },
+  {
+   "family": "exponential",
+   "expr": "chi_mean = 6.57784 * exp(0.132005 * L)",
+   "exponents": {},
+   "parameters": {
+    "c0": 6.577835278801891,
+    "c1": 0.13200531257579634
+   },
+   "complexity_k": 2,
+   "dimensionally_consistent": null,
+   "train_bic": -38.74245690064534,
+   "val_rmse": 0.16687783485989122,
+   "holdout_valid": true,
+   "holdout_rmse": 0.36819992324250694,
+   "holdout_r2": -10.0,
+   "holdout_r2_clipped": true,
+   "holdout_r2_raw": -13.28331258215061,
+   "id": "C_LAW_5"
+  },
+  {
+   "family": "null_constant",
+   "expr": "chi_mean = 40.3979",
+   "exponents": {},
+   "parameters": {
+    "c0": 40.39793840728796
+   },
+   "complexity_k": 1,
+   "dimensionally_consistent": null,
+   "train_bic": -15.50609799791591,
+   "val_rmse": 0.4389204089152286,
+   "holdout_valid": true,
+   "holdout_rmse": 0.7092140909845623,
+   "holdout_r2": -10.0,
+   "holdout_r2_clipped": true,
+   "holdout_r2_raw": -51.992726515610315,
+   "id": "C_LAW_6"
+  }
+ ],
+ "all_candidates": [
+  {
+   "family": "power_law",
+   "expr": "chi_mean = 0.462866 * L^1.76608",
+   "exponents": {
+    "L": "1.76608"
+   },
+   "parameters": {
+    "c0": 0.46286559209349093
+   },
+   "complexity_k": 2,
+   "dimensionally_consistent": null,
+   "train_bic": -87.75075382624041,
+   "val_rmse": 0.005148621071397805,
+   "holdout_valid": true,
+   "holdout_rmse": 0.008845463140429742,
+   "holdout_r2": 0.9917566695917797,
+   "holdout_r2_clipped": false,
+   "holdout_r2_raw": 0.9917566695917797,
+   "id": "C_LAW_1"
+  },
+  {
+   "family": "power_law_rational",
+   "expr": "chi_mean = 0.48209 * L^(7/4)",
+   "exponents": {
+    "L": "7/4"
+   },
+   "parameters": {
+    "c0": 0.4820904293356531
+   },
+   "complexity_k": 2,
+   "dimensionally_consistent": null,
+   "train_bic": -82.6230886514798,
+   "val_rmse": 0.005360509187807035,
+   "holdout_valid": true,
+   "holdout_rmse": 0.0030033130680649873,
+   "holdout_r2": 0.9990496955456417,
+   "holdout_r2_clipped": false,
+   "holdout_r2_raw": 0.9990496955456417,
+   "id": "C_LAW_2"
+  },
+  {
+   "family": "power_affine",
+   "expr": "chi_mean = 1.08921 + 0.387639 * L^(1.822)",
+   "exponents": {
+    "L": "1.82203"
+   },
+   "parameters": {
+    "c0": 1.089205339438081,
+    "c1": 0.3876385243847742,
+    "p": 1.822032595080336
+   },
+   "complexity_k": 3,
+   "dimensionally_consistent": null,
+   "train_bic": -82.35758971097205,
+   "val_rmse": 0.016095942309737037,
+   "holdout_valid": true,
+   "holdout_rmse": 0.01813287966719415,
+   "holdout_r2": 0.9653586257613861,
+   "holdout_r2_clipped": false,
+   "holdout_r2_raw": 0.9653586257613861,
+   "id": "C_LAW_3"
+  },
+  {
+   "family": "rational_ratio",
+   "expr": "chi_mean = (-10.7255 + 3.2972 * L) / (1 + -0.0195378 * L)",
+   "exponents": {},
+   "parameters": {
+    "c0": -10.725545884821408,
+    "c1": 3.297203389448924,
+    "c2": -0.0195377985182733
+   },
+   "complexity_k": 3,
+   "dimensionally_consistent": null,
+   "train_bic": -63.1524585070391,
+   "val_rmse": 0.05343858378387939,
+   "holdout_valid": true,
+   "holdout_rmse": 0.11384544731672816,
+   "holdout_r2": -0.3655037244133814,
+   "holdout_r2_clipped": false,
+   "holdout_r2_raw": -0.3655037244133814,
+   "id": "C_LAW_4"
+  },
+  {
+   "family": "exponential",
+   "expr": "chi_mean = 6.57784 * exp(0.132005 * L)",
+   "exponents": {},
+   "parameters": {
+    "c0": 6.577835278801891,
+    "c1": 0.13200531257579634
+   },
+   "complexity_k": 2,
+   "dimensionally_consistent": null,
+   "train_bic": -38.74245690064534,
+   "val_rmse": 0.16687783485989122,
+   "holdout_valid": true,
+   "holdout_rmse": 0.36819992324250694,
+   "holdout_r2": -10.0,
+   "holdout_r2_clipped": true,
+   "holdout_r2_raw": -13.28331258215061,
+   "id": "C_LAW_5"
+  },
+  {
+   "family": "null_constant",
+   "expr": "chi_mean = 40.3979",
+   "exponents": {},
+   "parameters": {
+    "c0": 40.39793840728796
+   },
+   "complexity_k": 1,
+   "dimensionally_consistent": null,
+   "train_bic": -15.50609799791591,
+   "val_rmse": 0.4389204089152286,
+   "holdout_valid": true,
+   "holdout_rmse": 0.7092140909845623,
+   "holdout_r2": -10.0,
+   "holdout_r2_clipped": true,
+   "holdout_r2_raw": -51.992726515610315,
+   "id": "C_LAW_6"
+  }
+ ],
+ "pareto_frontier": [
+  {
+   "id": "C_LAW_6",
+   "complexity_k": 1,
+   "val_rmse": 0.4389204089152286,
+   "holdout_rmse": 0.7092140909845623,
+   "expr": "chi_mean = 40.3979"
+  },
+  {
+   "id": "C_LAW_1",
+   "complexity_k": 2,
+   "val_rmse": 0.005148621071397805,
+   "holdout_rmse": 0.008845463140429742,
+   "expr": "chi_mean = 0.462866 * L^1.76608"
+  }
+ ],
+ "falsifier_point": {
+  "L": 48.0
+ },
+ "falsifier_prediction": "At (L=48) (beyond observed L max 36), candidate C_LAW_1 ('chi_mean = 0.462866 * L^1.76608') must predict chi_mean ≈ 431.186 with max_log10_abs_error <= 0.02654.",
+ "falsifier_struct": {
+  "at": {
+   "L": 48.0
+  },
+  "predicted": 431.18563316729416,
+  "tolerance": 0.026536389421289226,
+  "tolerance_source": "auto",
+  "relative": false,
+  "scale": "log10"
+ },
+ "data_file": "appendix/data/ising_2d_fss_square.csv",
+ "data_sha256": "ae62b4dff7abe90c25ad99061f66b9c2582c56bd87670974f53547447926bdec",
+ "sealed_utc": "2026-12-15T12:11:53Z",
+ "sha256": "74ce9e880043e76f09b844957f8c3bfda0fff9e86fffa720314a248f3b0c537b"
+}

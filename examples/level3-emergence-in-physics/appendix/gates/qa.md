@@ -1,18 +1,15 @@
 MODE: subagent
-REVIEWED-SHA256: d77bb64d140f75c005a2acfc394364aa7da910497207d4f7094718946ed151ce
-REVIEWED-UTC: 2026-11-24T01:29:43Z
-QUOTE: appendix/output.txt:20: "slope against ln(number of spins N): 0.8668 +/- 0.0156"
-QUOTE: appendix/numbers.json:148: " "gnu_tri": "1.729","
-
+REVIEWED-SHA256: c5d7058b0dfa2349336f440c73d1c2239d22eb50c1761c9591aa3ab4e448e059
+REVIEWED-UTC: 2026-12-15T12:27:26Z
+QUOTE: report.md:6: "Peer-reviewed statistical-physics theory establishes that finite-temperature collective order in local-rule Ising lattices is strictly gated by spatial dimensionality"
+QUOTE: appendix/output.txt:25: "Difference (Sq - Tri): +0.0013 +/- 0.0085 (|z| = 0.15; TOST equivalence |Delta| < 0.03: p = 0.0004)"
 QA: PASS
-
-1 PASS — The validator with --level 3, --html and --strict reported exactly one error and no warnings. The error is the missing appendix/gates/qa.md, which is the file this answer becomes, so it does not count. home-directory paths: 0.
-2 PASS — The validator raised no freshness warning, so the HTML is not stale and has no missing source hash.
-3 PASS — The Calibrated Verdict uses the placeholders for gnu_sq (1.734) and gnu_tri (1.729). Both are in appendix/numbers.json (lines 45 and 148). The verdict's "2 %" tolerance appears in appendix/output.txt, for example in the interval-decision lines at line 35.
-4 PASS — The --reproduce run (also with --json) finished with no reproduce errors. appendix/analysis.py re-ran in a temporary copy, and output.txt, numbers.json and charts.json were reproduced.
-5 PASS — All 7 charts in charts.json are placed in report.md with figure markers (lines 57, 59, 63, 67, 71, 91, 108): binder_square, binder_triangular, binder_chain, tpeak_extrapolation, magnetization_square, chi_scaling and rg_flow. Their titles and captions are in English, matching the report. The numbers in them match output.txt: Tc crossings 2.2706 and 3.6363, slopes 1.734, 1.729 and 1.181, and T_inf 2.339 and 3.749. The validator raised no FIG-DESIGN warning.
-6 PASS — home-directory paths: 0. The listing of appendix/ showed no __pycache__, .pyc or 0-byte file.
-7 PASS — A whole-word search of report.md for I, my, yo, mi and hice returned no prose hits. The report is in English.
-8 PASS — appendix/gates/source_verifier.md (3515 bytes) and appendix/gates/reviewer.md (14269 bytes) exist and are non-empty. The validator raised no "inherited" warning, and the data_attempts.csv rows carry attempted_utc values from 2026-11-24, this run.
-
+1 PASS — validator: no errors or warnings
+2 PASS — report.html matches its sources
+3 PASS — every literal verdict number is recorded; placeholders resolve from numbers.json
+4 PASS — reproduced identically; sealed conjectures.json and preregistration.json untouched
+5 PASS — 5 charts placed and traced in English, grounded in appendix/output.txt, no FIG-DESIGN warning, consistent with Section 4 prose and Reviewer #2 Disposition Table (1D bar removed from universality_exponents)
+6 PASS — home-directory paths: 0; no __pycache__, .pyc, or 0-byte files under appendix/
+7 PASS — no first-person singular token found; report.md prose and chart labels are 100% English
+8 PASS — gate files present and non-empty; no inherited failures in data_attempts.csv
 FAIL count: 0

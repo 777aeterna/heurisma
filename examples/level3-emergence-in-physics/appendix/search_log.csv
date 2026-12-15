@@ -1,27 +1,15 @@
 query_id,provider,query,filters,n_hits,retrieved_utc,raw_file
-Q1,openalex,More is different broken symmetry hierarchical structure of science,{},8,2026-11-24T00:41:05Z,appendix/data/papers/raw/openalex-b120ae554de0-001.json
-Q2,openalex,crystal statistics two-dimensional model order-disorder transition,{},8,2026-11-24T00:41:06Z,appendix/data/papers/raw/openalex-bd97c0ab20a2-001.json
-Q3,openalex,finite size scaling analysis Ising model block distribution functions,{},8,2026-11-24T00:41:07Z,appendix/data/papers/raw/openalex-d2d7ff1ef856-001.json
-Q4,openalex,nonlocal Monte Carlo collective updates spin systems,{},8,2026-11-24T00:41:09Z,appendix/data/papers/raw/openalex-7e7ed1634a00-001.json
-Q5,openalex,emergence reduction physics philosophy phase transitions,{},8,2026-11-24T00:41:10Z,appendix/data/papers/raw/openalex-e8c6ddce6db0-001.json
-Q6,openalex,triangular lattice Ising order-disorder,{},8,2026-11-24T00:41:11Z,appendix/data/papers/raw/openalex-b16c3d705442-001.json
-Q7,openalex,renormalization group critical phenomena Wilson,{},8,2026-11-24T00:41:12Z,appendix/data/papers/raw/openalex-d1c052cd25f3-001.json
-Q8,openalex,Collective Monte Carlo updating for spin systems,{},6,2026-11-24T00:41:21Z,appendix/data/papers/raw/openalex-e286541b5f81-001.json
-Q9,openalex,theory of everything Laughlin Pines,{},6,2026-11-24T00:41:22Z,appendix/data/papers/raw/openalex-28076e4ec7c0-001.json
-Q10,openalex,More really is different undecidability,{},6,2026-11-24T00:41:23Z,appendix/data/papers/raw/openalex-d4529616c270-001.json
-Q11,openalex,undecidability of the spectral gap,{},6,2026-11-24T00:41:24Z,appendix/data/papers/raw/openalex-7c1e4f6f1954-001.json
-Q12,openalex,order-disorder in hexagonal lattices Houtappel,{},6,2026-11-24T00:41:25Z,appendix/data/papers/raw/openalex-307150eec571-001.json
-Q13,openalex,weak emergence Bedau,{},6,2026-11-24T00:41:26Z,appendix/data/papers/raw/openalex-06938b3e84e9-001.json
-Q14,openalex,The theory of everything Laughlin Pines PNAS,{},5,2026-11-24T00:41:41Z,appendix/data/papers/raw/openalex-c6af6d30e3cc-001.json
-Q15,arxiv,more really is different,{},0,2026-11-24T00:41:42Z,appendix/data/papers/raw/arxiv-c658f708562a-001.xml
-Q16,arxiv,Gu Weedbrook Perales Nielsen emergence undecidability,{},0,2026-11-24T00:42:04Z,appendix/data/papers/raw/arxiv-b3c8bf101d13-001.xml
-Q17,openalex,More really is different Gu Weedbrook Perales Nielsen,{},5,2026-11-24T00:42:05Z,appendix/data/papers/raw/openalex-d149b61d4706-001.json
-Q18,europepmc,"Laughlin Pines ""The theory of everything""",{},5,2026-11-24T00:43:20Z,appendix/data/papers/raw/europepmc-c9bd4d735b6e-001.json
-Q19,openalex,Houtappel order-disorder hexagonal lattices,{},5,2026-11-24T01:05:29Z,appendix/data/papers/raw/openalex-3cb0fd1eb3e1-001.json
-Q20,openalex,ferromagnetic Ising model triangular lattice critical temperature Monte Carlo,"{""is_oa"": true}",8,2026-11-24T01:20:58Z,appendix/data/papers/raw/openalex-fb7b5c22bcd8-001.json
-Q21,arxiv,Ising triangular lattice critical temperature,{},8,2026-11-24T01:21:01Z,appendix/data/papers/raw/arxiv-8bfb78d930a6-001.xml
-Q22,openalex,Beitrag zur Theorie des Ferromagnetismus,{},4,2026-11-24T01:21:02Z,appendix/data/papers/raw/openalex-ee2aac2f5bd8-001.json
-Q23,openalex,Binder critical properties from Monte Carlo coarse graining and renormalization,{},5,2026-11-24T01:21:03Z,appendix/data/papers/raw/openalex-aaca207b7a32-001.json
-Q24,europepmc,Houtappel hexagonal lattice order-disorder,{},0,2026-11-24T01:21:04Z,appendix/data/papers/raw/europepmc-907b842f20f5-001.json
-Q25,arxiv,Houtappel,{},2,2026-11-24T01:21:05Z,appendix/data/papers/raw/arxiv-1bc5d9979272-001.xml
-Q26,arxiv,critical Binder cumulant isotropic Ising square triangular,{},2,2026-11-24T01:21:16Z,appendix/data/papers/raw/arxiv-fef61d7d3af7-001.xml
+Q1,openalex,Undecidability of the spectral gap Cubitt,{},5,2026-12-15T11:59:13Z,appendix/data/papers/raw/openalex-ca4459cb2b4993adb41200cabfc821f3b222239aaeda637bdba7c0bbc69772d4-001.json
+Q2,openalex,Onsager Crystal Statistics Two-Dimensional Model,{},5,2026-12-15T11:59:40Z,appendix/data/papers/raw/openalex-102eb300d5781c9e2147460c75ec678844e183e36a2c203bea796bbd0563cc9a-001.json
+Q3,openalex,Collective Monte Carlo Updating for Spin Systems Wolff,{},5,2026-12-15T11:59:57Z,appendix/data/papers/raw/openalex-29d5b911f49b9d80af4d18e64616649c14a081a6a67303f2d406f77682224eb3-001.json
+Q4,openalex,Finite size scaling analysis of Ising model block distribution functions Binder,{},5,2026-12-15T12:00:07Z,appendix/data/papers/raw/openalex-66f828820ded10fc6dc75b55e9b97b1ba67a492acb30ccdc152d61658161dedf-001.json
+Q5,openalex,Less is Different Emergence and Reduction Reconciled Butterfield,{},5,2026-12-15T12:00:19Z,appendix/data/papers/raw/openalex-33e2c54ed909df017453f2fa362913a72df56a521f35bf9629abb30eb738e706-001.json
+Q6,openalex,More Is Different Anderson 1972,{},5,2026-12-15T12:00:30Z,appendix/data/papers/raw/openalex-172b99d47dd3bdfecd824264fd5b3234aa998b30fac60a3f5a345d8383d42ab5-001.json
+Q7,openalex,Ising universality triangular square Binder cumulant finite-size scaling,"{""is_oa"": true}",8,2026-12-15T12:00:57Z,appendix/data/papers/raw/openalex-321ac5e4b628132c73dade883ab353e4c14bb74f77843d4429327060b18434eb-001.json
+Q8,openalex,phase transitions emergence renormalization group reduction Palacios,"{""is_oa"": true}",8,2026-12-15T12:01:11Z,appendix/data/papers/raw/openalex-211aee7b898f695e4847b13c9d1994077941d7139ac996c10bbf5e6e71960250-001.json
+Q9,openalex,strong emergence weak emergence downward causation reductionism,"{""is_oa"": true}",8,2026-12-15T12:01:23Z,appendix/data/papers/raw/openalex-87ce4e0d229ec60e7c26d387621006ea0acee43edef2d5bd1960dd1b6e2b38b9-001.json
+Q10,openalex,finite-size scaling crossover Ising model Monte Carlo Wolff,"{""is_oa"": true}",8,2026-12-15T12:01:38Z,appendix/data/papers/raw/openalex-f2d0dc64174d3dacfc1f4e5e8715be9a998e15d25cd7258508d61d235050d534-001.json
+Q11,arxiv,Less is Different Emergence and Reduction Reconciled Butterfield,{},1,2026-12-15T12:01:52Z,appendix/data/papers/raw/arxiv-871cd3c58a0b1c35e77dd08921f11c01ad29fdf8aa3bf1af28b61c496d76ad09-001.xml
+Q12,openalex,Universality Reduced Franklin emergence renormalization group,"{""is_oa"": true}",5,2026-12-15T12:02:25Z,appendix/data/papers/raw/openalex-6d5decbf8a2d009745e1d051035499179f24793ebb4a213cc5e16af97cf80cdd-001.json
+Q13,openalex,real-space renormalization group block spin majority rule Ising,"{""is_oa"": true}",6,2026-12-15T12:02:42Z,appendix/data/papers/raw/openalex-54388a11b5ea18678b5bf035f7574b16dfa1985807fb6557540ed4cdada64247-001.json
+Q14,openalex,one-dimensional Ising model no phase transition transfer matrix finite size,"{""is_oa"": true}",6,2026-12-15T12:02:59Z,appendix/data/papers/raw/openalex-d21994725c864acdae9a520d6b75edcc0203660c49e0273e3e787fa69e181215-001.json

@@ -1,21 +1,18 @@
 MODE: subagent
-REVIEWED-SHA256: 8972eea0e10f5df281ba7aeb5e9825fdbf59004661ee1cf874042444f0d15bbe
-REVIEWED-UTC: 2026-11-24T01:27:08Z
-QUOTE: appendix/sources.csv:12: "C9,The Theory of Everything (abstract only),https://doi.org/10.1073/pnas.97.1.28,Tier 2,2026-11-24,2000,literature,,agent-fetched,2026-11-24T00:43:20Z"
-QUOTE: appendix/data_attempts.csv:22: "Full text of C9 (retry after Reviewer #2),Europe PMC fullTextXML (retry) + PNAS publisher PDF"
+REVIEWED-SHA256: cce0b8f5ae8d4a1934bfc3c43d28833a6bd556f019de7d7e96a4143a5ec727f5
+REVIEWED-UTC: 2026-12-15T12:25:24Z
+QUOTE: appendix/sources.csv:10: "C9,Universality Reduced (abstract only),https://doi.org/10.1086/705473,Tier 2"
+QUOTE: appendix/sources.csv:12: "appendix/data/ising_1d_control.csv,Tier 2,2026-12-15,2026-12-15,own-computation"
+QUOTE: appendix/data_attempts.csv:19: "not found,no local PDF copy present,limitation (cited Tier 2 abstract only),2026-12-15T12:18:50Z"
 
-1. PASS — Every `literature` row matches `papers.csv`. C1, C2, C5, C6, C9 and C11 have no `fulltext_file` and carry "(abstract only)" in `sources.csv`. C3, C4, C7, C8, C10, C13 and C14 have a full-text file. No title overlap problem and no `is_retracted=true` row. `papers.py verify` and `papers.py replay`, run on a copy of the appendix, were both clean. The matrix labels "full text" or "abstract only" agree with the registry. The failed fetches logged for C9, C11 and the Selke paper (10.1088/1742-5468/2007/04/p04008) are not claimed as read.
-2. PASS — C12 is `own-computation`, Tier 2, and is not used as Tier 1 data. Every matrix row that cites it is `[Moderate]` or `[Preliminary]`, or `[Speculative]` for the sharpening statistic. Where the world is at stake, it is paired with an external source (C3 for the exponents, C4 for the RG framework).
-3. PASS — The `[Strong]` rows rest on full-text Tier 1 sources. These are C3 for universality and γ/ν = 7/4, C4 for block-spin RG, and C8 for undecidability. The analytic-derivability claim in Section 4.4 cites C1 (abstract only) together with C3 (full text), so C3 carries it. Abstract-only sources (C1, C2, C5, C6, C9, C11) only support `[Preliminary]` rows. No `sources_metadata.csv` exists, and no local table has a `primary_source_id`. All `data_as_of` values (1944 to 2026-11) are on or before the As-Of Date 2026-11-24.
-4. PASS — Every cited id (C1 to C14) exists in `sources.csv`. Every `sources.csv` row (C1 to C14) is cited in the report.
-5. PASS — Each limitation is backed by `data_attempts.csv` rows dated 2026-11-24T00:59 to 01:26. These are all after `run_started_utc` 2026-11-24T00:40:21Z. This covers C1, C2, C5, C6 (non-open-access), C9 and C11 (full text), Houtappel, the exact triangular T_c, Ising 1925 and Binder 1981. The online rungs and the local-inventory rungs (lines 20, 26 and 34) are logged for each. The Houtappel "not found" closure uses OpenAlex, Europe PMC and arXiv searches with several keywords. It is not a claim that the series does not exist, and it is disclosed as limited.
-6. PASS — The validator reports only the two expected `GATE-MISSING` codes, `source_verifier.md` and `qa.md`, which do not count as findings. `papers.py verify` and `papers.py replay` are clean. Residual (a): no `[Strong]` sentence cites a Tier 1/2 source that fails to support it. Residual (b): the corpus is agent-fetched (`selection=agent-fetched` on every row), not user-curated. Validator clean; residual: none.
-7. PASS — The Reviewer #2 Disposition Table (22 items) is present. The facts added during review are all backed or excluded: the triangular T_c (item 3, logged and tagged `[Preliminary]`), Binder 1981 and Ising 1925 (item 18, not registered, dependent claims `[Preliminary]`, Binder cited via C14), and Houtappel (item 19, logged). C14 is a Tier 2 agent-fetched full-text row. The exact triangular T_c = 4/ln 3 is explicitly disclosed as "not printed in any full text".
+1. PASS — Verified `C1`–`C8` have SHA-256-matched `fulltext_file` entries in `appendix/papers.csv` and `appendix/download_log.csv` (labelled arXiv preprint full text), `C9` and `C10` have empty `fulltext_file` and carry `(abstract only)` at Tier 2 in `appendix/sources.csv`, all 10 titles match `appendix/papers.csv`, and zero works are retracted (`is_retracted = false`).
+2. PASS — Verified `S1`–`S6` are registered with `kind = own-computation` and capped at `Tier 2` in `appendix/sources.csv`; no unverified formal-proof claims are asserted (Lean 4 is deferred in Section 7); `appendix/conjectures.json` (`C_LAW_1`/`C_LAW_2` on `S3`/`S5`) is capped at `[Preliminary]` in Sections 1, 3, 4.3, and 6 row 5 with all three diagnostic warnings disclosed.
+3. PASS — Audited all 10 rows of the Section 6 Claim-Evidence Matrix (and Section 1/4/5 prose tags): every `[Strong]` row (rows 1, 3, 7, 9, 10) rests exclusively on independent Tier 1 full-text literature (`C1`–`C8`); all own-computation rows (`S1`–`S6`, rows 2, 4, 6) are capped at `[Moderate]`; symbolic discovery (row 5) and abstract-only `C9`/`C10` (row 8) are capped at `[Preliminary]`.
+4. PASS — Verified exact 1-to-1 match between the 16 cited IDs (`C1`–`C10`, `S1`–`S6`) in `report.md` and the 16 `claim_id` rows in `appendix/sources.csv` (zero uncited sources, zero undefined citations).
+5. PASS — Verified dated `attempted_utc` rows in `appendix/data_attempts.csv` for both online and local rungs for every limitation: `C9` (online lines 11–13, local line 19), `C10` (online lines 14–17, local line 20), and local/external raw 2D Ising CSVs (local line 18, online+local line 21).
+6. PASS — Ran `validate_report.py --level 3 --json` (zero warnings; only the two expected `GATE-MISSING` errors for unsaved `source_verifier.md` and `qa.md`) and `papers.py replay` (`papers.csv is fully explained by the cached responses`), confirming zero residual provenance contradictions.
+7. PASS — Audited all 21 entries in the Section 5 Reviewer #2 Disposition Table against `appendix/gates/reviewer.md`: Flaw 7 (`UNVERIFIED` legacy canonical references) was refuted via `appendix/papers.csv` (`Q2`–`Q6`) without importing uncited facts, and all 20 fixed items are backed by Tier 1/2 evidence, updated simulation/analysis outputs, or explicit post-hoc disclosures.
 
 Problems: none
-
-No matrix row must change.
-
 RUNGS TO RE-RUN: none
-
 SOURCE-VERIFIER: PASS

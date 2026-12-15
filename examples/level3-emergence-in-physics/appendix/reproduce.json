@@ -1,0 +1,14 @@
+{
+ "steps": [
+  "python3 -B appendix/generate_data.py",
+  "python3 -B appendix/analysis.py > appendix/output.txt"
+ ],
+ "outputs": [
+  "appendix/data/ising_1d_control.csv",
+  "appendix/data/ising_2d_binder_scan.csv",
+  "appendix/data/ising_2d_fss_square.csv",
+  "appendix/data/ising_2d_fss_triangular.csv",
+  "appendix/data/ising_2d_fss_test_L48.csv",
+  "appendix/data/ising_2d_rg_flow.csv"
+ ]
+}

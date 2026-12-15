@@ -1,0 +1,30 @@
+<?xml version='1.0' encoding='UTF-8'?>
+<feed xmlns:opensearch="http://a9.com/-/spec/opensearch/1.1/" xmlns:arxiv="http://arxiv.org/schemas/atom" xmlns="http://www.w3.org/2005/Atom">
+  <id>https://arxiv.org/api/fdr0wGuVXt+gHV/0IvK70I80zQg</id>
+  <title>arXiv Query: search_query=all:Less AND all:Different AND all:Emergence AND all:Reduction AND all:Reconciled AND all:Butterfield&amp;id_list=&amp;start=0&amp;max_results=5</title>
+  <updated>2026-12-15T12:01:52Z</updated>
+  <link href="https://arxiv.org/api/query?search_query=all:Less+AND+(all:Different+AND+(all:Emergence+AND+(all:Reduction+AND+(all:Reconciled+AND+all:Butterfield))))&amp;start=0&amp;max_results=5&amp;id_list=" type="application/atom+xml"/>
+  <opensearch:itemsPerPage>5</opensearch:itemsPerPage>
+  <opensearch:totalResults>1</opensearch:totalResults>
+  <opensearch:startIndex>0</opensearch:startIndex>
+  <entry>
+    <id>http://arxiv.org/abs/1106.0702v1</id>
+    <title>Less is Different: Emergence and Reduction Reconciled</title>
+    <updated>2011-06-03T16:22:33Z</updated>
+    <link href="https://arxiv.org/abs/1106.0702v1" rel="alternate" type="text/html"/>
+    <link href="https://arxiv.org/pdf/1106.0702v1" rel="related" type="application/pdf" title="pdf"/>
+    <summary>This is a companion to another paper. Together they rebut two widespread philosophical doctrines about emergence. The first, and main, doctrine is that emergence is incompatible with reduction. The second is that emergence is supervenience; or more exactly, supervenience without reduction. In the other paper, I develop these rebuttals in general terms, emphasising the second rebuttal. Here I discuss the situation in physics, emphasising the first rebuttal. I focus on limiting relations between theories and illustrate my claims with four examples, each of them a model or a framework for modelling, from well-established mathematics or physics. I take emergence as behaviour that is novel and robust relative to some comparison class. I take reduction as, essentially, deduction. The main idea of my first rebuttal will be to perform the deduction after taking a limit of some parameter. Thus my first main claim will be that in my four examples (and many others), we can deduce a novel and robust behaviour, by taking the limit, N goes to infinity, of a parameter N. But on the other hand, this does not show that that the infinite limit is "physically real", as some authors have alleged. For my second main claim is that in these same examples, there is a weaker, yet still vivid, novel and robust behaviour that occurs before we get to the limit, i.e. for finite N. And it is this weaker behaviour which is physically real. My examples are: the method of arbitrary functions (in probability theory); fractals (in geometry); superselection for infinite systems (in quantum theory); and phase transitions for infinite systems (in statistical mechanics).</summary>
+    <category term="physics.hist-ph" scheme="http://arxiv.org/schemas/atom"/>
+    <category term="cond-mat.stat-mech" scheme="http://arxiv.org/schemas/atom"/>
+    <category term="quant-ph" scheme="http://arxiv.org/schemas/atom"/>
+    <published>2011-06-03T16:22:33Z</published>
+    <arxiv:comment>75 pp</arxiv:comment>
+    <arxiv:primary_category term="physics.hist-ph"/>
+    <arxiv:journal_ref>Foundations of Physics: Volume 41, Issue 6 (2011), Page 1065-1135 (70 pages)</arxiv:journal_ref>
+    <author>
+      <name>Jeremy Butterfield</name>
+    </author>
+    <arxiv:doi>10.1007/s10701-010-9516-1</arxiv:doi>
+    <link rel="related" href="https://doi.org/10.1007/s10701-010-9516-1" title="doi"/>
+  </entry>
+</feed>
