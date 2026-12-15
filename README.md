@@ -22,34 +22,16 @@
 
 ## See It in Action
 
-### Terminal Session Banner (`ui.py`, stdlib-only, TTY / `NO_COLOR` / `--json`-safe)
-
-```text
-$ python3 -B skills/heurisma/scripts/ui.py --level 3 --topic "Remote Work & Labor Productivity"
-
- _   _ _____ _   _ ____  ___ ____  __  __    _   
-| | | | ____| | | |  _ \|_ _/ ___||  \/  |  / \  
-| |_| |  _| | | | | |_) || |\___ \| |\/| | / _ \ 
-|  _  | |___| |_| |  _ < | | ___) | |  | |/ ___ \
-|_| |_|_____|\___/|_| \_\___|____/|_|  |_/_/   \_\
-─────────────────────────────────────────────────
-v0.12.0 · Scientific-Method Protocol · Level 3
-Topic: Remote Work & Labor Productivity
-─────────────────────────────────────────────────
-```
-
-For non-interactive API hosts or CI pipelines, pass `--json` to emit a structured session header without ANSI escapes.
-
 <p align="center">
-  <img src="assets/cli-demo.svg" alt="Heurisma CLI demo: preprint Tier 1 refusal, HARKing and untraced number detection, and strict reproducible validation passing" width="96%" />
+  <img src="assets/cli-demo.svg" alt="Heurisma v0.12.0 CLI demo: HEURISMA terminal session banner (ui.py), preregistration and epistemic linter diagnostics, and strict reproducible Level 3 Ising physics validation passing" width="96%" />
 </p>
 
 <p align="center">
-  <img src="assets/paper-preview.svg" alt="Heurisma Level 3 working-paper HTML preview from examples/level3-euclid-lame/report.html" width="96%" />
+  <img src="assets/paper-preview.svg" alt="Heurisma v0.12.0 Level 3 working-paper HTML preview from examples/level3-emergence-in-physics/report.html" width="96%" />
 </p>
 
 <p align="center">
-  <em><strong>Level 3</strong> run in <a href="examples/level3-euclid-lame/"><code>examples/level3-euclid-lame/</code></a>: <a href="examples/level3-euclid-lame/report.md"><code>report.md</code></a> · <a href="examples/level3-euclid-lame/report.html"><code>report.html</code></a> (0 JS, 4 inline SVG charts, Lamé’s theorem Lean 4 <code>kernel-verified</code>, 3 subagent gates; one preregistered claim refuted) · <a href="examples/level3-euclid-lame/appendix"><code>appendix/</code></a></em>
+  <em><strong>Level 3 Physics Showcase</strong> in <a href="examples/level3-emergence-in-physics/"><code>examples/level3-emergence-in-physics/</code></a>: <a href="examples/level3-emergence-in-physics/report.md"><code>report.md</code></a> · <a href="examples/level3-emergence-in-physics/report.html"><code>report.html</code></a> (0 JS, 5 inline SVG charts, 1D vs. 2D Ising Wolff MC + 3×3 block-spin MCRG, WLS γ/ν universality TOST p = 0.0004, sealed L = 48 falsifier, 3 subagent gates; literal preregistered MCRG test failure transparently reported) · <a href="examples/level3-emergence-in-physics/appendix"><code>appendix/</code></a></em>
 </p>
 
 ---
